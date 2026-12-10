@@ -42,9 +42,13 @@ ALGORITHMS = [
     "dynamic_min_rtt",
     "epsilon_greedy",
     "power_of_two",
-    "random",
+    "floss",
+    "cross",
+    "mpquic_olia",
     "round_robin",
+    "random",
     "sapex",
+    "sapex2",
 ]
 
 # Topology files

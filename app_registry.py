@@ -11,6 +11,22 @@ class ApplicationRegistry:
         # Maps application -> current path (as tuple)
         self.app_to_path = {}
 
+        # Maps application -> set of all active paths (for multipath apps)
+        self.app_to_paths = {}
+
+    def register_multipath_usage(self, application, router_paths):
+        """Register multiple simultaneously active paths for a multipath application."""
+        old_paths = self.app_to_paths.get(application, set())
+        new_paths = {tuple(p) for p in router_paths}
+        for old_p in old_paths - new_paths:
+            if old_p in self.path_to_apps:
+                self.path_to_apps[old_p].discard(application)
+                if not self.path_to_apps[old_p]:
+                    del self.path_to_apps[old_p]
+        for new_p in new_paths:
+            self.path_to_apps.setdefault(new_p, set()).add(application)
+        self.app_to_paths[application] = new_paths
+
     def register_path_usage(self, application, router_path):
         """
         Register that an application is using a specific path.
@@ -22,6 +38,13 @@ class ApplicationRegistry:
         path_tuple = tuple(router_path)
 
         # Remove previous path registration for this app
+        if application in self.app_to_paths:
+            for path_tuple in self.app_to_paths[application]:
+                if path_tuple in self.path_to_apps:
+                    self.path_to_apps[path_tuple].discard(application)
+                    if not self.path_to_apps[path_tuple]:
+                        del self.path_to_apps[path_tuple]
+            del self.app_to_paths[application]
         if application in self.app_to_path:
             old_path = self.app_to_path[application]
             if old_path in self.path_to_apps:
@@ -42,6 +65,13 @@ class ApplicationRegistry:
         Args:
             application: Application instance to unregister
         """
+        if application in self.app_to_paths:
+            for path_tuple in self.app_to_paths[application]:
+                if path_tuple in self.path_to_apps:
+                    self.path_to_apps[path_tuple].discard(application)
+                    if not self.path_to_apps[path_tuple]:
+                        del self.path_to_apps[path_tuple]
+            del self.app_to_paths[application]
         if application in self.app_to_path:
             path_tuple = self.app_to_path[application]
             if path_tuple in self.path_to_apps:

@@ -26,6 +26,7 @@ class Packet:
         flow_name=None,
         loss_callback=None,
         seq_num=None,
+        is_retransmit=False,
     ):
         self.source = source
         self.destination = destination
@@ -37,6 +38,8 @@ class Packet:
         self.flow_name = flow_name
         self.loss_callback = loss_callback
         self.seq_num = seq_num
+        self.is_retransmit = is_retransmit
+        self.ecn_marked = False
 
     def clone(self):
         return copy.deepcopy(self)

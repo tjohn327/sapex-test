@@ -5,6 +5,7 @@ import os
 import sys
 from simulation import Simulation
 from sapex_algorithm import SapexAlgorithm
+from sapex2_algorithm import Sapex2Algorithm
 from shortest_path_algorithm import ShortestPathAlgorithm
 from algorithms.lowest_latency import LowestLatencyAlgorithm
 from algorithms.lowest_hop_count import LowestHopCountAlgorithm
@@ -14,12 +15,16 @@ from algorithms.dynamic_min_rtt import DynamicMinRttAlgorithm
 from algorithms.static_ecmp import StaticEcmpAlgorithm
 from algorithms.epsilon_greedy import EpsilonGreedyAlgorithm
 from algorithms.power_of_two import PowerOfTwoChoicesAlgorithm
+from algorithms.floss import FlossAlgorithm
+from algorithms.cross import CrossAlgorithm
+from algorithms.mpquic_olia import MpquicOliaAlgorithm
 from metrics import MetricsCollector
 from result_logger import ResultLogger
 
 # Available algorithms mapping
 ALGORITHMS = {
     "sapex": SapexAlgorithm,
+    "sapex2": Sapex2Algorithm,
     "shortest_path": ShortestPathAlgorithm,
     "lowest_latency": LowestLatencyAlgorithm,
     "lowest_hop_count": LowestHopCountAlgorithm,
@@ -29,6 +34,9 @@ ALGORITHMS = {
     "static_ecmp": StaticEcmpAlgorithm,
     "epsilon_greedy": EpsilonGreedyAlgorithm,
     "power_of_two": PowerOfTwoChoicesAlgorithm,
+    "floss": FlossAlgorithm,
+    "cross": CrossAlgorithm,
+    "mpquic_olia": MpquicOliaAlgorithm,
 }
 
 
@@ -169,6 +177,7 @@ def main():
     # Pass additional parameters to simulation if provided
     params = settings.get("parameters", {})
     sim.config_parameters = params  # Always set, even if empty
+    sim.algorithm_registry = ALGORITHMS
 
     if params:
         # Apply algorithm-specific parameters
@@ -186,6 +195,14 @@ def main():
             algo.point_budget = params["point_budget"]
         if hasattr(algo, 'epsilon') and "epsilon" in params:
             algo.epsilon = params["epsilon"]
+        # SAPEX-2 parameters & ablation switches
+        for key in (
+            "eta", "epsilon_probe", "K", "max_exp_step", "hysteresis_delta",
+            "enable_submodular_curation", "enable_dampened_mw", "enable_umcc_sbd",
+            "enable_scmp_interface_invalidation", "enable_intra_as_oracle", "single_path_mode",
+        ):
+            if key in params and hasattr(algo, key):
+                setattr(algo, key, params[key])
 
     # Attach topology and metrics collector to simulation
     metrics.topology = sim.topology

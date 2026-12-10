@@ -7,7 +7,7 @@ class Link:
     then propagation as a pure delay (many packets in flight at once)."""
 
     def __init__(self, env, latency, bandwidth_mbps, destination_node, loss_notifier,
-                 buffer_bytes=None):
+                 buffer_bytes=None, ecn_threshold_fraction=None):
         self.env = env
         self.latency = latency                                    # ms, one way
         self.rate_bytes_per_ms = bandwidth_mbps * 1_000_000 / 8 / 1000
@@ -15,12 +15,14 @@ class Link:
         # Default buffer: one bandwidth-delay product (at least 64 packets of 1500 B).
         bdp = self.rate_bytes_per_ms * max(2 * latency, 1)
         self.buffer_bytes = buffer_bytes if buffer_bytes is not None else max(bdp, 64 * 1500)
+        self.ecn_threshold_fraction = ecn_threshold_fraction
         self.queued_bytes = 0
         self.up = True
         self.queue = simpy.Store(env)
         self.destination = destination_node
         self.loss_notifier = loss_notifier
         self.drops = 0
+        self.ecn_marks = 0
         self.env.process(self.run())
 
     def run(self):
@@ -52,6 +54,13 @@ class Link:
         if not self.up or self.queued_bytes + packet.size > self.buffer_bytes:
             self._drop(packet)          # drop-tail or dead link
             return
+        if (
+            self.ecn_threshold_fraction is not None
+            and not getattr(packet, 'is_beacon', False)
+            and self.queued_bytes >= self.ecn_threshold_fraction * self.buffer_bytes
+        ):
+            packet.ecn_marked = True
+            self.ecn_marks += 1
         self.queued_bytes += packet.size
         self.queue.put(packet)
 

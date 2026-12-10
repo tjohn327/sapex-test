@@ -17,6 +17,7 @@ class Simulation:
 
         self.topology = Topology(self.env, self.traffic_scenario['topology'])
         self.path_selection_algorithm = algorithm_class(self.topology)
+        self.extra_algorithms = {}  # optional per-flow algorithm instances for mixed deployments
 
         self.results = {"packet_loss": 0, "latencies": []}
 
@@ -243,6 +244,19 @@ class Simulation:
                 )
                 self.traffic_scenario['duration_ms'] = required_duration_ms
 
+        # Optional ECN marking on all links if requested by scenario/config_parameters.
+        ecn_thresh = config_params.get("ecn_threshold_fraction", self.traffic_scenario.get("ecn_threshold_fraction"))
+        if ecn_thresh is not None:
+            for node in self.topology.nodes.values():
+                for link in node.ports.values():
+                    link.ecn_threshold_fraction = float(ecn_thresh)
+
+        transport_mode = config_params.get(
+            "transport_mode",
+            self.traffic_scenario.get("transport_mode", "cbr"),
+        )
+        stop_send_ms = self.traffic_scenario.get("duration_ms", 1000)
+
         print("\nStarting applications based on traffic scenario...")
         for flow in self.traffic_scenario['flows']:
             # Build a per-flow config, injecting num_packets if provided.
@@ -253,19 +267,34 @@ class Simulation:
             source_host = self.topology.get_host(flow_config['source'])
             destination_host = self.topology.get_host(flow_config['destination'])
 
+            # Optional per-flow algorithm override for partial-deployment / coexistence tests.
+            flow_algo = self.path_selection_algorithm
+            algo_override_name = flow_config.get("algorithm")
+            if algo_override_name and hasattr(self, "algorithm_registry") and algo_override_name in self.algorithm_registry:
+                if algo_override_name not in self.extra_algorithms:
+                    inst = self.algorithm_registry[algo_override_name](self.topology)
+                    inst.path_store = self.path_selection_algorithm.path_store
+                    inst.env = self.env
+                    self.extra_algorithms[algo_override_name] = inst
+                    if hasattr(self.event_manager, "extra_selectors"):
+                        self.event_manager.extra_selectors.append(inst)
+                flow_algo = self.extra_algorithms[algo_override_name]
+
             if source_host and destination_host:
                 app = Application(
                     self.env,
                     f"App-{flow_config['name']}",
                     source_host,
                     destination_host,
-                    self.path_selection_algorithm,
+                    flow_algo,
                     flow_config,
                     self.results,
                     self.app_registry,
                     metrics_collector=self.metrics_collector,
-                    num_packets=self.config_parameters.get('num_packets')
+                    num_packets=self.config_parameters.get('num_packets'),
+                    transport_mode=flow_config.get('transport_mode', transport_mode),
                 )
+                app._stop_send_ms = stop_send_ms
                 self.env.process(app.run())
             else:
                 print(f"Warning: Could not find source or destination host for flow {flow_config['name']}")

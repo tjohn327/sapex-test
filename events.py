@@ -10,6 +10,7 @@ class EventManager:
         self.topology = topology
         self.notify_delay_ms = notify_delay_ms   # SCMP-like notice, not instant
         self.path_selector = path_selection_algorithm
+        self.extra_selectors = []
         self.app_registry = application_registry
         self.events = []
 
@@ -126,6 +127,8 @@ class EventManager:
             if node is not None and y in node.ports:
                 node.ports[y].up = up
         self.path_selector.set_link_state(a, b, up)
+        for sel in self.extra_selectors:
+            sel.set_link_state(a, b, up)
 
     def _notify_link(self, link, down):
         yield self.env.timeout(self.notify_delay_ms)

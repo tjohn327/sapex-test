@@ -18,6 +18,9 @@ from algorithms.dynamic_min_rtt import DynamicMinRttAlgorithm
 from algorithms.static_ecmp import StaticEcmpAlgorithm
 from algorithms.epsilon_greedy import EpsilonGreedyAlgorithm
 from algorithms.power_of_two import PowerOfTwoChoicesAlgorithm
+from algorithms.floss import FlossAlgorithm
+from algorithms.cross import CrossAlgorithm
+from algorithms.mpquic_olia import MpquicOliaAlgorithm
 
 __all__ = [
     "LowestLatencyAlgorithm",
@@ -28,4 +31,7 @@ __all__ = [
     "StaticEcmpAlgorithm",
     "EpsilonGreedyAlgorithm",
     "PowerOfTwoChoicesAlgorithm",
+    "FlossAlgorithm",
+    "CrossAlgorithm",
+    "MpquicOliaAlgorithm",
 ]

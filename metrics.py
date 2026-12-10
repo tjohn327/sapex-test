@@ -35,9 +35,13 @@ class MetricsCollector:
         # flow_name -> bytes sent / received
         self.flow_bytes_sent = defaultdict(int)
         self.flow_bytes_received = defaultdict(int)
-        # flow_name -> sequence tracking for packet reordering
+        # flow_name -> sequence tracking for packet reordering & reliable delivery
         self.flow_max_seq = {}
         self.flow_reordered_packets = defaultdict(int)
+        self.flow_unique_seqs_delivered = defaultdict(set)
+        self.flow_retransmissions = defaultdict(int)
+        self.flow_target_packets = {}
+        self.flow_completion_time = {}
         # flow_name -> first packet send time (sim ms)
         self.flow_start_time = {}
         # flow_name -> last packet receive time (sim ms)
@@ -77,6 +81,14 @@ class MetricsCollector:
         self._wall_end = wall_time.time()
 
     # ---- Recording methods (called during simulation) ----
+
+    def record_flow_target(self, flow_name, target_packets):
+        """Record the target number of unique data packets for FCT tracking."""
+        self.flow_target_packets[flow_name] = int(target_packets)
+
+    def record_retransmission(self, flow_name):
+        """Record a transport-layer retransmission."""
+        self.flow_retransmissions[flow_name] += 1
 
     def record_packet_sent(self, flow_name, sim_time, path, packet_size=1500):
         """Record a packet being sent."""
@@ -131,6 +143,16 @@ class MetricsCollector:
         self.all_latencies.append(latency)
 
         if seq_num is not None:
+            self.flow_unique_seqs_delivered[flow_name].add(seq_num)
+            target = self.flow_target_packets.get(flow_name)
+            if (
+                target is not None
+                and flow_name not in self.flow_completion_time
+                and len(self.flow_unique_seqs_delivered[flow_name]) >= target
+            ):
+                start = self.flow_start_time.get(flow_name, sim_time)
+                self.flow_completion_time[flow_name] = max(0.0, sim_time - start)
+
             prev_max = self.flow_max_seq.get(flow_name)
             if prev_max is None or seq_num > prev_max:
                 self.flow_max_seq[flow_name] = seq_num
@@ -163,12 +185,23 @@ class MetricsCollector:
         bytes_sent = self.flow_bytes_sent.get(flow_name, 0)
         bytes_received = self.flow_bytes_received.get(flow_name, 0)
         reordered = self.flow_reordered_packets.get(flow_name, 0)
+        retransmissions = self.flow_retransmissions.get(flow_name, 0)
+        unique_delivered = len(self.flow_unique_seqs_delivered.get(flow_name, set()))
+        target = self.flow_target_packets.get(flow_name)
+        fct_ms = self.flow_completion_time.get(flow_name)
+        completed = fct_ms is not None
         start = self.flow_start_time.get(flow_name, 0)
         end = self.flow_end_time.get(flow_name, 0)
 
-        transfer_time = end - start if end > start else 0
+        transfer_time = fct_ms if fct_ms is not None else (end - start if end > start else 0)
         loss_rate = (lost / sent * 100) if sent > 0 else 0
-        goodput_mbps = (bytes_received * 8 / (transfer_time * 1000)) if transfer_time > 0 else 0
+        # For reliable CC transfers, useful goodput counts unique payload bytes delivered.
+        useful_bytes = (
+            unique_delivered * (bytes_received / received)
+            if (target is not None and received > 0 and unique_delivered > 0)
+            else bytes_received
+        )
+        goodput_mbps = (useful_bytes * 8 / (transfer_time * 1000)) if transfer_time > 0 else 0
         offered_rate_mbps = (bytes_sent * 8 / (transfer_time * 1000)) if transfer_time > 0 else 0
         reordering_rate = (reordered / received * 100) if received > 0 else 0
         unaccounted = max(0, sent - received - lost)
@@ -178,6 +211,10 @@ class MetricsCollector:
             "packets_received": received,
             "packets_lost": lost,
             "packets_unaccounted": unaccounted,
+            "retransmissions": retransmissions,
+            "unique_packets_delivered": unique_delivered,
+            "completed": completed,
+            "fct_ms": round(fct_ms, 2) if fct_ms is not None else None,
             "loss_rate_percent": round(loss_rate, 4),
             "bytes_sent": bytes_sent,
             "bytes_received": bytes_received,
@@ -246,11 +283,17 @@ class MetricsCollector:
         else:
             aggregate_goodput_mbps = 0.0
 
+        total_retransmissions = sum(self.flow_retransmissions.values())
+        fcts = sorted(self.flow_completion_time.values())
+        n_targets = len(self.flow_target_packets)
+        completion_rate = (len(fcts) / n_targets * 100.0) if n_targets > 0 else 0.0
+
         stats = {
             "total_packets_sent": total_sent,
             "total_packets_received": total_received,
             "total_packets_lost": total_lost,
             "total_packets_unaccounted": total_unaccounted,
+            "total_retransmissions": total_retransmissions,
             "packet_loss_rate_percent": round(loss_rate, 4),
             "total_bytes_sent": self.total_bytes_sent,
             "total_bytes_received": self.total_bytes_received,
@@ -258,6 +301,10 @@ class MetricsCollector:
             "total_reordered_packets": self.total_reordered_packets,
             "reordering_rate_percent": round(reordering_rate, 4),
             "total_path_switches": self.get_total_path_switches(),
+            "completion_rate_percent": round(completion_rate, 2),
+            "fct_avg_ms": round(sum(fcts) / len(fcts), 2) if fcts else 0.0,
+            "fct_p95_ms": round(fcts[min(len(fcts) - 1, int(len(fcts) * 0.95))], 2) if fcts else 0.0,
+            "fct_p99_ms": round(fcts[min(len(fcts) - 1, int(len(fcts) * 0.99))], 2) if fcts else 0.0,
         }
 
         if self.all_latencies:
