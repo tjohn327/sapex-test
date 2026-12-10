@@ -14,10 +14,18 @@ from algorithms.lowest_latency import LowestLatencyAlgorithm
 from algorithms.lowest_hop_count import LowestHopCountAlgorithm
 from algorithms.round_robin import RoundRobinAlgorithm
 from algorithms.random_path import RandomPathAlgorithm
+from algorithms.dynamic_min_rtt import DynamicMinRttAlgorithm
+from algorithms.static_ecmp import StaticEcmpAlgorithm
+from algorithms.epsilon_greedy import EpsilonGreedyAlgorithm
+from algorithms.power_of_two import PowerOfTwoChoicesAlgorithm
 
 __all__ = [
     "LowestLatencyAlgorithm",
     "LowestHopCountAlgorithm",
     "RoundRobinAlgorithm",
     "RandomPathAlgorithm",
+    "DynamicMinRttAlgorithm",
+    "StaticEcmpAlgorithm",
+    "EpsilonGreedyAlgorithm",
+    "PowerOfTwoChoicesAlgorithm",
 ]

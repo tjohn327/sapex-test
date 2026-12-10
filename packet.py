@@ -25,6 +25,7 @@ class Packet:
         is_beacon=False,
         flow_name=None,
         loss_callback=None,
+        seq_num=None,
     ):
         self.source = source
         self.destination = destination
@@ -35,6 +36,7 @@ class Packet:
         self.creation_time = 0
         self.flow_name = flow_name
         self.loss_callback = loss_callback
+        self.seq_num = seq_num
 
     def clone(self):
         return copy.deepcopy(self)
@@ -45,7 +47,7 @@ class BeaconPacket(Packet):
         super().__init__(source=origin_router_id, destination=None,
                          path=[origin_router_id], is_beacon=True, size=100)
         self.origin_as_id = origin_as_id  # Origin AS (ISD-AS)
-        self.timestamp = timestamp or time.time()  # Creation time
+        self.timestamp = 0.0 if timestamp is None else timestamp  # Creation time (sim ms)
         self.hops = []  # List of HopInfo objects (AS-level path)
         self.segment_type = "down"  # down, core, or up segment
 
@@ -86,6 +88,7 @@ class ProbePacket(Packet):
         super().__init__(source=source, destination=destination, path=path,
                          payload="", size=64, is_beacon=False)
         self.probe_id = probe_id  # Unique identifier for this probe
-        self.timestamp = timestamp or time.time()  # When probe was sent
+        self.timestamp = 0.0 if timestamp is None else timestamp  # When probe was sent (sim ms)
         self.is_probe = True  # Flag to identify probe packets
+        self.is_reply = False  # True once reflected back toward source host
         self.rtt = None  # Round-trip time (set when probe returns)

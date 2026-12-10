@@ -10,7 +10,7 @@ import json
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-cfg = json.load(open(os.path.join(HERE, "settings.json")))
+cfg = json.load(open(os.path.join(HERE, "settings.json"), encoding="utf-8"))
 os.makedirs(os.path.join(HERE, "topologies"), exist_ok=True)
 
 base = json.load(open(cfg["topology_base"], encoding="utf-8"))
@@ -27,7 +27,8 @@ for load_ratio in cfg["load_ratios"]:
     topo["_metadata"]["derived"] = (
         f"core NREN-NREN links set to {mbps} Mbit/s (load={load_ratio}, peak offered {cfg['peak_offered_mbps']} Mbit/s)")
     out = os.path.join(HERE, "topologies", f"sciera_load{load_ratio}.json")
-    json.dump(topo, open(out, "w"), indent=1, ensure_ascii=False)
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(topo, f, indent=1, ensure_ascii=False)
     print(f"load={load_ratio:<5} core capacity={mbps:4d} Mbit/s -> {os.path.relpath(out)}")
 
 scen = json.load(open(cfg["scenario_base"], encoding="utf-8"))
@@ -38,5 +39,6 @@ scen["scenario_name"] = "thundering_herd_long"
 scen["description"] = ("DERIVED from thundering_herd: every flow lasts until ~%d ms so that all waves overlap. "
                        % cfg["flow_end_ms"]) + scen["description"]
 out = os.path.join(HERE, "thundering_herd_long.json")
-json.dump(scen, open(out, "w"), indent=1, ensure_ascii=False)
+with open(out, "w", encoding="utf-8") as f:
+    json.dump(scen, f, indent=1, ensure_ascii=False)
 print("scenario ->", os.path.relpath(out))

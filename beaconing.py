@@ -129,27 +129,30 @@ class BeaconingProcess:
         return False
 
     def _bridge_within_as(self, as_id, from_router, to_router):
-        """Find all router paths inside a single AS between two border routers."""
+        """Find the canonical shortest intra-AS bridge between two border routers."""
         if from_router == to_router:
             return [[from_router]]
 
         if not self.topology:
             return []
 
+        if hasattr(self.topology, "shortest_intra_as_path"):
+            bridge = self.topology.shortest_intra_as_path(as_id, from_router, to_router)
+            return [bridge] if bridge else []
+
         try:
             candidate_paths = self.topology.all_router_paths(from_router, to_router)
         except Exception:
             return []
 
-        if not candidate_paths:
+        valid_paths = [
+            path for path in candidate_paths
+            if all(self.extract_as_from_router_id(router_id) == as_id for router_id in path)
+        ]
+        if not valid_paths:
             return []
-
-        valid_paths = []
-        for path in candidate_paths:
-            # Ensure bridge does not leave the intended AS.
-            if all(self.extract_as_from_router_id(router_id) == as_id for router_id in path):
-                valid_paths.append(path)
-        return valid_paths
+        best = min(valid_paths, key=len)
+        return [best]
 
     def _stitch_paths(self, left_path, right_path, middle_as):
         """Compose src->middle and middle->dst router paths into one or more src->dst paths."""
@@ -178,15 +181,22 @@ class BeaconingProcess:
 
     def _expand_transitive_combinations(self):
         """
-        Build transitive path combinations:
-          if we know A->B and B->C, compose A->C.
+        Build SCION-valid transitive path combinations (up + core + down):
+          if we know A->B and B->C where B is a core AS, compose A->C.
+
+        Restricting transit composition to core ASes enforces SCION's valley-free
+        segment model (non-core leaf ASes never act as transit for third-party ASes)
+        and prevents combinatorial path explosion on larger multihomed topologies.
         """
+        core_ases = self.topology.core_ases if self.topology else set()
         changed = True
         while changed:
             changed = False
             all_items = list(self.path_selection_algorithm.path_store.items())
 
             for (src_as, mid_as), left_paths in all_items:
+                if core_ases and mid_as not in core_ases:
+                    continue
                 for (mid_as_2, dst_as), right_paths in all_items:
                     if mid_as != mid_as_2:
                         continue

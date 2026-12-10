@@ -111,6 +111,8 @@ class ResultLogger:
             "total_packets_lost": global_stats.get("total_packets_lost", 0),
             "total_packets_unaccounted": global_stats.get("total_packets_unaccounted", 0),
             "packet_loss_rate_percent": global_stats.get("packet_loss_rate_percent", 0),
+            "aggregate_goodput_mbps": global_stats.get("aggregate_goodput_mbps", 0),
+            "reordering_rate_percent": global_stats.get("reordering_rate_percent", 0),
             "latency_avg_ms": global_stats.get("latency_avg_ms", 0),
             "latency_median_ms": global_stats.get("latency_median_ms", 0),
             "latency_p95_ms": global_stats.get("latency_p95_ms", 0),
@@ -120,6 +122,8 @@ class ResultLogger:
             "total_path_switches": global_stats.get("total_path_switches", 0),
             "wall_clock_seconds": global_stats.get("wall_clock_seconds", ""),
             "global_jfi": fairness.get("global_jfi", ""),
+            "core_link_load_jfi": fairness.get("core_link_load_jfi", ""),
+            "peak_core_link_share": fairness.get("peak_core_link_share", ""),
             "per_link_fairness_jfi": avg_per_link_jfi,
         }
 

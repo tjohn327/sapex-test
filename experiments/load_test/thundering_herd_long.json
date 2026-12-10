@@ -1,6 +1,6 @@
 {
  "scenario_name": "thundering_herd_long",
- "description": "DERIVED from thundering_herd: every flow lasts until ~58000 ms so that all waves overlap. Thundering Herd Oscillation: End-hosts independently optimize for performance and converge on the same 'best' path (the direct GEANT-Internet2 core link br-fra-2 <-> br-i2-2, ~85ms latency). Progressive waves of EU->US flows all select this path, causing congestion. At each 5s maintenance cycle, algorithms detect degradation and simultaneously switch flows to alternatives (e.g., via GEANT->KISTI->Internet2 at ~270ms). The original path clears, the alternative congests, and flows switch back — creating oscillation. Later waves test whether late-arriving flows perpetuate the herd or if the algorithm stabilizes.",
+ "description": "DERIVED from thundering_herd: every flow lasts until ~58000 ms so that all waves overlap. Thundering Herd Oscillation: End-hosts independently optimize for performance and converge on the same 'best' path (the direct GEANT-Internet2 core link br-fra-2 <-> br-i2-2, ~85ms latency). Progressive waves of EU->US flows all select this path, causing congestion. At each 5s maintenance cycle, algorithms detect degradation and simultaneously switch flows to alternatives (e.g., via GEANT->KISTI->Internet2 at ~270ms). The original path clears, the alternative congests, and flows switch back â€” creating oscillation. Later waves test whether late-arriving flows perpetuate the herd or if the algorithm stabilizes.",
  "duration_ms": 60000,
  "flows": [
   {
@@ -34,7 +34,7 @@
   },
   {
    "name": "Wave2-ETHZ-to-CMU",
-   "comment": "Wave 2 (t=6s): SWITCH-routed EU sources also independently select the 'best' GEANT->Internet2 path. Congestion on br-fra-2 now from 6 concurrent flows — first maintenance cycle (t=8s) should trigger mass path switching",
+   "comment": "Wave 2 (t=6s): SWITCH-routed EU sources also independently select the 'best' GEANT->Internet2 path. Congestion on br-fra-2 now from 6 concurrent flows â€” first maintenance cycle (t=8s) should trigger mass path switching",
    "source": "71-2:0:25,10.71.2.1",
    "destination": "71-2:0:30,10.71.3.1",
    "start_time_ms": 6000,
@@ -49,7 +49,7 @@
   },
   {
    "name": "Wave3-KAIST-to-CMU",
-   "comment": "Wave 3 (t=10s): Asia->US flows arrive during expected first oscillation. Their 'best' path is direct KISTI->Internet2 (~120ms, br-kisti-2 <-> br-i2-2), but if the EU herd has migrated to GEANT->KISTI->Internet2, the KISTI core is now loaded — creating cross-region oscillation coupling",
+   "comment": "Wave 3 (t=10s): Asia->US flows arrive during expected first oscillation. Their 'best' path is direct KISTI->Internet2 (~120ms, br-kisti-2 <-> br-i2-2), but if the EU herd has migrated to GEANT->KISTI->Internet2, the KISTI core is now loaded â€” creating cross-region oscillation coupling",
    "source": "71-2:0:40,10.71.4.1",
    "destination": "71-2:0:30,10.71.3.1",
    "start_time_ms": 10000,

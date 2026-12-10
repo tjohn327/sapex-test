@@ -145,36 +145,66 @@ class Router(Node):
             if self.beaconing_process:
                 self.beaconing_process.register_path(packet, self.node_id)
 
-            # Forward beacon to neighbors (not in AS path)
+            # Forward beacon to neighbors (not in AS path).
+            # Enforce SCION valley-free propagation: non-core leaf ASes do not
+            # relay beacons onward to core ASes (preventing illegal core-leaf-core
+            # valley paths in multihomed topologies).
+            topo = getattr(self.beaconing_process, 'topology', None) if self.beaconing_process else None
+            core_ases = topo.core_ases if topo is not None else set()
+            current_is_core = (current_as in core_ases) if core_ases else True
+
             for neighbor_id, link in self.ports.items():
                 # Beacons should propagate only across routers, not to end hosts.
                 if ',' in neighbor_id:
                     continue
                 # Avoid router-level loops (additional safety check)
                 if neighbor_id not in packet.path:
+                    neighbor_as = self.extract_as_from_router_id(neighbor_id)
+                    if core_ases and not current_is_core and neighbor_as in core_ases:
+                        continue
                     # Clone beacon and forward
                     beacon_copy = packet.clone()
                     link.enqueue(beacon_copy)
 
         else: # Data packet or probe packet
-            # Check if this is a probe packet that reached its destination
+            # Handle probe packets cleanly on both forward and return legs.
             if hasattr(packet, 'is_probe') and packet.is_probe:
                 try:
-                    current_hop_index = packet.path.index(self.node_id)
-                    # If this is the last hop (destination router), reflect the probe back
-                    if current_hop_index == len(packet.path) - 1:
-                        # Reverse the path and send probe back
-                        packet.path = list(reversed(packet.path))
-                        packet.source, packet.destination = packet.destination, packet.source
-                        # Forward back along reversed path
-                        next_hop = packet.path[1]
-                        if next_hop in self.ports:
-                            self.ports[next_hop].enqueue(packet)
+                    # If returning probe reached the source host's access router, deliver it.
+                    if getattr(packet, 'is_reply', False) and packet.destination in self.ports:
+                        self.ports[packet.destination].enqueue(packet)
                         return
+
+                    if hasattr(packet, 'path_cursor') and packet.path_cursor is not None:
+                        current_hop_index = packet.path_cursor
                     else:
-                        # Forward probe to next hop
+                        current_hop_index = packet.path.index(self.node_id)
+
+                    if current_hop_index == len(packet.path) - 1:
+                        if not getattr(packet, 'is_reply', False):
+                            # Reached destination router on forward leg: reflect back to source.
+                            packet.is_reply = True
+                            packet.path = list(reversed(packet.path))
+                            packet.source, packet.destination = packet.destination, packet.source
+                            packet.path_cursor = 0
+                            if len(packet.path) == 1:
+                                if packet.destination in self.ports:
+                                    self.ports[packet.destination].enqueue(packet)
+                                return
+                            next_hop = packet.path[1]
+                            if next_hop in self.ports:
+                                packet.path_cursor = 1
+                                self.ports[next_hop].enqueue(packet)
+                            return
+                        else:
+                            # Reply reached end of reversed path; deliver if connected.
+                            if packet.destination in self.ports:
+                                self.ports[packet.destination].enqueue(packet)
+                            return
+                    else:
                         next_hop = packet.path[current_hop_index + 1]
                         if next_hop in self.ports:
+                            packet.path_cursor = current_hop_index + 1
                             self.ports[next_hop].enqueue(packet)
                         return
                 except (ValueError, IndexError):
@@ -237,8 +267,12 @@ class Host(Node):
         return self.flow_queues[flow_name]
 
     def send_packet(self, packet):
-        # Send to the connected router
-        router_id = list(self.topology.graph.neighbors(self.node_id))[0]
+        # Prefer the first router on the packet's SCION path if directly connected;
+        # otherwise use the host's default local border router.
+        if packet.path and packet.path[0] in self.ports:
+            router_id = packet.path[0]
+        else:
+            router_id = list(self.topology.graph.neighbors(self.node_id))[0]
         if router_id in self.ports:
             self.ports[router_id].enqueue(packet)
         else:

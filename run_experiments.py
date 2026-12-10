@@ -38,6 +38,10 @@ from result_logger import ResultLogger
 ALGORITHMS = [
     "lowest_latency",
     "lowest_hop_count",
+    "static_ecmp",
+    "dynamic_min_rtt",
+    "epsilon_greedy",
+    "power_of_two",
     "random",
     "round_robin",
     "sapex",
@@ -182,6 +186,7 @@ class ExperimentRunner:
         cooldown_list,
         lambda_div_list,
         point_budget_list,
+        seeds=None,
         baseline_algorithms=None,
         baseline_lambda_div=None,
         baseline_t_round_ms=None,
@@ -190,9 +195,10 @@ class ExperimentRunner:
         Generate all experiment configurations using the nested loop:
           1. Algorithm
           2. Scenario
-          3. Parameter set
+          3. Parameter set (× seeds)
         """
         configs = []
+        seeds = seeds or [0]
         baseline_algorithms = set(baseline_algorithms or [])
 
         # Loop 1: Algorithms
@@ -224,33 +230,36 @@ class ExperimentRunner:
                     ))
 
                     for (n_pkts, t_round, cooldown, lam_div, budget) in param_combos:
-                        scenario_label = _safe_label(scenario_name)
-                        topo_label = _safe_label(topo_name)
-                        exp_name = (
-                            f"{algo}__{scenario_label}__{topo_label}"
-                            f"__np{n_pkts}_tr{t_round}_cd{cooldown}"
-                            f"_ld{lam_div}_b{budget}"
-                        )
+                        for seed in seeds:
+                            scenario_label = _safe_label(scenario_name)
+                            topo_label = _safe_label(topo_name)
+                            seed_suffix = f"_s{seed}" if len(seeds) > 1 or seed != 0 else ""
+                            exp_name = (
+                                f"{algo}__{scenario_label}__{topo_label}"
+                                f"__np{n_pkts}_tr{t_round}_cd{cooldown}"
+                                f"_ld{lam_div}_b{budget}{seed_suffix}"
+                            )
 
-                        config = {
-                            "topology": topo_file,
-                            "traffic": traffic_file,
-                            "algorithm": algo,
-                            "scenario": scenario_name,
-                            "output_dir": str(
-                                self.output_base_dir / self.run_id / scenario_name / algo
-                            ),
-                            "experiment_name": exp_name,
-                            "parameters": {
-                                "num_packets": n_pkts,
-                                "packet_size_bytes": PACKET_SIZE_BYTES,
-                                "t_round_ms": t_round,
-                                "cooldown_ms": cooldown,
-                                "lambda_div": lam_div,
-                                "point_budget": budget,
-                            },
-                        }
-                        configs.append(config)
+                            config = {
+                                "topology": topo_file,
+                                "traffic": traffic_file,
+                                "algorithm": algo,
+                                "scenario": scenario_name,
+                                "output_dir": str(
+                                    self.output_base_dir / self.run_id / scenario_name / algo
+                                ),
+                                "experiment_name": exp_name,
+                                "parameters": {
+                                    "seed": seed,
+                                    "num_packets": n_pkts,
+                                    "packet_size_bytes": PACKET_SIZE_BYTES,
+                                    "t_round_ms": t_round,
+                                    "cooldown_ms": cooldown,
+                                    "lambda_div": lam_div,
+                                    "point_budget": budget,
+                                },
+                            }
+                            configs.append(config)
 
         return configs
 
@@ -682,6 +691,8 @@ Examples:
     parser.add_argument("--cooldown", nargs="+", type=int, default=None)
     parser.add_argument("--lambda-div", nargs="+", type=float, default=None)
     parser.add_argument("--budget", nargs="+", type=int, default=None)
+    parser.add_argument("--seeds", nargs="+", type=int, default=[0],
+                        help="Random seed(s) for multi-seed reproducibility (default: 0)")
 
     # General options
     parser.add_argument("--output-dir", type=str, default="results",
@@ -761,6 +772,7 @@ Examples:
         cooldown_list=cooldown,
         lambda_div_list=lambda_div,
         point_budget_list=budget,
+        seeds=args.seeds,
         baseline_algorithms=preset.get("baseline_algorithms") if args.preset else None,
         baseline_lambda_div=preset.get("baseline_lambda_div") if args.preset else None,
         baseline_t_round_ms=preset.get("baseline_t_round_ms") if args.preset else None,

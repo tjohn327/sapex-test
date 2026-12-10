@@ -1,6 +1,6 @@
 {
  "_metadata": {
-  "description": "SCIERA topology — ISD 71 with 4 core ASes, 12 leaf ASes, + ISD 64 Anapaya gateway",
+  "description": "SCIERA topology â€” ISD 71 with 4 core ASes, 12 leaf ASes, + ISD 64 Anapaya gateway",
   "reference": "https://sciera.readthedocs.io/en/latest/",
   "structure": "Single ISD 71 spanning EU, US, Asia. Core ASes are NRENs (GEANT, SWITCH, Internet2, KISTI). Connected to ISD 64 (Anapaya production) via peering.",
   "link_parameters": "Core links: 15-150ms, 10Gbps. Parent-child uplinks: 2-50ms, 1Gbps. Inter-ISD peering: 2ms, 10Gbps.",
@@ -9,10 +9,10 @@
  },
  "71-20965": {
   "core": true,
-  "comment": "GEANT — EU Hub (PoPs: Frankfurt, Paris). Primary SCIERA core, gateway to ISD 64.",
+  "comment": "GEANT â€” EU Hub (PoPs: Frankfurt, Paris). Primary SCIERA core, gateway to ISD 64.",
   "border_routers": {
    "br-fra-1": {
-    "comment": "Frankfurt PoP — downlinks to DFN-connected universities",
+    "comment": "Frankfurt PoP â€” downlinks to DFN-connected universities",
     "interfaces": [
      {
       "isd_as": "71-2:0:1a",
@@ -41,7 +41,7 @@
     ]
    },
    "br-fra-2": {
-    "comment": "Frankfurt PoP — core links to other NRENs + inter-ISD peering to Anapaya",
+    "comment": "Frankfurt PoP â€” core links to other NRENs + inter-ISD peering to Anapaya",
     "interfaces": [
      {
       "isd_as": "71-559",
@@ -70,7 +70,7 @@
     ]
    },
    "br-par-1": {
-    "comment": "Paris PoP — downlink to Renater-connected institutions",
+    "comment": "Paris PoP â€” downlink to Renater-connected institutions",
     "interfaces": [
      {
       "isd_as": "71-2:0:26",
@@ -89,7 +89,7 @@
  },
  "71-559": {
   "core": true,
-  "comment": "SWITCH — Swiss NREN (Geneva). Hosts ETHZ connectivity.",
+  "comment": "SWITCH â€” Swiss NREN (Geneva). Hosts ETHZ connectivity.",
   "border_routers": {
    "br-switch-1": {
     "interfaces": [
@@ -122,7 +122,7 @@
  },
  "71-11537": {
   "core": true,
-  "comment": "Internet2 / BRIDGES — US Hub (Pittsburgh). US NREN providing SCION connectivity.",
+  "comment": "Internet2 / BRIDGES â€” US Hub (Pittsburgh). US NREN providing SCION connectivity.",
   "border_routers": {
    "br-i2-1": {
     "comment": "Downlinks to US universities",
@@ -185,7 +185,7 @@
  },
  "71-1781": {
   "core": true,
-  "comment": "KISTI / KREONET — Asia Hub (Daejeon, South Korea). Asia-Pacific NREN.",
+  "comment": "KISTI / KREONET â€” Asia Hub (Daejeon, South Korea). Asia-Pacific NREN.",
   "border_routers": {
    "br-kisti-1": {
     "comment": "Downlinks to Asian institutions",
@@ -518,7 +518,7 @@
  },
  "64-58057": {
   "core": true,
-  "comment": "Anapaya Systems — ISD 64 production network gateway. Inter-ISD peering with SCIERA.",
+  "comment": "Anapaya Systems â€” ISD 64 production network gateway. Inter-ISD peering with SCIERA.",
   "border_routers": {
    "br-ana-1": {
     "interfaces": [

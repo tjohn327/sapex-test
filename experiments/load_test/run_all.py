@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-cfg = json.load(open(os.path.join(HERE, "settings.json")))
+cfg = json.load(open(os.path.join(HERE, "settings.json"), encoding="utf-8"))
 OUT = os.path.join(HERE, "out")
 GEANT = {"71-20965-br-fra-2", "71-11537-br-i2-2"}
 
@@ -56,24 +56,32 @@ def summarise(jobs):
         found = glob.glob(os.path.join(run_dir(algo, load_ratio, seed), "**", "stats.json"), recursive=True)
         if not found:
             continue
-        m = json.load(open(found[0]))["metrics"]
+        with open(found[0], encoding="utf-8") as f:
+            m = json.load(f)["metrics"]
         g = m["global"]
+        fair = m.get("fairness", {})
         total = geant = 0
         csv_path = os.path.join(os.path.dirname(found[0]), "per_path_stats.csv")
-        for r in csv.DictReader(open(csv_path)):
-            hops = r["path"].split(" -> ")
-            n = int(r["packets_forwarded"])
-            total += n
-            if any({a, b} == GEANT for a, b in zip(hops, hops[1:])):
-                geant += n
+        with open(csv_path, encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                hops = r["path"].split(" -> ")
+                n = int(r["packets_forwarded"])
+                total += n
+                if any({a, b} == GEANT for a, b in zip(hops, hops[1:])):
+                    geant += n
         rows.append({
             "algorithm": algo, "load_ratio": load_ratio,
             "core_capacity_mbps": round(cfg["peak_offered_mbps"] / load_ratio), "seed": seed,
             "sent": g["total_packets_sent"], "received": g["total_packets_received"],
             "lost": g["total_packets_lost"], "unaccounted": g["total_packets_unaccounted"],
             "loss_pct": g["packet_loss_rate_percent"],
+            "goodput_mbps": g.get("aggregate_goodput_mbps", 0),
+            "reordering_pct": g.get("reordering_rate_percent", 0),
             "latency_avg_ms": g["latency_avg_ms"], "latency_p99_ms": g["latency_p99_ms"],
             "path_switches": g["total_path_switches"],
+            "goodput_jfi": fair.get("global_jfi", ""),
+            "core_load_jfi": fair.get("core_link_load_jfi", ""),
+            "peak_core_share": fair.get("peak_core_link_share", ""),
             "geant_i2_share": round(geant / total, 4) if total else None,
         })
     return rows

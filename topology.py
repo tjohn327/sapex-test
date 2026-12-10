@@ -15,10 +15,12 @@ class Topology:
         self._load_from_json(filename)
 
     def _load_from_json(self, filename):
-        with open(filename, 'r') as f:
+        with open(filename, 'r', encoding='utf-8') as f:
             topo_data = json.load(f)
 
         for isd_as, as_details in topo_data.items():
+            if isd_as == "_metadata" or not isinstance(as_details, dict):
+                continue
             if as_details.get("core", False):
                 self.core_ases.add(isd_as)
 
@@ -46,6 +48,8 @@ class Topology:
 
         # Add links between routers
         for isd_as, as_details in topo_data.items():
+            if isd_as == "_metadata" or not isinstance(as_details, dict):
+                continue
             for router_id, router_details in as_details.get("border_routers", {}).items():
                 local_router_id = f"{isd_as}-{router_id}"
                 for link in router_details.get("interfaces", []):
@@ -84,6 +88,36 @@ class Topology:
         
     def get_node(self, node_id):
         return self.nodes.get(node_id)
+
+    def shortest_intra_as_path(self, as_id, from_router_id, to_router_id):
+        """
+        Return the single shortest intra-AS router path between two border routers
+        within *as_id* (weighted by link latency).
+
+        In SCION, intra-AS forwarding between an ingress and egress border router
+        is handled by the AS's internal IGP and is opaque to end-hosts; enumerating
+        arbitrary multi-hop intra-AS detours would fabricate duplicate SCION paths
+        that traverse the exact same inter-AS links.
+        """
+        if from_router_id == to_router_id:
+            return [from_router_id]
+        if from_router_id not in self.graph or to_router_id not in self.graph:
+            return []
+
+        as_routers = self.as_border_routers.get(as_id, [])
+        if from_router_id not in as_routers or to_router_id not in as_routers:
+            return []
+
+        as_subgraph = self.graph.subgraph(as_routers)
+        try:
+            return nx.shortest_path(
+                as_subgraph,
+                source=from_router_id,
+                target=to_router_id,
+                weight="latency",
+            )
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            return []
 
     def all_router_paths(self, from_router_id, to_router_id):
         """

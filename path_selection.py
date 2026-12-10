@@ -94,6 +94,40 @@ class PathSelectionAlgorithm(ABC):
                 return False
         return True
 
+    @staticmethod
+    def extract_as_from_router_id(router_id):
+        """Extract ISD-AS from router ID (e.g., '71-20965-br-fra-1' -> '71-20965')."""
+        if '-br' in router_id:
+            return router_id.split('-br')[0]
+        return router_id
+
+    @classmethod
+    def get_inter_as_links(cls, router_path):
+        """
+        Extract directed inter-AS links (SCION border-router interface pairs)
+        traversed by *router_path*, excluding opaque intra-AS hops.
+
+        Each tuple (r_out, r_in) uniquely identifies a SCION inter-AS link
+        (egress interface on AS_a -> ingress interface on AS_b), distinguishing
+        parallel interfaces attached to the same border router (e.g., br-fra-2 -> br-i2-2
+        vs. br-fra-2 -> br-switch-1).
+        """
+        links = []
+        for a, b in zip(router_path, router_path[1:]):
+            if cls.extract_as_from_router_id(a) != cls.extract_as_from_router_id(b):
+                links.append((a, b))
+        return links
+
+    def topology_path_latency(self, router_path):
+        """Sum static propagation latencies along *router_path* from topology weights."""
+        total = 0.0
+        for src, dst in zip(router_path, router_path[1:]):
+            if self.topology.graph.has_edge(src, dst):
+                total += self.topology.graph[src][dst].get('latency', 0.0)
+            else:
+                total += 10_000.0
+        return total
+
     def set_link_state(self, a, b, up):
         key = frozenset((a, b))
         if up:

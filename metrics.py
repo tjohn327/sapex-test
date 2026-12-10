@@ -21,7 +21,8 @@ class MetricsCollector:
     Attach to a Simulation instance to automatically gather data.
     """
 
-    def __init__(self):
+    def __init__(self, topology=None):
+        self.topology = topology
         # --- Per-flow tracking ---
         # flow_name -> list of latencies (ms)
         self.flow_latencies = defaultdict(list)
@@ -31,8 +32,12 @@ class MetricsCollector:
         self.flow_packets_sent = defaultdict(int)
         # flow_name -> count of received packets
         self.flow_packets_received = defaultdict(int)
-        # flow_name -> bytes sent
+        # flow_name -> bytes sent / received
         self.flow_bytes_sent = defaultdict(int)
+        self.flow_bytes_received = defaultdict(int)
+        # flow_name -> sequence tracking for packet reordering
+        self.flow_max_seq = {}
+        self.flow_reordered_packets = defaultdict(int)
         # flow_name -> first packet send time (sim ms)
         self.flow_start_time = {}
         # flow_name -> last packet receive time (sim ms)
@@ -40,19 +45,24 @@ class MetricsCollector:
         # flow_name -> list of (sim_time, path_tuple) to track switches
         self.flow_path_history = defaultdict(list)
 
-        # --- Per-path tracking ---
+        # --- Per-path & per-link tracking ---
         # path_tuple -> total packets forwarded
         self.path_packet_count = defaultdict(int)
         # path_tuple -> total bytes forwarded
         self.path_bytes = defaultdict(int)
         # (from_node, to_node) -> {flow_name -> bytes_sent}
         self.link_flow_bytes = defaultdict(lambda: defaultdict(int))
+        # (from_node, to_node) -> total bytes across inter-AS links only
+        self.inter_as_link_bytes = defaultdict(int)
 
         # --- Global tracking ---
         self.all_latencies = []
         self.total_packets_sent = 0
         self.total_packets_received = 0
         self.total_packets_lost = 0
+        self.total_bytes_sent = 0
+        self.total_bytes_received = 0
+        self.total_reordered_packets = 0
 
         # Wall-clock timing
         self._wall_start = None
@@ -83,33 +93,50 @@ class MetricsCollector:
         self.flow_packets_sent[flow_name] += 1
         self.flow_bytes_sent[flow_name] += packet_size
         self.total_packets_sent += 1
+        self.total_bytes_sent += packet_size
 
         path_tuple = tuple(path)
-        self.path_packet_count[path_tuple] += 1
-        self.path_bytes[path_tuple] += packet_size
+        if path_tuple:
+            self.path_packet_count[path_tuple] += 1
+            self.path_bytes[path_tuple] += packet_size
 
-        for from_node, to_node in zip(path_tuple[:-1], path_tuple[1:]):
-            self.link_flow_bytes[(from_node, to_node)][flow_name] += packet_size
+            for from_node, to_node in zip(path_tuple[:-1], path_tuple[1:]):
+                self.link_flow_bytes[(from_node, to_node)][flow_name] += packet_size
+                if self._extract_as(from_node) != self._extract_as(to_node):
+                    self.inter_as_link_bytes[(from_node, to_node)] += packet_size
 
         if flow_name not in self.flow_start_time:
             self.flow_start_time[flow_name] = sim_time
 
-    def record_packet_received(self, flow_name, sim_time, latency, packet_size=None):
+    def record_packet_received(self, flow_name, sim_time, latency, packet_size=1500, seq_num=None):
         """Record a packet being received."""
         if isinstance(sim_time, str) and packet_size is not None:
             # Legacy call signature: (flow_name, app_name, sim_time, latency)
             sim_time, latency = latency, packet_size
+            packet_size = 1500
 
         if not isinstance(sim_time, (int, float)):
             sim_time = 0
         if not isinstance(latency, (int, float)):
             latency = 0
+        if packet_size is None:
+            packet_size = 1500
 
         self.flow_latencies[flow_name].append(latency)
         self.flow_packets_received[flow_name] += 1
-        self.flow_end_time[flow_name] = sim_time
+        self.flow_bytes_received[flow_name] += packet_size
+        self.flow_end_time[flow_name] = max(self.flow_end_time.get(flow_name, 0), sim_time)
         self.total_packets_received += 1
+        self.total_bytes_received += packet_size
         self.all_latencies.append(latency)
+
+        if seq_num is not None:
+            prev_max = self.flow_max_seq.get(flow_name)
+            if prev_max is None or seq_num > prev_max:
+                self.flow_max_seq[flow_name] = seq_num
+            elif seq_num < prev_max:
+                self.flow_reordered_packets[flow_name] += 1
+                self.total_reordered_packets += 1
 
     def record_packet_loss(self, flow_name):
         """Record a packet loss."""
@@ -134,12 +161,16 @@ class MetricsCollector:
         received = self.flow_packets_received.get(flow_name, 0)
         lost = self.flow_packet_loss.get(flow_name, 0)
         bytes_sent = self.flow_bytes_sent.get(flow_name, 0)
+        bytes_received = self.flow_bytes_received.get(flow_name, 0)
+        reordered = self.flow_reordered_packets.get(flow_name, 0)
         start = self.flow_start_time.get(flow_name, 0)
         end = self.flow_end_time.get(flow_name, 0)
 
         transfer_time = end - start if end > start else 0
         loss_rate = (lost / sent * 100) if sent > 0 else 0
-        throughput_mbps = (bytes_sent * 8 / (transfer_time * 1000)) if transfer_time > 0 else 0
+        goodput_mbps = (bytes_received * 8 / (transfer_time * 1000)) if transfer_time > 0 else 0
+        offered_rate_mbps = (bytes_sent * 8 / (transfer_time * 1000)) if transfer_time > 0 else 0
+        reordering_rate = (reordered / received * 100) if received > 0 else 0
         unaccounted = max(0, sent - received - lost)
 
         stats = {
@@ -149,8 +180,13 @@ class MetricsCollector:
             "packets_unaccounted": unaccounted,
             "loss_rate_percent": round(loss_rate, 4),
             "bytes_sent": bytes_sent,
+            "bytes_received": bytes_received,
             "transfer_time_ms": round(transfer_time, 2),
-            "throughput_mbps": round(throughput_mbps, 4),
+            "throughput_mbps": round(goodput_mbps, 4),
+            "goodput_mbps": round(goodput_mbps, 4),
+            "offered_rate_mbps": round(offered_rate_mbps, 4),
+            "reordered_packets": reordered,
+            "reordering_rate_percent": round(reordering_rate, 4),
             "path_switches": self.get_path_switch_count(flow_name),
         }
 
@@ -199,6 +235,16 @@ class MetricsCollector:
         total_lost = self.total_packets_lost
         total_unaccounted = max(0, total_sent - total_received - total_lost)
         loss_rate = (total_lost / total_sent * 100) if total_sent > 0 else 0
+        reordering_rate = (self.total_reordered_packets / total_received * 100) if total_received > 0 else 0
+
+        if self.flow_start_time and self.flow_end_time:
+            active_span_ms = max(self.flow_end_time.values()) - min(self.flow_start_time.values())
+            aggregate_goodput_mbps = (
+                (self.total_bytes_received * 8) / (active_span_ms * 1000)
+                if active_span_ms > 0 else 0.0
+            )
+        else:
+            aggregate_goodput_mbps = 0.0
 
         stats = {
             "total_packets_sent": total_sent,
@@ -206,6 +252,11 @@ class MetricsCollector:
             "total_packets_lost": total_lost,
             "total_packets_unaccounted": total_unaccounted,
             "packet_loss_rate_percent": round(loss_rate, 4),
+            "total_bytes_sent": self.total_bytes_sent,
+            "total_bytes_received": self.total_bytes_received,
+            "aggregate_goodput_mbps": round(aggregate_goodput_mbps, 4),
+            "total_reordered_packets": self.total_reordered_packets,
+            "reordering_rate_percent": round(reordering_rate, 4),
             "total_path_switches": self.get_total_path_switches(),
         }
 
@@ -236,37 +287,64 @@ class MetricsCollector:
         return stats
 
     def get_fairness_stats(self):
-        """Compute Jain's Fairness Index globally and per link.
+        """Compute Jain's Fairness Index over per-flow goodput and core-link load balance.
 
-        Global JFI is computed on per-flow *effective throughput*
-        (bytes_sent / transfer_time_ms) rather than raw bytes_sent.
-        Using raw bytes_sent is not meaningful because the volume each flow
-        sends is fixed by the scenario file and is identical across all
-        algorithms, so JFI would always be ~1.0 regardless of how well the
-        algorithm distributes load.  Throughput captures the actual service
-        quality a flow received: flows assigned to congested or high-latency
-        paths have longer transfer times and therefore lower throughput, which
-        is correctly reflected as unfairness in the index.
-
-        Per-link JFI is still byte-based (bytes each flow sends over a shared
-        link), which measures how evenly flows are spread across a link.
-
-        Only flows that both sent bytes and completed (have a recorded end
-        time) are included in the global JFI.
+        1. Global JFI (goodput_jfi): Computed over per-flow *goodput*
+           (bytes_received / transfer_time_ms) across ALL started flows (flows with
+           0 received bytes contribute 0.0 rather than being omitted). Unlike
+           bytes_sent / transfer_time, goodput properly penalizes packet loss and
+           outage blackholes.
+        2. Core-link load balance (core_link_load_jfi, peak_core_link_share):
+           Measures how evenly inter-AS core traffic is balanced across core-to-core
+           links (including 0-byte unused core links when topology is attached so
+           thundering-herd concentration on 1 link is penalized, not rewarded).
+        3. Legacy per_link dict: Kept for backward CSV compatibility.
         """
-        throughput_values = []
+        goodput_values = []
         for flow_name, bytes_sent in self.flow_bytes_sent.items():
             if bytes_sent <= 0:
                 continue
+            bytes_received = self.flow_bytes_received.get(flow_name, 0)
             start = self.flow_start_time.get(flow_name)
             end = self.flow_end_time.get(flow_name)
-            if start is None or end is None:
-                continue
-            transfer_time = end - start
-            if transfer_time > 0:
-                throughput_values.append(bytes_sent / transfer_time)
+            if start is None or end is None or end <= start or bytes_received <= 0:
+                goodput_values.append(0.0)
+            else:
+                goodput_values.append(bytes_received / (end - start))
 
-        global_jfi = self._jains_fairness_index(throughput_values)
+        global_jfi = self._jains_fairness_index(goodput_values)
+
+        # Core inter-AS load-balance metrics (bidirectional core-to-core links).
+        core_link_totals = {}
+        if self.topology is not None and getattr(self.topology, "core_ases", None):
+            core_ases = self.topology.core_ases
+            for u, v in self.topology.graph.edges():
+                as_u = self._extract_as(u)
+                as_v = self._extract_as(v)
+                if as_u != as_v and as_u in core_ases and as_v in core_ases:
+                    canon = tuple(sorted((u, v)))
+                    core_link_totals[canon] = 0
+            for (u, v), nbytes in self.inter_as_link_bytes.items():
+                as_u = self._extract_as(u)
+                as_v = self._extract_as(v)
+                if as_u in core_ases and as_v in core_ases:
+                    canon = tuple(sorted((u, v)))
+                    core_link_totals[canon] = core_link_totals.get(canon, 0) + nbytes
+        else:
+            for (u, v), nbytes in self.inter_as_link_bytes.items():
+                canon = tuple(sorted((u, v)))
+                core_link_totals[canon] = core_link_totals.get(canon, 0) + nbytes
+
+        core_bytes_list = list(core_link_totals.values())
+        total_core_bytes = sum(core_bytes_list)
+        if total_core_bytes > 0:
+            core_link_load_jfi = self._jains_fairness_index(core_bytes_list)
+            peak_core_link_share = max(core_bytes_list) / total_core_bytes
+            max_core_link_bytes = max(core_bytes_list)
+        else:
+            core_link_load_jfi = 0.0
+            peak_core_link_share = 0.0
+            max_core_link_bytes = 0
 
         per_link = {}
         for link_key, flow_dict in self.link_flow_bytes.items():
@@ -280,7 +358,13 @@ class MetricsCollector:
                 "flow_bytes": active_flows,
             }
 
-        return {"global_jfi": round(global_jfi, 6), "per_link": per_link}
+        return {
+            "global_jfi": round(global_jfi, 6),
+            "core_link_load_jfi": round(core_link_load_jfi, 6),
+            "peak_core_link_share": round(peak_core_link_share, 6),
+            "max_core_link_bytes": max_core_link_bytes,
+            "per_link": per_link,
+        }
     
     def get_average_per_link_jfi(self):
         """
@@ -351,6 +435,14 @@ class MetricsCollector:
         mean = sum(values) / len(values)
         variance = sum((x - mean) ** 2 for x in values) / (len(values) - 1)
         return variance ** 0.5
+
+    @staticmethod
+    def _extract_as(node_id):
+        if '-br' in node_id:
+            return node_id.split('-br')[0]
+        if ',' in node_id:
+            return node_id.split(',')[0]
+        return node_id
 
     @staticmethod
     def _is_path_like(value):

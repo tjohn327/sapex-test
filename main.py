@@ -10,6 +10,10 @@ from algorithms.lowest_latency import LowestLatencyAlgorithm
 from algorithms.lowest_hop_count import LowestHopCountAlgorithm
 from algorithms.round_robin import RoundRobinAlgorithm
 from algorithms.random_path import RandomPathAlgorithm
+from algorithms.dynamic_min_rtt import DynamicMinRttAlgorithm
+from algorithms.static_ecmp import StaticEcmpAlgorithm
+from algorithms.epsilon_greedy import EpsilonGreedyAlgorithm
+from algorithms.power_of_two import PowerOfTwoChoicesAlgorithm
 from metrics import MetricsCollector
 from result_logger import ResultLogger
 
@@ -21,12 +25,16 @@ ALGORITHMS = {
     "lowest_hop_count": LowestHopCountAlgorithm,
     "round_robin": RoundRobinAlgorithm,
     "random": RandomPathAlgorithm,
+    "dynamic_min_rtt": DynamicMinRttAlgorithm,
+    "static_ecmp": StaticEcmpAlgorithm,
+    "epsilon_greedy": EpsilonGreedyAlgorithm,
+    "power_of_two": PowerOfTwoChoicesAlgorithm,
 }
 
 
 def load_config(config_path):
     """Load configuration from a JSON file."""
-    with open(config_path, 'r') as f:
+    with open(config_path, 'r', encoding='utf-8') as f:
         return json.load(f)
 
 
@@ -176,8 +184,11 @@ def main():
             algo.lambda_div = params["lambda_div"]
         if "point_budget" in params:
             algo.point_budget = params["point_budget"]
-    
-    # Attach metrics collector to simulation
+        if hasattr(algo, 'epsilon') and "epsilon" in params:
+            algo.epsilon = params["epsilon"]
+
+    # Attach topology and metrics collector to simulation
+    metrics.topology = sim.topology
     sim.metrics_collector = metrics
     
     # Run until the simulation coroutine finishes; this avoids getting stuck on

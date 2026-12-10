@@ -68,7 +68,7 @@ class Simulation:
         if not os.path.isfile(filename):
             raise FileNotFoundError(f"Traffic scenario file '{filename}' not found.")
 
-        with open(filename, 'r') as f:
+        with open(filename, 'r', encoding='utf-8') as f:
             scenario = json.load(f)
 
         scenario_dir = os.path.dirname(os.path.abspath(filename))
@@ -84,7 +84,7 @@ class Simulation:
                     f"Traffic file '{traffic_ref}' resolved to '{traffic_path}' was not found."
                 )
 
-            with open(traffic_path, 'r') as f:
+            with open(traffic_path, 'r', encoding='utf-8') as f:
                 traffic = json.load(f)
 
             loaded['flows'] = traffic.get('flows', [])
@@ -230,28 +230,10 @@ class Simulation:
         # start_time_ms + num_packets ms of simulation time.)
         config_params = getattr(self, 'config_parameters', {})
         override_num_packets = config_params.get('num_packets')
-        if override_num_packets is not None:
+        if override_num_packets is not None and self.traffic_scenario.get('flows'):
             max_start_ms = max(
-                f.get('start_time_ms', 0) for f in self.traffic_scenario['flows']
-            )
-            required_duration_ms = max_start_ms + override_num_packets + 1000  # 1 s buffer
-            if required_duration_ms > self.traffic_scenario.get('duration_ms', 0):
-                print(
-                    f"Extending simulation duration to {required_duration_ms}ms "
-                    f"to accommodate {override_num_packets} packets per flow."
-                )
-                self.traffic_scenario['duration_ms'] = required_duration_ms
-
-
-        # Apply num_packets from experiment config_parameters to each flow, and extend
-        # duration_ms so the simulation runs long enough for all packets to be sent.
-        # (Each flow sends 1 packet per ms, so a flow starting at start_time_ms needs
-        # start_time_ms + num_packets ms of simulation time.)
-        config_params = getattr(self, 'config_parameters', {})
-        override_num_packets = config_params.get('num_packets')
-        if override_num_packets is not None:
-            max_start_ms = max(
-                f.get('start_time_ms', 0) for f in self.traffic_scenario['flows']
+                max(f.get('start_time_ms', 0), self.env.now)
+                for f in self.traffic_scenario['flows']
             )
             required_duration_ms = max_start_ms + override_num_packets + 1000  # 1 s buffer
             if required_duration_ms > self.traffic_scenario.get('duration_ms', 0):
