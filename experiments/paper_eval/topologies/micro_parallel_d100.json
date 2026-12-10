@@ -1,0 +1,225 @@
+{
+ "_metadata": {
+  "description": "Analytical 3-path parallel congestion game (D=100ms)"
+ },
+ "71-100": {
+  "core": true,
+  "border_routers": {
+   "br-c1": {
+    "interfaces": [
+     {
+      "isd_as": "71-1",
+      "neighbor_router": "br-src",
+      "latency_ms": 50,
+      "bandwidth_mbps": 60
+     },
+     {
+      "isd_as": "71-2",
+      "neighbor_router": "br-dst",
+      "latency_ms": 50,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {}
+ },
+ "71-101": {
+  "core": true,
+  "border_routers": {
+   "br-c2": {
+    "interfaces": [
+     {
+      "isd_as": "71-1",
+      "neighbor_router": "br-src",
+      "latency_ms": 70,
+      "bandwidth_mbps": 60
+     },
+     {
+      "isd_as": "71-2",
+      "neighbor_router": "br-dst",
+      "latency_ms": 70,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {}
+ },
+ "71-102": {
+  "core": true,
+  "border_routers": {
+   "br-c3": {
+    "interfaces": [
+     {
+      "isd_as": "71-1",
+      "neighbor_router": "br-src",
+      "latency_ms": 110,
+      "bandwidth_mbps": 60
+     },
+     {
+      "isd_as": "71-2",
+      "neighbor_router": "br-dst",
+      "latency_ms": 110,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {}
+ },
+ "71-1": {
+  "core": false,
+  "border_routers": {
+   "br-src": {
+    "interfaces": [
+     {
+      "isd_as": "71-100",
+      "neighbor_router": "br-c1",
+      "latency_ms": 50,
+      "bandwidth_mbps": 60
+     },
+     {
+      "isd_as": "71-101",
+      "neighbor_router": "br-c2",
+      "latency_ms": 70,
+      "bandwidth_mbps": 60
+     },
+     {
+      "isd_as": "71-102",
+      "neighbor_router": "br-c3",
+      "latency_ms": 110,
+      "bandwidth_mbps": 60
+     }
+    ]
+   }
+  },
+  "hosts": {
+   "src1": {
+    "addr": "10.1.0.1"
+   },
+   "src2": {
+    "addr": "10.1.0.2"
+   },
+   "src3": {
+    "addr": "10.1.0.3"
+   },
+   "src4": {
+    "addr": "10.1.0.4"
+   },
+   "src5": {
+    "addr": "10.1.0.5"
+   },
+   "src6": {
+    "addr": "10.1.0.6"
+   },
+   "src7": {
+    "addr": "10.1.0.7"
+   },
+   "src8": {
+    "addr": "10.1.0.8"
+   },
+   "src9": {
+    "addr": "10.1.0.9"
+   },
+   "src10": {
+    "addr": "10.1.0.10"
+   },
+   "src11": {
+    "addr": "10.1.0.11"
+   },
+   "src12": {
+    "addr": "10.1.0.12"
+   },
+   "src13": {
+    "addr": "10.1.0.13"
+   },
+   "src14": {
+    "addr": "10.1.0.14"
+   },
+   "src15": {
+    "addr": "10.1.0.15"
+   },
+   "src16": {
+    "addr": "10.1.0.16"
+   }
+  }
+ },
+ "71-2": {
+  "core": false,
+  "border_routers": {
+   "br-dst": {
+    "interfaces": [
+     {
+      "isd_as": "71-100",
+      "neighbor_router": "br-c1",
+      "latency_ms": 50,
+      "bandwidth_mbps": 1000
+     },
+     {
+      "isd_as": "71-101",
+      "neighbor_router": "br-c2",
+      "latency_ms": 70,
+      "bandwidth_mbps": 1000
+     },
+     {
+      "isd_as": "71-102",
+      "neighbor_router": "br-c3",
+      "latency_ms": 110,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {
+   "dst1": {
+    "addr": "10.2.0.1"
+   },
+   "dst2": {
+    "addr": "10.2.0.2"
+   },
+   "dst3": {
+    "addr": "10.2.0.3"
+   },
+   "dst4": {
+    "addr": "10.2.0.4"
+   },
+   "dst5": {
+    "addr": "10.2.0.5"
+   },
+   "dst6": {
+    "addr": "10.2.0.6"
+   },
+   "dst7": {
+    "addr": "10.2.0.7"
+   },
+   "dst8": {
+    "addr": "10.2.0.8"
+   },
+   "dst9": {
+    "addr": "10.2.0.9"
+   },
+   "dst10": {
+    "addr": "10.2.0.10"
+   },
+   "dst11": {
+    "addr": "10.2.0.11"
+   },
+   "dst12": {
+    "addr": "10.2.0.12"
+   },
+   "dst13": {
+    "addr": "10.2.0.13"
+   },
+   "dst14": {
+    "addr": "10.2.0.14"
+   },
+   "dst15": {
+    "addr": "10.2.0.15"
+   },
+   "dst16": {
+    "addr": "10.2.0.16"
+   }
+  }
+ }
+}

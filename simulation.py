@@ -181,10 +181,27 @@ class Simulation:
         print(f"Drain phase reached max duration at t={self.env.now:.2f}ms.")
 
     def run(self):
-        print("Starting beaconing process...")
-        self.topology.initiate_beaconing(self.path_selection_algorithm)
-        # Give beaconing some time to propagate
-        yield self.env.timeout(2000)
+        config_params = getattr(self, 'config_parameters', {})
+        fast_discovery = config_params.get(
+            "fast_segment_discovery",
+            self.traffic_scenario.get("fast_segment_discovery", False),
+        )
+        if fast_discovery and hasattr(self.path_selection_algorithm, "discover_scion_segments"):
+            pairs = list({
+                (str(f.get('source', '')).split(',')[0], str(f.get('destination', '')).split(',')[0])
+                for f in self.traffic_scenario.get('flows', [])
+            })
+            self.path_selection_algorithm.discover_scion_segments(
+                pairs=pairs,
+                max_core_paths=int(config_params.get("max_core_paths", 6)),
+                max_combined_per_pair=int(config_params.get("max_combined_per_pair", 12)),
+            )
+            yield self.env.timeout(2000)
+        else:
+            print("Starting beaconing process...")
+            self.topology.initiate_beaconing(self.path_selection_algorithm)
+            # Give beaconing some time to propagate
+            yield self.env.timeout(2000)
 
         print("\nAll available paths discovered:")
         for (src, dst), paths in self.path_selection_algorithm.path_store.items():

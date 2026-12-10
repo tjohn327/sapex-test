@@ -21,8 +21,13 @@ class MetricsCollector:
     Attach to a Simulation instance to automatically gather data.
     """
 
-    def __init__(self, topology=None):
+    def __init__(self, topology=None, enable_timeseries=False, timeseries_bin_ms=200.0):
         self.topology = topology
+        self.enable_timeseries = enable_timeseries
+        self.timeseries_bin_ms = float(timeseries_bin_ms)
+        self.ts_bytes_received = defaultdict(int)
+        self.ts_packets_lost = defaultdict(int)
+        self.ts_packets_sent = defaultdict(int)
         # --- Per-flow tracking ---
         # flow_name -> list of latencies (ms)
         self.flow_latencies = defaultdict(list)
@@ -106,6 +111,9 @@ class MetricsCollector:
         self.flow_bytes_sent[flow_name] += packet_size
         self.total_packets_sent += 1
         self.total_bytes_sent += packet_size
+        if self.enable_timeseries:
+            b = int(sim_time // self.timeseries_bin_ms)
+            self.ts_packets_sent[b] += 1
 
         path_tuple = tuple(path)
         if path_tuple:
@@ -141,6 +149,9 @@ class MetricsCollector:
         self.total_packets_received += 1
         self.total_bytes_received += packet_size
         self.all_latencies.append(latency)
+        if self.enable_timeseries:
+            b = int(sim_time // self.timeseries_bin_ms)
+            self.ts_bytes_received[b] += packet_size
 
         if seq_num is not None:
             self.flow_unique_seqs_delivered[flow_name].add(seq_num)
@@ -160,10 +171,33 @@ class MetricsCollector:
                 self.flow_reordered_packets[flow_name] += 1
                 self.total_reordered_packets += 1
 
-    def record_packet_loss(self, flow_name):
+    def record_packet_loss(self, flow_name, sim_time=None):
         """Record a packet loss."""
         self.flow_packet_loss[flow_name] += 1
         self.total_packets_lost += 1
+        if self.enable_timeseries and sim_time is not None:
+            b = int(sim_time // self.timeseries_bin_ms)
+            self.ts_packets_lost[b] += 1
+
+    def get_timeseries(self):
+        """Return binned time-series [(t_ms, goodput_mbps, lost_pkts, sent_pkts)]."""
+        if not self.enable_timeseries:
+            return []
+        bins = set(self.ts_bytes_received.keys()) | set(self.ts_packets_lost.keys()) | set(self.ts_packets_sent.keys())
+        if not bins:
+            return []
+        lo, hi = min(bins), max(bins)
+        out = []
+        for b in range(lo, hi + 1):
+            t_ms = round(b * self.timeseries_bin_ms, 2)
+            gp_mbps = (self.ts_bytes_received.get(b, 0) * 8.0) / (self.timeseries_bin_ms * 1000.0)
+            out.append({
+                "t_ms": t_ms,
+                "goodput_mbps": round(gp_mbps, 4),
+                "lost_packets": self.ts_packets_lost.get(b, 0),
+                "sent_packets": self.ts_packets_sent.get(b, 0),
+            })
+        return out
 
     def record_path_switch(self, flow_name, sim_time, new_path):
         """Record a path switch event."""

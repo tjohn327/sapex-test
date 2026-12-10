@@ -21,6 +21,7 @@ from algorithms.power_of_two import PowerOfTwoChoicesAlgorithm
 from algorithms.floss import FlossAlgorithm
 from algorithms.cross import CrossAlgorithm
 from algorithms.mpquic_olia import MpquicOliaAlgorithm
+from algorithms.mpquic_uncoupled import MpquicUncoupledAlgorithm
 
 __all__ = [
     "LowestLatencyAlgorithm",
@@ -34,4 +35,5 @@ __all__ = [
     "FlossAlgorithm",
     "CrossAlgorithm",
     "MpquicOliaAlgorithm",
+    "MpquicUncoupledAlgorithm",
 ]

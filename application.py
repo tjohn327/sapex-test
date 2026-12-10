@@ -481,7 +481,7 @@ class Application:
     def notify_loss(self, packet):
         self.results["packet_loss"] += 1
         if self.metrics_collector:
-            self.metrics_collector.record_packet_loss(self.flow_name)
+            self.metrics_collector.record_packet_loss(self.flow_name, sim_time=self.env.now)
 
         if self.transport_mode == "cc":
             self.env.process(
@@ -506,6 +506,8 @@ class Application:
     def on_path_down(self, router_path):
         """Callback invoked when a path currently used by this flow fails."""
         if self.finished:
+            return
+        if getattr(self.path_selector, "enable_scmp_interface_invalidation", True) is False:
             return
         print(f"[{self.env.now:.2f}] App {self.app_id}: Path down notification received")
         p_tuple = tuple(router_path)

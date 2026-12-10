@@ -123,7 +123,7 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         eta=0.8,
         max_exp_step=1.5,
         epsilon_probe=0.003,
-        lambda_div=1.0,
+        lambda_div=2.0,
         w_delay=1.0,
         w_queue=2.5,
         w_loss=1.0,
@@ -189,6 +189,8 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         self._host_states = {}        # host_id -> _Sapex2HostState
         self._interface_cooldown = {} # frozenset({a, b}) -> (until_ms, fail_count)
         self._as_oracle_costs = {}    # optional Tier-2 intra-AS egress preference: (as_id, (r_out, r_in)) -> float
+        self.record_weight_history = False
+        self.weight_history = []      # optional [(now_ms, flow_key, {path_tuple: weight})]
 
     # ------------------------------------------------------------------
     # Helpers
@@ -226,9 +228,9 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
     # ------------------------------------------------------------------
 
     def set_link_state(self, a, b, up):
-        super().set_link_state(a, b, up)
         if not self.enable_scmp_interface_invalidation:
             return
+        super().set_link_state(a, b, up)
         key = frozenset((a, b))
         now = self._now_ms()
         if not up:
@@ -536,33 +538,54 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
 
         self._last_suppressed_paths[flow_key] = suppressed
         f_state.weights = weights
+        if self.record_weight_history:
+            self.weight_history.append((now, flow_key, dict(weights)))
         return dict(weights)
 
     def should_cap_subflow(self, path_tuple, weight, app_instance=None):
         """
         Decide whether a closed-loop CC subflow should be capped to probe-only cwnd.
-        Always cap UMCC-suppressed redundant paths sharing a detected bottleneck.
-        Otherwise cap high-RTT overflow paths (weight <= probe threshold) ONLY when
-        at least one faster active subflow is NOT loss-constrained (ssthresh intact).
+        1. Always cap UMCC-suppressed redundant paths sharing a detected bottleneck.
+        2. Otherwise cap high-RTT overflow paths (weight <= probe threshold) ONLY while
+           all uncapped peer subflows remain strictly uncongested (no loss backoff AND
+           queuing delay < 10% of base RTT). The moment early queuing or congestion
+           appears on any faster peer, unlock disjoint overflow subflows immediately.
         """
         flow_key = (
             getattr(app_instance, "flow_name", None)
             or getattr(app_instance, "app_id", None)
         )
-        if flow_key in self._last_suppressed_paths and path_tuple in self._last_suppressed_paths[flow_key]:
+        suppressed = self._last_suppressed_paths.get(flow_key, set())
+        if path_tuple in suppressed:
             return True
         if weight > self.probe_weight_cap_threshold:
             return False
         if app_instance is not None and getattr(app_instance, "_subflows", None):
-            # If any active faster subflow suffered congestion (exited initial slow start),
-            # keep disjoint overflow paths unblocked so bulk transfers avoid tail stalls.
-            active_sfs = [
-                app_instance._subflows[p]
-                for p in getattr(app_instance, "active_weights", {})
-                if p in app_instance._subflows and p != path_tuple
+            host_id = (
+                app_instance.source.node_id
+                if getattr(app_instance, "source", None) is not None
+                else None
+            )
+            h_state = self._host_states.get(host_id) if host_id is not None else None
+            now = self._now_ms()
+            uncapped_peers = [
+                (p, app_instance._subflows[p])
+                for p, pw in getattr(app_instance, "active_weights", {}).items()
+                if p in app_instance._subflows
+                and p != path_tuple
+                and p not in suppressed
+                and pw > self.probe_weight_cap_threshold
             ]
-            if active_sfs and all(sf.ssthresh < sf.max_cwnd for sf in active_sfs):
+            if not uncapped_peers:
                 return False
+            for p_peer, sf in uncapped_peers:
+                if sf.ssthresh < sf.max_cwnd:
+                    return False
+                if h_state is not None and p_peer in h_state.metrics:
+                    m = h_state.metrics[p_peer]
+                    _, q_delay, loss, ecn = m.decayed_state(now, self.decay_ms)
+                    if q_delay >= 0.10 * m.base_rtt_ms or loss > 0.005 or ecn > 0.02:
+                        return False
         return True
 
     def select_path(self, source_as, destination_as, app_instance=None):

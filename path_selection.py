@@ -252,6 +252,156 @@ class PathSelectionAlgorithm(ABC):
 
         return sum(self.probe_results[path_tuple]) / len(self.probe_results[path_tuple])
 
+    def discover_scion_segments(self, pairs=None, max_core_paths=6, max_combined_per_pair=12):
+        """
+        Fast, SCION-faithful valley-free segment discovery (up + [core] + down)
+        that scales to 100-500 AS multi-ISD topologies in milliseconds without
+        exponential beacon flooding.
+
+        Each combined path consists of:
+          - Up-segment: source leaf AS -> attached core AS (shortest AS path)
+          - Core-segment: up to *max_core_paths* lowest-latency simple core-AS paths
+          - Down-segment: destination core AS -> destination leaf AS
+        All intra-AS transitions use canonical shortest intra-AS router bridges.
+        """
+        topo = self.topology
+        core_ases = set(topo.core_ases)
+        all_ases = [a for a in topo.as_border_routers if topo.as_border_routers[a]]
+
+        # Build AS-level inter-domain adjacency: as_adj[a][b] = list of (r_a, r_b, lat)
+        as_adj = {a: {} for a in all_ases}
+        for u, v, data in topo.graph.edges(data=True):
+            if ',' in u or ',' in v:
+                continue
+            as_u = self.extract_as_from_router_id(u)
+            as_v = self.extract_as_from_router_id(v)
+            if as_u == as_v or as_u not in as_adj or as_v not in as_adj:
+                continue
+            lat = data.get("latency", 1.0)
+            as_adj[as_u].setdefault(as_v, []).append((u, v, lat))
+            as_adj[as_v].setdefault(as_u, []).append((v, u, lat))
+
+        # Core AS subgraph for k-shortest core segments
+        core_graph = nx.Graph()
+        for c in core_ases:
+            core_graph.add_node(c)
+        for c1 in core_ases:
+            for c2, links in as_adj.get(c1, {}).items():
+                if c2 in core_ases and c1 < c2:
+                    min_lat = min(x[2] for x in links)
+                    core_graph.add_edge(c1, c2, latency=min_lat)
+
+        # Cache k-shortest core-AS paths between core pairs
+        core_paths_cache = {}
+
+        def _core_paths(c_src, c_dst):
+            if c_src == c_dst:
+                return [[c_src]]
+            key = (c_src, c_dst)
+            if key not in core_paths_cache:
+                paths = []
+                try:
+                    for idx, p in enumerate(nx.shortest_simple_paths(core_graph, c_src, c_dst, weight="latency")):
+                        paths.append(p)
+                        if idx + 1 >= max_core_paths:
+                            break
+                except (nx.NetworkXNoPath, nx.NodeNotFound):
+                    pass
+                core_paths_cache[key] = paths
+            return core_paths_cache[key]
+
+        # Build up-segments (leaf -> core) via BFS over non-core ASes (up to depth 3)
+        def _up_as_paths(leaf_as):
+            if leaf_as in core_ases:
+                return [[leaf_as]]
+            results = []
+            queue = [[leaf_as]]
+            while queue:
+                cur = queue.pop(0)
+                if len(cur) > 4:
+                    continue
+                last = cur[-1]
+                for nbr in as_adj.get(last, {}):
+                    if nbr in cur:
+                        continue
+                    nxt = cur + [nbr]
+                    if nbr in core_ases:
+                        results.append(nxt)
+                    else:
+                        queue.append(nxt)
+            return results
+
+        def _as_path_to_router_paths(as_seq):
+            """Convert an AS sequence to canonical router-level path(s) via shortest intra-AS bridges."""
+            if len(as_seq) < 2:
+                return []
+            # Pick best inter-AS border link per hop (or all parallel inter-AS links if <=2 hops)
+            hop_choices = []
+            for a, b in zip(as_seq, as_seq[1:]):
+                links = sorted(as_adj[a][b], key=lambda x: x[2])
+                hop_choices.append(links[:2])  # allow up to 2 parallel inter-AS links per hop
+
+            built = [[]]
+            for links in hop_choices:
+                nxt_built = []
+                for prefix in built:
+                    for r_out, r_in, _ in links:
+                        if not prefix:
+                            nxt_built.append([r_out, r_in])
+                        else:
+                            prev_r = prefix[-1]
+                            mid_as = self.extract_as_from_router_id(prev_r)
+                            bridge = topo.shortest_intra_as_path(mid_as, prev_r, r_out)
+                            if bridge:
+                                nxt_built.append(prefix + bridge[1:] + [r_in])
+                built = nxt_built[:max_combined_per_pair]
+                if not built:
+                    break
+            return built
+
+        if pairs is None:
+            pairs = [(s, d) for s in all_ases for d in all_ases if s != d]
+
+        up_cache = {a: _up_as_paths(a) for a in {p[0] for p in pairs} | {p[1] for p in pairs}}
+
+        for src_as, dst_as in pairs:
+            if src_as == dst_as:
+                continue
+            as_candidates = []
+            # Direct neighbor peering shortcut (if directly connected)
+            if dst_as in as_adj.get(src_as, {}):
+                as_candidates.append([src_as, dst_as])
+
+            for up in up_cache.get(src_as, []):
+                c_src = up[-1]
+                for down_rev in up_cache.get(dst_as, []):
+                    c_dst = down_rev[-1]
+                    down = list(reversed(down_rev))
+                    for cpath in _core_paths(c_src, c_dst):
+                        full = up[:-1] + cpath + down[1:]
+                        # Reject AS loops
+                        if len(full) == len(set(full)):
+                            as_candidates.append(full)
+
+            # Deduplicate AS paths & expand to router paths sorted by static latency
+            seen_r = set()
+            router_paths = []
+            seen_as = set()
+            for ap in as_candidates:
+                t_ap = tuple(ap)
+                if t_ap in seen_as:
+                    continue
+                seen_as.add(t_ap)
+                for rp in _as_path_to_router_paths(ap):
+                    t_rp = tuple(rp)
+                    if t_rp not in seen_r:
+                        seen_r.add(t_rp)
+                        router_paths.append(rp)
+
+            router_paths.sort(key=self.topology_path_latency)
+            if router_paths:
+                self.path_store[(src_as, dst_as)] = router_paths[:max_combined_per_pair]
+
     def discover_paths(self, use_graph_traversal=False):
         """
         Optional discovery process that finds all simple paths using graph traversal.
