@@ -15,7 +15,11 @@ class PathSelectionAlgorithm(ABC):
         self.probe_counter = 0
         self.env = None  # Will be set by simulation
         self.probe_hosts = {}  # {as_id: host} for sending probes
-        self.down_links = set()  # frozenset({router_a, router_b}) of failed links
+        self.down_links = set()  # frozenset({router_a, router_b}) of globally failed links
+        # Per-host reactive SCMP revocation cache: host_id -> {frozenset({a, b}): expiry_ms}
+        self._host_revocations = {}
+        self.default_revocation_ttl_ms = 5000.0
+        self.enable_scmp_interface_invalidation = True
 
     @abstractmethod
     def select_path(self, source_as, destination_as):
@@ -73,20 +77,57 @@ class PathSelectionAlgorithm(ABC):
         print(f"Affected AS pairs: {affected_pairs}")
         return affected_pairs
 
-    def is_path_available(self, router_path):
+    def on_scmp_interface_down(self, host_id, a, b, now_ms=None, ttl_ms=None):
         """
-        Check if a path is currently available (not marked down).
+        Handle a reactive SCMP External Interface Down message received at *host_id*
+        for AS-scoped inter-AS interface pair (a, b). Records a per-host revocation
+        entry with finite TTL (no global broadcast, no magical path_up push).
+        """
+        if not self.enable_scmp_interface_invalidation:
+            return
+        if now_ms is None:
+            if self.env is not None:
+                now_ms = self.env.now
+            elif self.topology is not None and getattr(self.topology, "env", None) is not None:
+                now_ms = self.topology.env.now
+            else:
+                now_ms = 0.0
+        ttl = float(self.default_revocation_ttl_ms if ttl_ms is None else ttl_ms)
+        key = frozenset((a, b))
+        rev_map = self._host_revocations.setdefault(host_id, {})
+        rev_map[key] = max(rev_map.get(key, 0.0), now_ms + ttl)
 
-        Args:
-            router_path (list): Router sequence to check
+    @staticmethod
+    def _extract_host_id(app_instance, source_as):
+        if app_instance is not None and getattr(app_instance, "source", None) is not None:
+            return app_instance.source.node_id
+        return source_as
 
-        Returns:
-            bool: True if path is available, False otherwise
+    def _current_sim_time(self):
+        if self.env is not None:
+            return self.env.now
+        if self.topology is not None and getattr(self.topology, "env", None) is not None:
+            return self.topology.env.now
+        return 0.0
+
+    def is_path_available(self, router_path, host_id=None):
+        """
+        Check if a path is currently available (not marked down globally or
+        revoked via SCMP at *host_id*).
         """
         path_tuple = tuple(router_path)
         if self.down_links and any(frozenset(pair) in self.down_links
                                    for pair in zip(path_tuple, path_tuple[1:])):
             return False
+
+        if host_id is not None and host_id in self._host_revocations:
+            rev_map = self._host_revocations[host_id]
+            if rev_map:
+                now = self._current_sim_time()
+                for pair in zip(path_tuple, path_tuple[1:]):
+                    exp = rev_map.get(frozenset(pair))
+                    if exp is not None and now < exp:
+                        return False
 
         # Check if this path is in any unavailable set
         for unavail_set in self.unavailable_paths.values():

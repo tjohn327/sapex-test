@@ -19,6 +19,8 @@ from algorithms.floss import FlossAlgorithm
 from algorithms.cross import CrossAlgorithm
 from algorithms.mpquic_olia import MpquicOliaAlgorithm
 from algorithms.mpquic_uncoupled import MpquicUncoupledAlgorithm
+from algorithms.disjoint_olia import DisjointOliaAlgorithm
+from algorithms.disjoint_umcc import DisjointUmccAlgorithm
 from metrics import MetricsCollector
 from result_logger import ResultLogger
 
@@ -40,6 +42,8 @@ ALGORITHMS = {
     "cross": CrossAlgorithm,
     "mpquic_olia": MpquicOliaAlgorithm,
     "mpquic_uncoupled": MpquicUncoupledAlgorithm,
+    "disjoint_olia": DisjointOliaAlgorithm,
+    "disjoint_umcc": DisjointUmccAlgorithm,
 }
 
 

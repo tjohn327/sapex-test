@@ -68,8 +68,9 @@ class LowestLatencyAlgorithm(PathSelectionAlgorithm):
         if not candidates:
             return None
 
-        # Keep only paths whose links are currently up
-        candidates = [p for p in candidates if self.is_path_available(p)]
+        host_id = self._extract_host_id(app_instance, source_as)
+        # Keep only paths whose links are currently up (and not SCMP-revoked at host_id)
+        candidates = [p for p in candidates if self.is_path_available(p, host_id=host_id)]
         if not candidates:
             return None
 

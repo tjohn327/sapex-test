@@ -238,6 +238,189 @@ def generate_micro_bridge_access():
     print(f"Wrote {os.path.relpath(out, REPO)}")
 
 
+def generate_micro_bridge_sweep():
+    """
+    Single-Homed Access-Bridge Capacity Sweep (Exp 3C):
+      C_bridge in {40, 50, 60, 80, 100} Mbps feeding two disjoint 40 Mbps core trunks
+      (80 Mbps aggregate downstream). Stub AS 71-1 hosts both an MP flow (10.1.0.1)
+      and a competing single-path TCP flow (10.1.0.2) sharing the stub access bridge.
+      - When C_bridge < 80 Mbps (40, 50, 60 Mbps): e_bridge is the true bottleneck!
+        Uncoupled bridge exclusion violates TCP fairness (~66% share), whereas SAPEX's
+        Tier-2 selective OLIA coupling restores fair ~50% sharing.
+      - When C_bridge >= 80 Mbps (100 Mbps): downstream trunks are bottlenecks; Tier-2
+        selective OLIA coupling fills both trunks without vanilla UMCC's -40% collapse.
+    """
+    for cap_b in (40, 50, 60, 80, 100):
+        topo = {
+            "_metadata": {
+                "description": f"Single-homed access bridge ({cap_b} Mbps) feeding 2x40 Mbps core trunks"
+            },
+            "71-10": {
+                "core": True,
+                "border_routers": {"br-isp-1": {"interfaces": []}, "br-isp-2": {"interfaces": []}},
+                "hosts": {},
+            },
+            "71-20": {"core": True, "border_routers": {"br-ca": {"interfaces": []}}, "hosts": {}},
+            "71-21": {"core": True, "border_routers": {"br-cb": {"interfaces": []}}, "hosts": {}},
+            "71-1": {
+                "core": False,
+                "border_routers": {"br-src-1": {"interfaces": []}},
+                "hosts": {
+                    "mp1": {"addr": "10.1.0.1"},
+                    "bg1": {"addr": "10.1.0.2"},
+                },
+            },
+            "71-2": {
+                "core": False,
+                "border_routers": {"br-dst-1": {"interfaces": []}},
+                "hosts": {
+                    "mpdst1": {"addr": "10.2.0.1"},
+                },
+            },
+            "71-4": {
+                "core": False,
+                "border_routers": {"br-bgdst-1": {"interfaces": []}},
+                "hosts": {
+                    "bgdst1": {"addr": "10.4.0.1"},
+                },
+            },
+        }
+        _add_bidir_link(topo, "71-1", "br-src-1", "71-10", "br-isp-1", 5, cap_b)
+        # Equal 25 ms one-way RTT on both MP trunks AND on Bg-TCP's disjoint egress
+        # so Bg-TCP shares ONLY e_bridge with MP-Flow (zero downstream trunk confound).
+        _add_bidir_link(topo, "71-10", "br-isp-2", "71-20", "br-ca", 15, 40)
+        _add_bidir_link(topo, "71-20", "br-ca", "71-2", "br-dst-1", 5, 1000)
+        _add_bidir_link(topo, "71-10", "br-isp-2", "71-21", "br-cb", 16, 40)
+        _add_bidir_link(topo, "71-21", "br-cb", "71-2", "br-dst-1", 4, 1000)
+        _add_bidir_link(topo, "71-10", "br-isp-2", "71-4", "br-bgdst-1", 20, 1000)
+
+        out = os.path.join(TOPO_DIR, f"micro_bridge_cap{cap_b}.json")
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(topo, f, indent=1)
+        print(f"Wrote {os.path.relpath(out, REPO)}")
+
+
+def generate_micro_intra_as_bottleneck():
+    """
+    Opaque Intra-AS Shared Bottleneck Topology (Exp 3D):
+      Two multipath routes P1 and P2 share ZERO inter-AS edges (E(P1) cap E(P2) = empty!),
+      yet both traverse an opaque 50 Mbps internal backbone link (br-in <-> br-out)
+      inside transit core AS 71-20, competing with a background single-path TCP flow
+      (71-3 -> 71-20 -> 71-4) of equal base RTT (25 ms).
+      Pure interface-intersection SBD is structurally blind here, whereas SAPEX's Tier-2
+      selective OLIA coupling detects correlated congestion and restores TCP fairness.
+    """
+    topo = {
+        "_metadata": {
+            "description": "Opaque intra-AS 50 Mbps bottleneck inside transit core AS 71-20 (zero shared inter-AS edges)"
+        },
+        "71-10": {"core": True, "border_routers": {"br-a": {"interfaces": []}}, "hosts": {}},
+        "71-11": {"core": True, "border_routers": {"br-b": {"interfaces": []}}, "hosts": {}},
+        "71-20": {
+            "core": True,
+            "border_routers": {
+                "br-in": {"interfaces": []},
+                "br-out": {"interfaces": []},
+            },
+            "hosts": {},
+        },
+        "71-30": {"core": True, "border_routers": {"br-d1": {"interfaces": []}}, "hosts": {}},
+        "71-31": {"core": True, "border_routers": {"br-d2": {"interfaces": []}}, "hosts": {}},
+        "71-1": {
+            "core": False,
+            "border_routers": {"br-src-1": {"interfaces": []}},
+            "hosts": {"mp1": {"addr": "10.1.0.1"}},
+        },
+        "71-2": {
+            "core": False,
+            "border_routers": {"br-dst-1": {"interfaces": []}},
+            "hosts": {"mpdst1": {"addr": "10.2.0.1"}},
+        },
+        "71-3": {
+            "core": False,
+            "border_routers": {"br-bgsrc-1": {"interfaces": []}},
+            "hosts": {"bg1": {"addr": "10.3.0.1"}},
+        },
+        "71-4": {
+            "core": False,
+            "border_routers": {"br-bgdst-1": {"interfaces": []}},
+            "hosts": {"bgdst1": {"addr": "10.4.0.1"}},
+        },
+    }
+    # Explicit 50 Mbps opaque intra-AS bottleneck link inside Core AS 71-20!
+    _add_bidir_link(topo, "71-20", "br-in", "71-20", "br-out", 10, 50)
+
+    # Path 1: 71-1 -> 71-10 -> 71-20(in -> out) -> 71-30 -> 71-2 (5+3+10+3+4 = 25 ms)
+    _add_bidir_link(topo, "71-1", "br-src-1", "71-10", "br-a", 5, 1000)
+    _add_bidir_link(topo, "71-10", "br-a", "71-20", "br-in", 3, 1000)
+    _add_bidir_link(topo, "71-20", "br-out", "71-30", "br-d1", 3, 1000)
+    _add_bidir_link(topo, "71-30", "br-d1", "71-2", "br-dst-1", 4, 1000)
+
+    # Path 2: 71-1 -> 71-11 -> 71-20(in -> out) -> 71-31 -> 71-2 (4+4+10+4+3 = 25 ms)
+    _add_bidir_link(topo, "71-1", "br-src-1", "71-11", "br-b", 4, 1000)
+    _add_bidir_link(topo, "71-11", "br-b", "71-20", "br-in", 4, 1000)
+    _add_bidir_link(topo, "71-20", "br-out", "71-31", "br-d2", 4, 1000)
+    _add_bidir_link(topo, "71-31", "br-d2", "71-2", "br-dst-1", 3, 1000)
+
+    # Background single-path TCP: 71-3 -> 71-20(in -> out) -> 71-4 (8+10+7 = 25 ms)
+    _add_bidir_link(topo, "71-3", "br-bgsrc-1", "71-20", "br-in", 8, 1000)
+    _add_bidir_link(topo, "71-20", "br-out", "71-4", "br-bgdst-1", 7, 1000)
+
+    out = os.path.join(TOPO_DIR, "micro_intra_as_bottleneck.json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(topo, f, indent=1)
+    print(f"Wrote {os.path.relpath(out, REPO)}")
+
+
+def generate_micro_dual_homed_partial_overlap():
+    """
+    Dual-Homed Partial-Overlap Uncongested Uplink Topology (for Exp 3E SBD Stress Suite):
+      Stub AS 71-1 is dual-homed to ISP-A (71-10, 100 Mbps uncongested uplink A) and
+      ISP-B (71-11, 40 Mbps). ISP-A splits into two disjoint 40 Mbps core trunks (P1, P2).
+      Because P3 uses ISP-B, uplink A is NOT in E_bridge, yet uplink A is UNCONGESTED
+      while P1 and P2 saturate their separate 40 Mbps core trunks. Tests false-positive
+      susceptibility of partial-overlap interface intersection honestly.
+    """
+    topo = {
+        "_metadata": {
+            "description": "Dual-homed stub with uncongested 100 Mbps partial-overlap uplink A feeding 2x40 Mbps trunks + 3rd trunk via uplink B"
+        },
+        "71-10": {
+            "core": True,
+            "border_routers": {"br-a1": {"interfaces": []}, "br-a2": {"interfaces": []}},
+            "hosts": {},
+        },
+        "71-11": {"core": True, "border_routers": {"br-b1": {"interfaces": []}}, "hosts": {}},
+        "71-20": {"core": True, "border_routers": {"br-c1": {"interfaces": []}}, "hosts": {}},
+        "71-21": {"core": True, "border_routers": {"br-c2": {"interfaces": []}}, "hosts": {}},
+        "71-1": {
+            "core": False,
+            "border_routers": {"br-src-1": {"interfaces": []}},
+            "hosts": {"src1": {"addr": "10.1.0.1"}},
+        },
+        "71-2": {
+            "core": False,
+            "border_routers": {"br-dst-1": {"interfaces": []}},
+            "hosts": {"dst1": {"addr": "10.2.0.1"}},
+        },
+    }
+    # Uplink A (uncongested 100 Mbps, shared by P1 and P2 ONLY -- NOT in E_bridge!)
+    _add_bidir_link(topo, "71-1", "br-src-1", "71-10", "br-a1", 5, 100)
+    _add_bidir_link(topo, "71-10", "br-a2", "71-20", "br-c1", 15, 40)
+    _add_bidir_link(topo, "71-20", "br-c1", "71-2", "br-dst-1", 5, 1000)
+    _add_bidir_link(topo, "71-10", "br-a2", "71-21", "br-c2", 19, 40)
+    _add_bidir_link(topo, "71-21", "br-c2", "71-2", "br-dst-1", 5, 1000)
+
+    # Uplink B (independent 40 Mbps trunk P3)
+    _add_bidir_link(topo, "71-1", "br-src-1", "71-11", "br-b1", 24, 40)
+    _add_bidir_link(topo, "71-11", "br-b1", "71-2", "br-dst-1", 12, 1000)
+
+    out = os.path.join(TOPO_DIR, "micro_dual_homed_partial.json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(topo, f, indent=1)
+    print(f"Wrote {os.path.relpath(out, REPO)}")
+
+
 def generate_multi_isd_topologies():
     """
     Generate hierarchical multi-ISD SCION topologies for N in {20, 50, 100, 150} ASes
@@ -327,4 +510,7 @@ if __name__ == "__main__":
     generate_micro_parallel()
     generate_micro_shared_bottleneck()
     generate_micro_bridge_access()
+    generate_micro_bridge_sweep()
+    generate_micro_intra_as_bottleneck()
+    generate_micro_dual_homed_partial_overlap()
     generate_multi_isd_topologies()

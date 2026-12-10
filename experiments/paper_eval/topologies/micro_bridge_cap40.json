@@ -1,0 +1,156 @@
+{
+ "_metadata": {
+  "description": "Single-homed access bridge (40 Mbps) feeding 2x40 Mbps core trunks"
+ },
+ "71-10": {
+  "core": true,
+  "border_routers": {
+   "br-isp-1": {
+    "interfaces": [
+     {
+      "isd_as": "71-1",
+      "neighbor_router": "br-src-1",
+      "latency_ms": 5,
+      "bandwidth_mbps": 40
+     }
+    ]
+   },
+   "br-isp-2": {
+    "interfaces": [
+     {
+      "isd_as": "71-20",
+      "neighbor_router": "br-ca",
+      "latency_ms": 15,
+      "bandwidth_mbps": 40
+     },
+     {
+      "isd_as": "71-21",
+      "neighbor_router": "br-cb",
+      "latency_ms": 16,
+      "bandwidth_mbps": 40
+     },
+     {
+      "isd_as": "71-4",
+      "neighbor_router": "br-bgdst-1",
+      "latency_ms": 20,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {}
+ },
+ "71-20": {
+  "core": true,
+  "border_routers": {
+   "br-ca": {
+    "interfaces": [
+     {
+      "isd_as": "71-10",
+      "neighbor_router": "br-isp-2",
+      "latency_ms": 15,
+      "bandwidth_mbps": 40
+     },
+     {
+      "isd_as": "71-2",
+      "neighbor_router": "br-dst-1",
+      "latency_ms": 5,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {}
+ },
+ "71-21": {
+  "core": true,
+  "border_routers": {
+   "br-cb": {
+    "interfaces": [
+     {
+      "isd_as": "71-10",
+      "neighbor_router": "br-isp-2",
+      "latency_ms": 16,
+      "bandwidth_mbps": 40
+     },
+     {
+      "isd_as": "71-2",
+      "neighbor_router": "br-dst-1",
+      "latency_ms": 4,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {}
+ },
+ "71-1": {
+  "core": false,
+  "border_routers": {
+   "br-src-1": {
+    "interfaces": [
+     {
+      "isd_as": "71-10",
+      "neighbor_router": "br-isp-1",
+      "latency_ms": 5,
+      "bandwidth_mbps": 40
+     }
+    ]
+   }
+  },
+  "hosts": {
+   "mp1": {
+    "addr": "10.1.0.1"
+   },
+   "bg1": {
+    "addr": "10.1.0.2"
+   }
+  }
+ },
+ "71-2": {
+  "core": false,
+  "border_routers": {
+   "br-dst-1": {
+    "interfaces": [
+     {
+      "isd_as": "71-20",
+      "neighbor_router": "br-ca",
+      "latency_ms": 5,
+      "bandwidth_mbps": 1000
+     },
+     {
+      "isd_as": "71-21",
+      "neighbor_router": "br-cb",
+      "latency_ms": 4,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {
+   "mpdst1": {
+    "addr": "10.2.0.1"
+   }
+  }
+ },
+ "71-4": {
+  "core": false,
+  "border_routers": {
+   "br-bgdst-1": {
+    "interfaces": [
+     {
+      "isd_as": "71-10",
+      "neighbor_router": "br-isp-2",
+      "latency_ms": 20,
+      "bandwidth_mbps": 1000
+     }
+    ]
+   }
+  },
+  "hosts": {
+   "bgdst1": {
+    "addr": "10.4.0.1"
+   }
+  }
+ }
+}

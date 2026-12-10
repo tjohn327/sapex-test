@@ -79,8 +79,8 @@ class Topology:
         # Create directional links for both directions.
         # Reusing a single link object for both directions causes incorrect
         # forwarding because each Link has exactly one destination endpoint.
-        self.nodes[from_node].add_link(to_node, latency, bandwidth, self.nodes[to_node])
-        self.nodes[to_node].add_link(from_node, latency, bandwidth, self.nodes[from_node])
+        self.nodes[from_node].add_link(to_node, latency, bandwidth, self.nodes[to_node], topology=self)
+        self.nodes[to_node].add_link(from_node, latency, bandwidth, self.nodes[from_node], topology=self)
 
 
     def get_host(self, host_id):

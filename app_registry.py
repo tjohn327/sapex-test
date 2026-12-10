@@ -39,11 +39,11 @@ class ApplicationRegistry:
 
         # Remove previous path registration for this app
         if application in self.app_to_paths:
-            for path_tuple in self.app_to_paths[application]:
-                if path_tuple in self.path_to_apps:
-                    self.path_to_apps[path_tuple].discard(application)
-                    if not self.path_to_apps[path_tuple]:
-                        del self.path_to_apps[path_tuple]
+            for old_mp in self.app_to_paths[application]:
+                if old_mp in self.path_to_apps:
+                    self.path_to_apps[old_mp].discard(application)
+                    if not self.path_to_apps[old_mp]:
+                        del self.path_to_apps[old_mp]
             del self.app_to_paths[application]
         if application in self.app_to_path:
             old_path = self.app_to_path[application]

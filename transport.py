@@ -77,7 +77,8 @@ class SubflowCC:
         self.inflight += 1
         self.next_send_ms = max(now_ms, self.next_send_ms) + self.pacing_interval_ms()
 
-    def on_ack(self, now_ms, rtt_ms, ecn_marked=False, packet_size=1500, all_subflows=None):
+    def on_ack(self, now_ms, rtt_ms, ecn_marked=False, packet_size=1500,
+               all_subflows=None, coupled_subflows=None):
         self.inflight = max(0, self.inflight - 1)
         self.total_acked += 1
         self.bytes_since_loss += packet_size
@@ -99,9 +100,12 @@ class SubflowCC:
             self.cwnd = min(self.max_cwnd, self.cwnd + 1.0)
             return
 
-        # Congestion Avoidance
+        # Congestion Avoidance: full OLIA coupling (when cc_mode == 'olia') OR
+        # selective OLIA coupling across a correlated subflow group (Tier-2 SBD).
         if self.cc_mode == "olia" and all_subflows and len(all_subflows) > 1:
             delta = self._olia_increase(all_subflows)
+        elif coupled_subflows and len(coupled_subflows) > 1:
+            delta = self._olia_increase(coupled_subflows)
         else:
             delta = 1.0 / max(self.cwnd, 1.0)
 

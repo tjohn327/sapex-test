@@ -3,12 +3,21 @@
 class EventManager:
     """
     Manages scheduled network events (path failures, recoveries) in the simulation.
+
+    Supports two SCMP failure-notification modes:
+      - 'reactive' (default, authentic SCION): physically cuts/restores the link only.
+        Border routers reactively generate SCMP External Interface Down messages back to
+        each affected source host along the reversed traversed path prefix with causal
+        propagation delay, and hosts discover recovery organically upon local revocation
+        TTL expiry (no global broadcast and no magical path_up push).
+      - 'broadcast' (legacy): broadcasts link state to selectors after notify_delay_ms.
     """
     def __init__(self, env, path_selection_algorithm, application_registry, topology=None,
-                 notify_delay_ms=50):
+                 notify_delay_ms=50, scmp_mode="reactive"):
         self.env = env
         self.topology = topology
-        self.notify_delay_ms = notify_delay_ms   # SCMP-like notice, not instant
+        self.notify_delay_ms = notify_delay_ms
+        self.scmp_mode = scmp_mode
         self.path_selector = path_selection_algorithm
         self.extra_selectors = []
         self.app_registry = application_registry
@@ -88,10 +97,10 @@ class EventManager:
             print(f"[{self.env.now:.2f}]   Description: {description}")
 
         if self.topology is not None and len(router_path) == 2:
-            # Physically cut the bidirectional link immediately; delay SCMP
-            # control-plane notification (set_link_state + on_path_down) by notify_delay_ms.
+            # Physically cut the bidirectional link immediately.
             self._set_physical_link_state(router_path, up=False)
-            self.env.process(self._notify_link(router_path, down=True))
+            if self.scmp_mode == "broadcast":
+                self.env.process(self._notify_link(router_path, down=True))
             return
         affected_pairs = self.path_selector.mark_path_down(router_path)
         self.app_registry.notify_path_down(router_path, affected_pairs)
@@ -111,8 +120,12 @@ class EventManager:
             print(f"[{self.env.now:.2f}]   Description: {description}")
 
         if self.topology is not None and len(router_path) == 2:
+            # Physically restore the bidirectional link. In authentic SCION reactive
+            # SCMP mode, there is no path_up broadcast: hosts discover recovery
+            # organically when local revocation TTLs expire.
             self._set_physical_link_state(router_path, up=True)
-            self.env.process(self._notify_link(router_path, down=False))
+            if self.scmp_mode == "broadcast":
+                self.env.process(self._notify_link(router_path, down=False))
             return
         affected_pairs = self.path_selector.mark_path_up(router_path)
 

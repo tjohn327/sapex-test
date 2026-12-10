@@ -18,6 +18,7 @@ class Simulation:
         self.topology = Topology(self.env, self.traffic_scenario['topology'])
         self.path_selection_algorithm = algorithm_class(self.topology)
         self.extra_algorithms = {}  # optional per-flow algorithm instances for mixed deployments
+        self.applications = []      # all spawned Application instances
 
         self.results = {"packet_loss": 0, "latencies": []}
 
@@ -261,12 +262,19 @@ class Simulation:
                 )
                 self.traffic_scenario['duration_ms'] = required_duration_ms
 
-        # Optional ECN marking on all links if requested by scenario/config_parameters.
+        # Optional ECN marking and SCMP packet-loss / mode parameters.
         ecn_thresh = config_params.get("ecn_threshold_fraction", self.traffic_scenario.get("ecn_threshold_fraction"))
-        if ecn_thresh is not None:
+        scmp_drop_prob = config_params.get("scmp_drop_prob", self.traffic_scenario.get("scmp_drop_prob"))
+        scmp_mode = config_params.get("scmp_mode", self.traffic_scenario.get("scmp_mode"))
+        if scmp_mode is not None:
+            self.event_manager.scmp_mode = str(scmp_mode)
+        if ecn_thresh is not None or scmp_drop_prob is not None:
             for node in self.topology.nodes.values():
                 for link in node.ports.values():
-                    link.ecn_threshold_fraction = float(ecn_thresh)
+                    if ecn_thresh is not None:
+                        link.ecn_threshold_fraction = float(ecn_thresh)
+                    if scmp_drop_prob is not None:
+                        link.scmp_drop_prob = float(scmp_drop_prob)
 
         transport_mode = config_params.get(
             "transport_mode",
@@ -312,6 +320,7 @@ class Simulation:
                     transport_mode=flow_config.get('transport_mode', transport_mode),
                 )
                 app._stop_send_ms = stop_send_ms
+                self.applications.append(app)
                 self.env.process(app.run())
             else:
                 print(f"Warning: Could not find source or destination host for flow {flow_config['name']}")

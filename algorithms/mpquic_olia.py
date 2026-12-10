@@ -25,8 +25,9 @@ class MpquicOliaAlgorithm(PathSelectionAlgorithm):
         self.single_path_mode = False
 
     def select_path_weights(self, source_as, destination_as, app_instance=None):
+        host_id = self._extract_host_id(app_instance, source_as)
         candidates = self.path_store.get((source_as, destination_as), [])
-        candidates = [p for p in candidates if self.is_path_available(p)]
+        candidates = [p for p in candidates if self.is_path_available(p, host_id=host_id)]
         if not candidates:
             return {}
 

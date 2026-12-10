@@ -104,10 +104,10 @@ class DynamicMinRttAlgorithm(PerHostFeedbackBaseline):
     """Per-host greedy Min-RTT selector driven by live passive RTT/loss feedback."""
 
     def select_path(self, source_as, destination_as, app_instance=None):
+        host_id = self._get_host_id(app_instance, source_as)
         candidates = self.path_store.get((source_as, destination_as), [])
-        candidates = [p for p in candidates if self.is_path_available(p)]
+        candidates = [p for p in candidates if self.is_path_available(p, host_id=host_id)]
         if not candidates:
             return None
 
-        host_id = self._get_host_id(app_instance, source_as)
         return min(candidates, key=lambda p: self._path_cost(host_id, p))

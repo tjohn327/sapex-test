@@ -30,13 +30,21 @@ class Application:
         self.flow_config = flow_config
         self.results = results_dict
         self.packets_sent = 0
-        self.source.application = self  # Link back for notifications
+        if hasattr(source_host, "register_application"):
+            source_host.register_application(self)
+        else:
+            self.source.application = self  # Link back for notifications
         self.app_registry = app_registry
         self.metrics_collector = metrics_collector
         self.current_path = None
         self.active_weights = {}  # tuple(path) -> weight for multipath algorithms
         self.is_path_down = False
         self.finished = False
+        # Weight vs. realized traffic-share instrumentation & SCMP recovery log
+        self._sent_by_path = {}
+        self._weight_sum_by_path = {}
+        self._weight_samples = 0
+        self.scmp_recovery_events = []  # [(recv_ms, emit_ms, failed_edge)]
         self.verbose = verbose
         self.path_scoring_randomness = random.uniform(0.1, 1)
         self.budget = getattr(path_selector, "point_budget", 50)
@@ -104,6 +112,9 @@ class Application:
             if not self.active_weights:
                 self.is_path_down = True
                 return False
+            self._weight_samples += 1
+            for _pt, _w in self.active_weights.items():
+                self._weight_sum_by_path[_pt] = self._weight_sum_by_path.get(_pt, 0.0) + _w
 
             # Primary path = highest weight path (used for switch/registry tracking).
             ordered = sorted(self.active_weights.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -228,6 +239,8 @@ class Application:
                 yield from self._run_cbr(num_packets)
         finally:
             self.finished = True
+            if hasattr(self.source, "unregister_application"):
+                self.source.unregister_application(self)
             if self.app_registry:
                 self.app_registry.unregister_application(self)
 
@@ -268,6 +281,8 @@ class Application:
             packet.creation_time = self.env.now
             self.source.send_packet(packet)
             self.packets_sent += 1
+            _cpt = tuple(chosen_path)
+            self._sent_by_path[_cpt] = self._sent_by_path.get(_cpt, 0) + 1
             if self.metrics_collector:
                 self.metrics_collector.record_packet_sent(
                     self.flow_name, self.env.now, chosen_path, self.packet_size_bytes
@@ -356,12 +371,36 @@ class Application:
             packet.creation_time = now
             self.source.send_packet(packet)
             self.packets_sent += 1
+            self._sent_by_path[chosen_tuple] = self._sent_by_path.get(chosen_tuple, 0) + 1
             if self.metrics_collector:
                 self.metrics_collector.record_packet_sent(
                     self.flow_name, now, chosen_path, self.packet_size_bytes
                 )
                 if is_retx:
                     self.metrics_collector.record_retransmission(self.flow_name)
+
+    def _recheck_overflow_caps(self):
+        """Immediately re-evaluate backup subflow probe caps on congestion/loss events."""
+        if not hasattr(self.path_selector, "should_cap_subflow") or not self._subflows:
+            return
+        for p_tuple, w in self.active_weights.items():
+            sf = self._subflows.get(p_tuple)
+            if sf is not None and sf.cwnd_cap is not None:
+                if not self.path_selector.should_cap_subflow(p_tuple, w, app_instance=self):
+                    sf.cwnd_cap = None
+
+    def get_weight_realized_tv(self):
+        """Return TV distance (1/2 * L1) between time-averaged target weights and realized shares."""
+        total_sent = sum(self._sent_by_path.values())
+        if total_sent == 0 or self._weight_samples == 0:
+            return 0.0
+        keys = set(self._sent_by_path.keys()) | set(self._weight_sum_by_path.keys())
+        avg_w = {k: self._weight_sum_by_path.get(k, 0.0) / self._weight_samples for k in keys}
+        tot_w = sum(avg_w.values())
+        if tot_w > 0:
+            avg_w = {k: v / tot_w for k, v in avg_w.items()}
+        realized = {k: self._sent_by_path.get(k, 0) / total_sent for k in keys}
+        return 0.5 * sum(abs(avg_w[k] - realized[k]) for k in keys)
 
     def _deliver_ack_after_reverse_delay(self, path_list, packet_creation_time, packet_size, ecn_marked, seq_num):
         """Causal reverse-path ACK propagation delay for closed-loop CC."""
@@ -376,17 +415,21 @@ class Application:
         sf = self._subflows.get(p_tuple)
         if sf is not None:
             active_sfs = [self._subflows[p] for p in self.active_weights if p in self._subflows]
+            coupled_sfs = None
+            if hasattr(self.path_selector, "get_coupled_peers"):
+                coupled_sfs = self.path_selector.get_coupled_peers(
+                    p_tuple, active_sfs, app_instance=self
+                )
             sf.on_ack(
                 self.env.now,
                 rtt_ms,
                 ecn_marked=ecn_marked,
                 packet_size=packet_size,
                 all_subflows=active_sfs,
+                coupled_subflows=coupled_sfs,
             )
 
         if hasattr(self.path_selector, "update_path_feedback"):
-            # Pass one-way estimate (rtt / 2) or full RTT? Wait: pass full measured RTT
-            # in CC mode (or forward latency in CBR mode) consistently!
             # Keep one-way latency metric scale consistent with topology_path_latency:
             # forward_latency = rtt_ms - reverse_delay.
             fwd_latency = max(1.0, rtt_ms - reverse_delay)
@@ -408,6 +451,8 @@ class Application:
                     host=self.source.node_id,
                 )
 
+        # Immediately unlock overflow backups if this ACK revealed queuing or ECN
+        self._recheck_overflow_caps()
         self._signal_cc_wakeup()
 
     def _deliver_cbr_feedback_after_delay(self, path_list, latency, is_loss, packet_size, ecn_marked=False):
@@ -455,6 +500,8 @@ class Application:
                 host=self.source.node_id,
             )
 
+        # Immediately unlock disjoint overflow backups upon peer packet loss
+        self._recheck_overflow_caps()
         self._signal_cc_wakeup()
 
     def receive_handler(self):
@@ -527,6 +574,36 @@ class Application:
 
         if self.verbose:
             print(f"[{self.env.now:.2f}] App {self.app_id}: Packet loss detected for flow to {packet.destination}")
+
+    def on_scmp_interface_down(self, a, b, emit_time_ms=None):
+        """
+        Authentic reactive SCMP External Interface Down callback received at this host.
+        Revokes AS-scoped interface (a, b) locally on the host's path selector, strips
+        affected active paths immediately, and triggers reselection/backup promotion.
+        """
+        if self.finished:
+            return
+        if getattr(self.path_selector, "enable_scmp_interface_invalidation", True) is False:
+            return
+        now = self.env.now
+        if hasattr(self.path_selector, "on_scmp_interface_down"):
+            self.path_selector.on_scmp_interface_down(self.source.node_id, a, b, now_ms=now)
+
+        key = frozenset((a, b))
+        affected = [
+            p for p in list(self.active_weights.keys())
+            if any(frozenset(pair) == key for pair in zip(p, p[1:]))
+        ]
+        if affected or (
+            self.current_path
+            and any(frozenset(pair) == key for pair in zip(self.current_path, self.current_path[1:]))
+        ):
+            self.scmp_recovery_events.append((now, emit_time_ms, (a, b)))
+            for p in affected:
+                self.active_weights.pop(p, None)
+            if not self.active_weights:
+                self.is_path_down = True
+            self._attempt_path_reselection()
 
     def on_path_down(self, router_path):
         """Callback invoked when a path currently used by this flow fails."""
