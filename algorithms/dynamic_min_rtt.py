@@ -56,11 +56,12 @@ class _PathTelemetry:
 class PerHostFeedbackBaseline(PathSelectionAlgorithm):
     """Shared per-host decentralized telemetry mixin for dynamic baselines."""
 
-    def __init__(self, topology, use_beaconing=True, t_round_ms=2000, decay_ms=10000.0, loss_weight=5.0):
+    def __init__(self, topology, use_beaconing=True, t_round_ms=500, decay_ms=10000.0, loss_weight=5.0):
         super().__init__(topology)
         self.use_beaconing = use_beaconing
         self.discover_paths(use_graph_traversal=not use_beaconing)
         self.T_round = t_round_ms
+        self.epoch_desync_fraction = 0.20
         self.decay_ms = decay_ms
         self.loss_weight = loss_weight
         # host_id -> {tuple(path): _PathTelemetry}

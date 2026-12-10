@@ -1,6 +1,6 @@
 {
  "_metadata": {
-  "description": "Analytical 3-path parallel congestion game (D=60ms)"
+  "description": "Analytical 3-path parallel congestion game (D=310ms)"
  },
  "71-100": {
   "core": true,
@@ -10,13 +10,13 @@
      {
       "isd_as": "71-1",
       "neighbor_router": "br-src",
-      "latency_ms": 30,
+      "latency_ms": 155,
       "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-2",
       "neighbor_router": "br-dst",
-      "latency_ms": 30,
+      "latency_ms": 155,
       "bandwidth_mbps": 1000
      }
     ]
@@ -32,13 +32,13 @@
      {
       "isd_as": "71-1",
       "neighbor_router": "br-src",
-      "latency_ms": 42,
+      "latency_ms": 217,
       "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-2",
       "neighbor_router": "br-dst",
-      "latency_ms": 42,
+      "latency_ms": 217,
       "bandwidth_mbps": 1000
      }
     ]
@@ -54,13 +54,13 @@
      {
       "isd_as": "71-1",
       "neighbor_router": "br-src",
-      "latency_ms": 66,
+      "latency_ms": 341,
       "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-2",
       "neighbor_router": "br-dst",
-      "latency_ms": 66,
+      "latency_ms": 341,
       "bandwidth_mbps": 1000
      }
     ]
@@ -76,19 +76,19 @@
      {
       "isd_as": "71-100",
       "neighbor_router": "br-c1",
-      "latency_ms": 30,
+      "latency_ms": 155,
       "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-101",
       "neighbor_router": "br-c2",
-      "latency_ms": 42,
+      "latency_ms": 217,
       "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-102",
       "neighbor_router": "br-c3",
-      "latency_ms": 66,
+      "latency_ms": 341,
       "bandwidth_mbps": 60
      }
     ]
@@ -153,19 +153,19 @@
      {
       "isd_as": "71-100",
       "neighbor_router": "br-c1",
-      "latency_ms": 30,
+      "latency_ms": 155,
       "bandwidth_mbps": 1000
      },
      {
       "isd_as": "71-101",
       "neighbor_router": "br-c2",
-      "latency_ms": 42,
+      "latency_ms": 217,
       "bandwidth_mbps": 1000
      },
      {
       "isd_as": "71-102",
       "neighbor_router": "br-c3",
-      "latency_ms": 66,
+      "latency_ms": 341,
       "bandwidth_mbps": 1000
      }
     ]

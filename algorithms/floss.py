@@ -20,7 +20,7 @@ class FlossAlgorithm(PerHostFeedbackBaseline):
         self,
         topology,
         use_beaconing=True,
-        t_round_ms=2000,
+        t_round_ms=500,
         migration_prob=0.25,
         min_improvement_ratio=0.10,
     ):

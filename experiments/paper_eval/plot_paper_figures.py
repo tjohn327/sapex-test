@@ -65,11 +65,11 @@ PAL = {
 }
 
 LABELS = {
-    "sapex2_mp": "SAPEX-2 (MP)",
-    "sapex2_full": "SAPEX-2 (Full)",
-    "sapex2_sp": "SAPEX-2 (SP)",
+    "sapex2_mp": "SAPEX (MP)",
+    "sapex2_full": "SAPEX (Full)",
+    "sapex2_sp": "SAPEX (SP)",
     "mpquic_olia": "MPQUIC-OLIA",
-    "mpquic_uncoupled": "MPQUIC-Uncoupled",
+    "mpquic_uncoupled": "MPQUIC-Unc.",
     "floss": "FLOSS",
     "cross": "CROSS",
     "dynamic_min_rtt": "Dyn. Min-RTT",
@@ -77,8 +77,8 @@ LABELS = {
     "static_ecmp": "Static ECMP",
     "epsilon_greedy": r"$\epsilon$-Greedy",
     "power_of_two": "Power-of-2",
-    "sapex_legacy": "Legacy SAPEX",
-    "sapex2_no_scmp": "SAPEX-2 (No SCMP)",
+    "sapex_legacy": "HBS",
+    "sapex2_no_scmp": "SAPEX (No SCMP)",
 }
 
 MARKERS = {
@@ -86,6 +86,7 @@ MARKERS = {
     "sapex2_full": "o",
     "sapex2_sp": "s",
     "mpquic_olia": "^",
+    "mpquic_uncoupled": "v",
     "floss": "D",
     "cross": "v",
     "dynamic_min_rtt": "x",
@@ -161,38 +162,38 @@ def plot_fig1_architecture():
     # Top row: Control -> Slow -> Fast -> Transport
     box(0.12, 2.20, 2.38, 1.48,
         "SCION Control Plane",
-        "Local sciond cache\nCandidate paths $\\mathcal{P}_{s,d}$\nInter-AS edges $E(p)$\nOptional AS Oracle",
+        "Local sciond cache\nCandidate paths $\\mathcal{P}_{s,u}$\nInter-AS edges $E(p)$\nOptional AS Oracle",
         "#F3F5F8", "#5C6B7A")
 
     box(3.05, 2.20, 2.75, 1.48,
         "Slow Plane ($T_{\\mathrm{cur}}\\approx 5$ s)",
-        "Submodular Curation\nActive set $|\\mathcal{A}|\\leq K$\n$(1-1/e)$ interface cover\nEvict SBL edges $S(t)$",
+        "Residual Submodular Cover\nAnchor $p_1$ + $|\\mathcal{B}|\\leq K{-}1$\nExact $(1-1/e)$ backup cover\nExclude $E_{\\mathrm{bridge}}\\cup S(t)$",
         "#E8F3FA", "#0072B2", "#004C78")
 
     box(6.35, 2.20, 3.00, 1.48,
         "Fast Plane ($T\\approx 0.5$ s)",
-        "Clipped Mirror Descent\n$x_p\\propto x_p e^{-\\min(\\eta\\Delta c_p,\\delta)}$\nExploration floor $\\epsilon$\nInterface UMCC SBD",
+        "Simplex-Damped MW\n$x\\leftarrow(1{-}\\alpha)x+\\alpha y_{\\mathrm{MW}}$\nProbe floor $\\epsilon$, rate scale\nPairwise UMCC $-E_{\\mathrm{bridge}}$",
         "#E6F5F0", "#009E73", "#006348")
 
     box(9.88, 2.20, 2.42, 1.48,
         "Multipath Transport",
-        "Deficit / Subflow CC\nCongestion-triggered\noverflow uncapping\nPer-path EWMA RTT",
+        "Min-RTT / Subflow CC\nCongestion-triggered\noverflow uncapping\nPer-path EWMA RTT",
         "#FFF4E5", "#D55E00", "#8C3B00")
 
     # Bottom row: Network Fabric | Event Plane | Telemetry Cache
     box(0.12, 0.30, 2.38, 1.22,
         "SCION Data Plane",
-        "Border router hop fields\nQueuing, drops, ECN,\nand SCMP errors",
+        "Border router hop fields\nQueuing, drops, and\n50 ms causal SCMP",
         "#F5F5F5", "#666666")
 
     box(3.25, 0.30, 4.35, 1.22,
-        "Event Plane (Sub-RTT SCMP)",
-        "Interface invalidation & backoff cooldown\nInstant backup promotion ($w_p \\geq 0.20/|\\mathcal{A}'|$)",
+        "Event Plane (Interface SCMP)",
+        "Flap-persistent backoff cooldown\nInstant backup promotion ($w_p \\geq 0.20/|\\mathcal{A}'|$)",
         "#FCECF4", "#CC79A7", "#7D355F")
 
     box(8.35, 0.30, 3.95, 1.22,
         "Per-Host Telemetry Cache",
-        "Decayed EWMA RTT, queue, loss, ECN\n$O(|\\mathcal{P}_{s,d}|)$ state, zero global sync",
+        "Decayed EWMA delay, queue, loss\n$O(|\\mathcal{P}_{s,u}|)$ state, zero global sync",
         "#F3F5F8", "#5C6B7A")
 
     # Forward arrows (top row)
@@ -225,7 +226,7 @@ def plot_fig2_load_ratio():
     lp_cbr = lp[lp["mode"] == "cbr"].sort_values("load_ratio")
 
     cbr_show = ["lowest_latency", "static_ecmp", "dynamic_min_rtt", "floss", "cross", "sapex_legacy", "sapex2_sp", "sapex2_mp"]
-    cc_show = ["lowest_latency", "static_ecmp", "dynamic_min_rtt", "floss", "cross", "mpquic_olia", "sapex2_mp"]
+    cc_show = ["lowest_latency", "static_ecmp", "dynamic_min_rtt", "floss", "mpquic_olia", "sapex2_sp", "sapex2_mp"]
 
     # Panel (a): CBR Loss Rate vs Load Ratio
     ax = axes[0]
@@ -309,109 +310,115 @@ def plot_fig3_stability():
     df = pd.read_csv(os.path.join(RES_DIR, "exp2_summary.csv"))
     fig, axes = plt.subplots(1, 2, figsize=(7.16, 2.35))
 
-    delay_colors = {10: "#0072B2", 30: "#009E73", 60: "#E69F00", 100: "#D55E00"}
-    delay_markers = {10: "o", 30: "s", 60: "^", 100: "D"}
+    delay_colors = {30: "#0072B2", 110: "#009E73", 210: "#E69F00", 310: "#D55E00"}
+    delay_markers = {30: "o", 110: "s", 210: "^", 310: "D"}
+    lag_map = {30: 1, 110: 2, 210: 3, 310: 4}
 
-    # Panel (a): Unclipped MW Steady-State Oscillation (Weight TV) across Delay D
+    # Panel (a): Undamped MW Steady-State Oscillation (Weight TV) across Delay Lag d in {1..4}
     ax = axes[0]
     _style_ax(ax)
-    uncl = df[df["clip_mode"] == "unclipped"]
-    for d in (10, 30, 60, 100):
-        sub = uncl[uncl["delay_ms"] == d].sort_values("eta")
+    und = df[df["clip_mode"] == "undamped"]
+    for d in (30, 110, 210, 310):
+        sub = und[und["delay_ms"] == d].sort_values("eta")
         ax.errorbar(
             sub["eta"], sub["steady_weight_tv_mean"],
             yerr=sub["steady_weight_tv_ci95"],
             color=delay_colors[d], marker=delay_markers[d],
-            label=f"$D={d}$ ms", capsize=2.0,
+            label=f"$D={d}$ ms ($d={lag_map[d]}$)", capsize=2.0,
         )
     ax.axvline(0.8, color="#333333", linestyle=":", linewidth=1.1)
-    ax.text(0.85, ax.get_ylim()[1] * 0.85 if ax.get_ylim()[1] > 0 else 0.08,
-            r"SAPEX-2 ($\eta=0.8$)", fontsize=7.0, color="#222222")
+    ax.text(0.87, 0.02, r"Default $\eta=0.8$", fontsize=6.9, color="#222222")
     ax.set_xscale("log")
-    ax.set_title("(a) Unclipped MW Oscillation vs. Delay")
+    ax.set_title("(a) Undamped MW Oscillation vs. Feedback Lag $d$")
     ax.set_xlabel(r"Step Size $\eta$ (log scale)")
     ax.set_ylabel(r"Steady-State Weight TV $\overline{\Delta x}$")
-    ax.legend(frameon=False, loc="upper left")
+    ax.legend(frameon=False, loc="upper left", fontsize=6.6)
 
-    # Panel (b): Clipped Trust-Region Safety Valve (Packet Loss at D=10 & 60 ms)
+    # Panel (b): Simplex-Damped MW (alpha=0.35) vs Undamped MW Packet Loss across Delays
     ax = axes[1]
     _style_ax(ax)
-    for d in (10, 60):
-        su = df[(df["clip_mode"] == "unclipped") & (df["delay_ms"] == d)].sort_values("eta")
-        sc = df[(df["clip_mode"] == "clipped") & (df["delay_ms"] == d)].sort_values("eta")
+    for d in (30, 210, 310):
+        su = df[(df["clip_mode"] == "undamped") & (df["delay_ms"] == d)].sort_values("eta")
+        sd = df[(df["clip_mode"] == "damped") & (df["delay_ms"] == d)].sort_values("eta")
         ax.errorbar(
             su["eta"], su["packet_loss_rate_percent_mean"],
             yerr=su["packet_loss_rate_percent_ci95"],
-            color=delay_colors[d], linestyle="--", marker=delay_markers[d], alpha=0.65,
-            label=f"Unclipped ($D={d}$ ms)", capsize=2.0,
+            color=delay_colors[d], linestyle="--", marker=delay_markers[d], alpha=0.58,
+            label=f"Undamped ($d={lag_map[d]}$)", capsize=2.0, markersize=3.8,
         )
         ax.errorbar(
-            sc["eta"], sc["packet_loss_rate_percent_mean"],
-            yerr=sc["packet_loss_rate_percent_ci95"],
-            color=delay_colors[d], linestyle="-", marker=delay_markers[d], linewidth=1.9,
-            label=f"Clipped $\\delta=1.5$ ($D={d}$ ms)", capsize=2.0,
+            sd["eta"], sd["packet_loss_rate_percent_mean"],
+            yerr=sd["packet_loss_rate_percent_ci95"],
+            color=delay_colors[d], linestyle="-", marker=delay_markers[d], linewidth=1.85,
+            label=f"Damped $\\alpha=0.35$ ($d={lag_map[d]}$)", capsize=2.0, markersize=4.0,
         )
-    # Reference horizontal line for Dynamic Min-RTT at D=10ms
-    dmr = df[(df["clip_mode"] == "dynamic_min_rtt") & (df["delay_ms"] == 10)]
+    dmr = df[(df["clip_mode"] == "dynamic_min_rtt") & (df["delay_ms"] == 30)]
     if not dmr.empty:
         val = float(dmr["packet_loss_rate_percent_mean"].iloc[0])
-        ax.axhline(val, color="#555555", linestyle=":", linewidth=1.1)
-        ax.text(0.11, val - 1.35, f"Dyn. Min-RTT, $D=10$ ms ({val:.1f}%)", fontsize=6.8, color="#333333")
+        ax.axhline(val, color="#555555", linestyle=":", linewidth=1.0)
+        ax.text(
+            0.105, val + 0.55, f"Dyn. Min-RTT, $d=1$ ({val:.1f}%)",
+            fontsize=6.2, color="#333333",
+            bbox=dict(facecolor="white", edgecolor="none", alpha=0.82, pad=0.6),
+        )
     ax.set_xscale("log")
-    ax.set_ylim(0.5, 16.5)
-    ax.set_title("(b) Trust-Region Clipping Limits Overload Loss")
+    ax.set_ylim(0, 27.5)
+    ax.set_title("(b) Simplex Damping Cuts Delayed Overload Loss")
     ax.set_xlabel(r"Step Size $\eta$ (log scale)")
     ax.set_ylabel("Packet Loss Rate (%)")
-    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(0.0, 0.56), fontsize=6.7)
+    ax.legend(frameon=False, loc="upper left", fontsize=6.0, ncol=2, columnspacing=0.6)
 
     fig.tight_layout()
     _save(fig, "fig3_stability")
 
 
 # ---------------------------------------------------------------------------
-# Figure 4: Shared-Bottleneck TCP-Friendliness & Interface-Level UMCC (Exp 3)
+# Figure 4: Shared-Bottleneck TCP-Friendliness (Exp 3A) + Bridge Exclusion (Exp 3B)
 # ---------------------------------------------------------------------------
 
 def plot_fig4_shared_bottleneck():
     df = pd.read_csv(os.path.join(RES_DIR, "exp3_summary.csv"))
+    has_3b = os.path.exists(os.path.join(RES_DIR, "exp3b_bridge_summary.csv"))
     order = [
-        ("single_path_ctrl", "Single-Path"),
-        ("mpquic_uncoupled", "MPQUIC-Unc."),
-        ("sapex2_k2_nosub", "No Submod."),
+        ("single_path_ctrl", "1-Path"),
+        ("mpquic_uncoupled", "MP-Unc."),
+        ("sapex2_k2_nosub", "No Subm."),
         ("sapex2_k3_nosbd", "No UMCC"),
-        ("mpquic_olia", "MPQUIC-OLIA"),
-        ("sapex2_k2_submod", "SAPEX-2 (K=2)"),
-        ("sapex2_full", "SAPEX-2 Full"),
+        ("mpquic_olia", "OLIA"),
+        ("sapex2_k2_submod", "SAPEX K=2"),
+        ("sapex2_full", "SAPEX"),
     ]
     sub = df.set_index("algorithm").loc[[k for k, _ in order]].reset_index()
     x = np.arange(len(order))
     xlabels = [lbl for _, lbl in order]
 
-    fig, axes = plt.subplots(1, 2, figsize=(7.16, 2.55))
+    ncols = 3 if has_3b else 2
+    fig, axes = plt.subplots(1, ncols, figsize=(7.16, 2.45),
+                             gridspec_kw={"width_ratios": [1.15, 1.0, 0.95]} if has_3b else None)
 
-    # Panel (a): Background TCP vs Multipath Goodput
+    # Panel (a): Exp 3A Background TCP vs Multipath Goodput
     ax = axes[0]
     _style_ax(ax)
-    w = 0.36
+    w = 0.37
     ax.bar(
         x - w / 2, sub["bg_tcp_goodput_mbps_mean"], width=w,
-        yerr=sub["bg_tcp_goodput_mbps_ci95"], capsize=2.2,
-        color="#E69F00", edgecolor="#333333", linewidth=0.5, label="Background TCP"
+        yerr=sub["bg_tcp_goodput_mbps_ci95"], capsize=2.0,
+        color="#E69F00", edgecolor="#333333", linewidth=0.5, label="Bg. TCP"
     )
     ax.bar(
         x + w / 2, sub["mp_flow_goodput_mbps_mean"], width=w,
-        yerr=sub["mp_flow_goodput_mbps_ci95"], capsize=2.2,
-        color="#0072B2", edgecolor="#333333", linewidth=0.5, label="Multipath Flow"
+        yerr=sub["mp_flow_goodput_mbps_ci95"], capsize=2.0,
+        color="#0072B2", edgecolor="#333333", linewidth=0.5, label="MP Flow"
     )
-    ax.axhline(25.0, color="#8C3B00", linestyle="--", linewidth=0.9, label="Fair Share (25 Mbps)")
+    ax.axhline(25.0, color="#8C3B00", linestyle="--", linewidth=0.85, label="Fair (25M)")
     ax.set_xticks(x)
-    ax.set_xticklabels(xlabels, fontsize=7.0, rotation=22, ha="right")
-    ax.set_ylabel("Steady-State Goodput (Mbps)")
-    ax.set_ylim(0, 102)
-    ax.set_title("(a) Goodput Under Shared Bottleneck $e^*$")
-    ax.legend(frameon=False, loc="upper center", ncol=2, fontsize=6.6)
+    ax.set_xticklabels(xlabels, fontsize=6.4, rotation=28, ha="right")
+    ax.set_ylabel("Goodput (Mbps)")
+    ax.set_ylim(0, 106)
+    ax.set_title("(a) Diamond Goodput")
+    ax.legend(frameon=False, loc="upper left", ncol=2, fontsize=6.0, columnspacing=0.6)
 
-    # Panel (b): MP Flow Share of Shared Link e* (RFC 6356 <= 50% target)
+    # Panel (b): Exp 3A MP Flow Share of Shared Link e* (RFC 6356 <= 50% target)
     ax = axes[1]
     _style_ax(ax)
     shares = sub["mp_share_on_e_star_mean"] * 100.0
@@ -419,16 +426,43 @@ def plot_fig4_shared_bottleneck():
     bar_colors = [
         "#666666", "#D55E00", "#D55E00", "#E69F00", "#009E73", "#56B4E9", "#0072B2"
     ]
-    ax.bar(x, shares, width=0.56, yerr=errs, capsize=2.5,
+    ax.bar(x, shares, width=0.58, yerr=errs, capsize=2.0,
            color=bar_colors, edgecolor="#333333", linewidth=0.5)
-    ax.axhline(50.0, color="#222222", linestyle="--", linewidth=1.0)
-    ax.text(6.35, 76.0, "TCP-friendly ceiling = 50%", ha="right", fontsize=6.9, color="#222222",
-            bbox=dict(facecolor="white", edgecolor="none", pad=0.8))
+    ax.axhline(50.0, color="#222222", linestyle="--", linewidth=0.95)
+    ax.text(6.35, 76.5, "50% ceiling", ha="right", fontsize=6.4, color="#222222",
+            bbox=dict(facecolor="white", edgecolor="none", pad=0.6))
     ax.set_xticks(x)
-    ax.set_xticklabels(xlabels, fontsize=7.0, rotation=22, ha="right")
-    ax.set_ylabel("Multipath Share of $e^*$ (%)")
+    ax.set_xticklabels(xlabels, fontsize=6.4, rotation=28, ha="right")
+    ax.set_ylabel("MP Share of $e^*$ (%)")
     ax.set_ylim(0, 84)
-    ax.set_title("(b) Bottleneck Share on $e^*$")
+    ax.set_title("(b) Bottleneck Share ($e^*$)")
+
+    # Panel (c): Exp 3B Single-Homed Access Bridge E_bridge Exclusion
+    if has_3b:
+        df3b = pd.read_csv(os.path.join(RES_DIR, "exp3b_bridge_summary.csv"))
+        order_b = [
+            ("single_path_ctrl", "1-Path"),
+            ("umcc_no_bridge", "Vanilla\nUMCC"),
+            ("sapex2_full", "SAPEX\n($-E_{\\mathrm{br}}$)"),
+            ("mpquic_olia", "OLIA"),
+        ]
+        sub_b = df3b.set_index("algorithm").loc[[k for k, _ in order_b]].reset_index()
+        xb = np.arange(len(order_b))
+        ax = axes[2]
+        _style_ax(ax)
+        b_colors = ["#666666", "#D55E00", "#0072B2", "#009E73"]
+        ax.bar(
+            xb, sub_b["mp_goodput_mbps_mean"], width=0.56,
+            yerr=sub_b["mp_goodput_mbps_ci95"], capsize=2.2,
+            color=b_colors, edgecolor="#333333", linewidth=0.5,
+        )
+        ax.axhline(80.0, color="#222222", linestyle="--", linewidth=0.85)
+        ax.text(3.35, 82.0, "2x40M cap", ha="right", fontsize=6.1, color="#222222")
+        ax.set_xticks(xb)
+        ax.set_xticklabels([lbl for _, lbl in order_b], fontsize=6.5)
+        ax.set_ylabel("Goodput (Mbps)")
+        ax.set_ylim(0, 92)
+        ax.set_title("(c) Access-Bridge ($E_{\\mathrm{br}}$)")
 
     fig.tight_layout()
     _save(fig, "fig4_shared_bottleneck")
@@ -469,30 +503,38 @@ def plot_fig5_failover_coexistence():
     ax.set_title("(a) Core Link Cut & Recovery (200 ms Bins)")
     ax.legend(frameon=False, loc="upper right", fontsize=6.5)
 
-    # Panel (b): Partial Deployment Coexistence in Reliable CC (Exp 5)
+    # Panel (b): Apples-to-Apples Partial Deployment Coexistence in Reliable CC (Exp 5)
     ax = axes[1]
     _style_ax(ax)
-    co_cc = co[co["mode"] == "cc"].sort_values("sapex2_fraction")
-    frac_pct = co_cc["sapex2_fraction"] * 100.0
+    # 1-path vs 1-path (cc_sp) AND K=3 vs K=3 (cc_mp)
+    sp = co[co["mode"] == "cc_sp"].sort_values("sapex2_fraction")
+    mp = co[co["mode"] == "cc_mp"].sort_values("sapex2_fraction")
 
-    # SAPEX-2 adopters (f > 0)
-    s_mask = co_cc["sapex2_fct_ms_mean"].notna()
-    g_mask = co_cc["greedy_fct_ms_mean"].notna()
-    ax.errorbar(
-        frac_pct[s_mask], co_cc.loc[s_mask, "sapex2_fct_ms_mean"] / 1000.0,
-        yerr=co_cc.loc[s_mask, "sapex2_fct_ms_ci95"] / 1000.0,
-        color="#0072B2", marker="o", linewidth=1.9, capsize=2.5, label="SAPEX-2 Adopters"
-    )
-    ax.errorbar(
-        frac_pct[g_mask], co_cc.loc[g_mask, "greedy_fct_ms_mean"] / 1000.0,
-        yerr=co_cc.loc[g_mask, "greedy_fct_ms_ci95"] / 1000.0,
-        color="#D55E00", marker="x", linewidth=1.6, linestyle="--", capsize=2.5, label="Selfish Dyn. Min-RTT"
-    )
+    for sub_df, s_lbl, g_lbl, s_col, g_col, mk_s, mk_g in [
+        (sp, "SAPEX-SP (1-path)", "Dyn. Min-RTT (1-path)", "#0072B2", "#D55E00", "o", "x"),
+        (mp, "SAPEX-MP ($K=3$)", "MPQUIC-Unc. ($K=3$)", "#009E73", "#CC79A7", "s", "^"),
+    ]:
+        if sub_df.empty:
+            continue
+        frac_pct = sub_df["sapex2_fraction"] * 100.0
+        sm = sub_df["sapex2_fct_ms_mean"].notna()
+        gm = sub_df["greedy_fct_ms_mean"].notna()
+        ax.errorbar(
+            frac_pct[sm], sub_df.loc[sm, "sapex2_fct_ms_mean"] / 1000.0,
+            yerr=sub_df.loc[sm, "sapex2_fct_ms_ci95"] / 1000.0,
+            color=s_col, marker=mk_s, linewidth=1.8, capsize=2.2, label=s_lbl,
+        )
+        ax.errorbar(
+            frac_pct[gm], sub_df.loc[gm, "greedy_fct_ms_mean"] / 1000.0,
+            yerr=sub_df.loc[gm, "greedy_fct_ms_ci95"] / 1000.0,
+            color=g_col, marker=mk_g, linewidth=1.4, linestyle="--", capsize=2.2, label=g_lbl,
+        )
     ax.set_xticks([0, 25, 50, 75, 100])
-    ax.set_xlabel("SAPEX-2 Deployment Share (%)")
+    ax.set_ylim(2.7, 5.95)
+    ax.set_xlabel("SAPEX Deployment Share (%)")
     ax.set_ylabel("Sub-Population Mean FCT (s)")
-    ax.set_title("(b) Incremental Deployment Coexistence (CC)")
-    ax.legend(frameon=False, loc="upper right", fontsize=7.0)
+    ax.set_title("(b) Apples-to-Apples CC Coexistence")
+    ax.legend(frameon=False, loc="upper center", ncol=2, fontsize=6.0, columnspacing=0.7)
 
     fig.tight_layout()
     _save(fig, "fig5_failover_coexistence")
@@ -517,32 +559,34 @@ def plot_fig6_scalability():
     ol = df[df["algorithm"] == "mpquic_olia"].sort_values("n_ases")
     fl = df[df["algorithm"] == "floss"].sort_values("n_ases")
     ax.errorbar(x, s2["decision_us_mean_mean"], yerr=s2["decision_us_mean_ci95"],
-                color="#0072B2", marker="o", linewidth=1.8, capsize=2.2, label="SAPEX-2 Mean CPU")
+                color="#0072B2", marker="o", linewidth=1.8, capsize=2.2, label="SAPEX Mean CPU")
     ax.errorbar(x, s2["decision_us_p99_mean"], yerr=s2["decision_us_p99_ci95"],
-                color="#56B4E9", marker="s", linestyle="--", linewidth=1.3, capsize=2.2, label="SAPEX-2 p99 CPU")
+                color="#56B4E9", marker="s", linestyle="--", linewidth=1.3, capsize=2.2, label="SAPEX p99 CPU")
     ax.errorbar(x, ol["decision_us_mean_mean"], yerr=ol["decision_us_mean_ci95"],
-                color="#009E73", marker="^", linewidth=1.3, capsize=2.2, label="MPQUIC-OLIA Mean")
+                color="#009E73", marker="^", linewidth=1.3, capsize=2.2, label="OLIA Mean CPU")
     ax.errorbar(x, fl["decision_us_mean_mean"], yerr=fl["decision_us_mean_ci95"],
-                color="#E69F00", marker="D", linewidth=1.2, capsize=2.2, label="FLOSS Mean")
+                color="#E69F00", marker="D", linewidth=1.2, capsize=2.2, label="FLOSS Mean CPU")
 
     ax2 = ax.twinx()
     ax2.spines["top"].set_visible(False)
     ax2.plot(x, s2["state_entries_per_host_mean"], color="#444444", linestyle=":",
-             marker="P", linewidth=1.2, label="SAPEX-2 State/Host")
+             marker="P", linewidth=1.2, label="SAPEX State")
+    ax2.plot(x, ol["state_entries_per_host_mean"], color="#009E73", linestyle=":",
+             marker="v", linewidth=1.1, label="OLIA State")
     ax2.set_ylabel("Per-Host State Entries", color="#444444")
-    ax2.set_ylim(0, 35)
+    ax2.set_ylim(0, 38)
     ax2.tick_params(axis="y", colors="#444444")
 
     ax.set_xticks(x)
     ax.set_xticklabels(xlabels)
     ax.set_ylabel(r"Decision Latency ($\mu$s)")
-    ax.set_ylim(0, 385)
-    ax.set_title("(a) $O(1)$ Per-Host CPU & State Overhead")
+    ax.set_ylim(0, max(450, float(s2["decision_us_p99_mean"].max()) * 1.35))
+    ax.set_title("(a) Per-Host CPU & Bounded State")
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, frameon=False, loc="upper left", fontsize=6.3, ncol=2)
+    ax.legend(h1 + h2, l1 + l2, frameon=False, loc="upper left", fontsize=5.9, ncol=2)
 
-    # Panel (b): Aggregate Goodput across Multi-ISD Scale
+    # Panel (b): Aggregate Goodput across Congested Multi-ISD Scale
     ax = axes[1]
     _style_ax(ax)
     for alg in ["lowest_latency", "static_ecmp", "dynamic_min_rtt", "floss", "mpquic_olia", "sapex2_mp"]:
@@ -557,8 +601,8 @@ def plot_fig6_scalability():
     ax.set_xticks(x)
     ax.set_xticklabels(xlabels)
     ax.set_ylabel("Aggregate Goodput (Mbps)")
-    ax.set_title("(b) Multi-ISD Throughput Scaling (CC)")
-    ax.legend(frameon=False, loc="upper left", fontsize=6.7)
+    ax.set_title("(b) Congested Multi-ISD Scaling (CC)")
+    ax.legend(frameon=False, loc="upper left", fontsize=6.6)
 
     fig.tight_layout()
     _save(fig, "fig6_scalability")

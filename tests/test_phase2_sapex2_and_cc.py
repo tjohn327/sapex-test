@@ -100,8 +100,17 @@ def test_interface_level_umcc_detects_exact_shared_link_and_suppresses_duplicate
         m.ewma_loss = loss
         m.last_update_ms = 100.0
         m.samples_total = 20
+        if loss > 0.0:
+            m.last_cong_ms = 100.0
 
-    sbl = algo._run_umcc_sbd(h_state, [p1, p2, p3], [p1, p2, p3], now_ms=150.0)
+    # Two consecutive correlated epochs confirm the shared bottleneck
+    algo._run_umcc_sbd(h_state, [p1, p2, p3], [p1, p2, p3], now_ms=150.0)
+    for p in (p1, p2, p3):
+        m = algo._metric(h_state, p)
+        m.last_update_ms = 600.0
+    algo._metric(h_state, p1).last_cong_ms = 600.0
+    algo._metric(h_state, p2).last_cong_ms = 600.0
+    sbl = algo._run_umcc_sbd(h_state, [p1, p2, p3], [p1, p2, p3], now_ms=650.0)
     assert ("71-20965-br-fra-2", "71-11537-br-i2-2") in sbl
     assert ("71-2:0:1a-br-ovgu-1", "71-20965-br-fra-1") not in sbl  # excluded as unavoidable bridge & uncongested!
 
@@ -110,7 +119,13 @@ def test_interface_level_umcc_detects_exact_shared_link_and_suppresses_duplicate
     m3.ewma_rtt_ms = 200.0
     m3.ewma_loss = 0.05
     h_state.sbl_interfaces.clear()
-    sbl_failover = algo._run_umcc_sbd(h_state, [p1, p3], [p1, p3], now_ms=200.0)
+    h_state.sbl_confirm.clear()
+    for t_ev in (200.0, 700.0):
+        for p in (p1, p3):
+            m = algo._metric(h_state, p)
+            m.last_update_ms = t_ev
+            m.last_cong_ms = t_ev
+        sbl_failover = algo._run_umcc_sbd(h_state, [p1, p3], [p1, p3], now_ms=t_ev + 20.0)
     assert ("71-2:0:1a-br-ovgu-1", "71-20965-br-fra-1") not in sbl_failover
 
 
@@ -203,3 +218,86 @@ def test_mixed_partial_deployment_coexistence_sapex2_vs_dynamic_min_rtt():
     assert sapex_loss <= greedy_loss + 2.0, (
         f"SAPEX-2 flows exploited by greedy defectors: sapex_loss={sapex_loss:.2f}% vs greedy_loss={greedy_loss:.2f}%"
     )
+
+
+def test_umcc_pairwise_sbd_and_bridge_exclusion_and_flap_backoff():
+    """
+    Verify:
+    1. Pairwise multiplicity SBD detects e* even when a 3rd disjoint path is also congested.
+    2. enable_bridge_exclusion=True prevents flagging an unavoidable access bridge, while
+       enable_bridge_exclusion=False (vanilla UMCC) flags it.
+    3. Exponential backoff persists across down -> up -> down link flaps within 60 s.
+    """
+    env = simpy.Environment()
+    topo = Topology(env, SCIERA_TOPO)
+    algo = Sapex2Algorithm(topo, active_set_size_k=3, cooldown_ms=5000.0)
+    algo.env = env
+
+    # Three paths: p1 & p2 share e*=(br-fra-2, br-i2-2); p3 is disjoint after common bridge (br-ovgu-1, br-fra-1)
+    p1 = ("71-2:0:1a-br-ovgu-1", "71-20965-br-fra-1", "71-20965-br-fra-2", "71-11537-br-i2-2", "71-11537-br-i2-1", "71-2:0:30-br-cmu-1")
+    p2 = ("71-2:0:1a-br-ovgu-1", "71-20965-br-fra-1", "71-20965-br-fra-2", "71-11537-br-i2-2", "71-1781-br-kisti-2", "71-2:0:30-br-cmu-1")
+    p3 = ("71-2:0:1a-br-ovgu-1", "71-20965-br-fra-1", "71-559-br-switch-1", "71-11537-br-i2-1", "71-2:0:30-br-cmu-1")
+
+    h_state = algo._host_state("host1")
+    # All three paths experience correlated congestion across 2 epochs
+    for t_ev in (1000.0, 1500.0):
+        for p in (p1, p2, p3):
+            m = algo._metric(h_state, p)
+            m.base_rtt_ms = 100.0
+            m.update(now_ms=t_ev, latency_ms=0.0, is_loss=True)
+        sbl_with_excl = algo._run_umcc_sbd(h_state, [p1, p2, p3], [p1, p2, p3], now_ms=t_ev + 50.0)
+    assert ("71-20965-br-fra-2", "71-11537-br-i2-2") in sbl_with_excl
+    assert ("71-2:0:1a-br-ovgu-1", "71-20965-br-fra-1") not in sbl_with_excl
+
+    # Without bridge exclusion (vanilla UMCC), the unavoidable access bridge IS falsely flagged
+    h_state.sbl_interfaces.clear()
+    h_state.sbl_confirm.clear()
+    algo.enable_bridge_exclusion = False
+    for t_ev in (2000.0, 2500.0):
+        for p in (p1, p2, p3):
+            algo._metric(h_state, p).update(now_ms=t_ev, latency_ms=0.0, is_loss=True)
+        sbl_no_excl = algo._run_umcc_sbd(h_state, [p1, p2, p3], [p1, p2, p3], now_ms=t_ev + 50.0)
+    assert ("71-2:0:1a-br-ovgu-1", "71-20965-br-fra-1") in sbl_no_excl
+    algo.enable_bridge_exclusion = True
+
+    # Flap backoff:
+    # 1) Isolated single cut recovers promptly on up=True while retaining flap memory (count=1).
+    env._now = 1000.0
+    algo.set_link_state("71-20965-br-fra-2", "71-11537-br-i2-2", False)
+    key = frozenset(("71-20965-br-fra-2", "71-11537-br-i2-2"))
+    until1, cnt1, _ = algo._interface_cooldown[key]
+    assert cnt1 == 1 and until1 == pytest.approx(6000.0)
+
+    env._now = 3000.0
+    algo.set_link_state("71-20965-br-fra-2", "71-11537-br-i2-2", True)
+    assert algo._interface_cooldown[key][0] == 0.0 and algo._interface_cooldown[key][1] == 1
+    assert not algo._is_interface_in_cooldown(p1, 3000.0)
+
+    # 2) Repeated flap within 60 s (count=2): enforces genuine 10 s post-recovery hold-down AFTER up=True.
+    env._now = 4000.0
+    algo.set_link_state("71-20965-br-fra-2", "71-11537-br-i2-2", False)
+    until2, cnt2, _ = algo._interface_cooldown[key]
+    assert cnt2 == 2 and until2 == pytest.approx(14000.0)
+
+    env._now = 5000.0
+    algo.set_link_state("71-20965-br-fra-2", "71-11537-br-i2-2", True)
+    assert algo._interface_cooldown[key][0] == pytest.approx(15000.0)
+    assert algo._is_interface_in_cooldown(p1, 5000.0)
+    assert algo._is_interface_in_cooldown(p1, 14999.0)
+    assert not algo._is_interface_in_cooldown(p1, 15001.0)
+
+    # 3) Third flap within 60 s (count=3): doubles post-recovery hold-down to 20 s.
+    env._now = 16000.0
+    algo.set_link_state("71-20965-br-fra-2", "71-11537-br-i2-2", False)
+    env._now = 17000.0
+    algo.set_link_state("71-20965-br-fra-2", "71-11537-br-i2-2", True)
+    assert algo._interface_cooldown[key][1] == 3
+    assert algo._interface_cooldown[key][0] == pytest.approx(37000.0)
+    assert algo._is_interface_in_cooldown(p1, 36999.0)
+    assert not algo._is_interface_in_cooldown(p1, 37001.0)
+
+    # CC oracle rate scaling
+    algo.enable_intra_as_oracle = True
+    algo.set_intra_as_oracle_cost("71-2:0:1a", ("71-20965-br-fra-2", "71-11537-br-i2-2"), 0.8)
+    assert algo.subflow_rate_scale(p1, 0.5, "71-2:0:1a") == pytest.approx(0.44932896, rel=1e-4)
+    assert algo.subflow_rate_scale(p3, 0.5, "71-2:0:1a") == pytest.approx(1.0)

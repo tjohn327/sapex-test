@@ -63,8 +63,10 @@ def generate_multihomed_sciera():
 
 
 def generate_micro_parallel():
-    """3-path parallel congestion game parameterized by base delay D in {10, 30, 60, 100} ms."""
-    for d_ms in (10, 30, 60, 100):
+    """3-path parallel congestion game parameterized by base delay D in {30, 110, 210, 310} ms.
+    With T_round = 200 ms and causal round-trip feedback RTT >= 2D, these four delays span
+    genuine multi-epoch discrete feedback lags d = ceil(RTT / T_round) in {1, 2, 3, 4}."""
+    for d_ms in (30, 110, 210, 310):
         topo = {
             "_metadata": {"description": f"Analytical 3-path parallel congestion game (D={d_ms}ms)"},
             "71-100": {
@@ -182,6 +184,60 @@ def generate_micro_shared_bottleneck():
     print(f"Wrote {os.path.relpath(out, REPO)}")
 
 
+def generate_micro_bridge_access():
+    """
+    Single-Homed Access-Bridge Topology for Exp 3B (E_bridge Exclusion Validation).
+
+    Leaf AS 71-1 connects to local ISP Core 71-10 via a single 100 Mbps access bridge
+    e_bridge = (71-1-br-src-1, 71-10-br-isp-1) (5 ms). Behind 71-10, two completely
+    disjoint 40 Mbps core trunks connect to destination 71-2:
+      P1 (25 ms): 71-1 ==[100M e_bridge]==> 71-10 ==[40M]==> 71-20 (CoreA) -> 71-2
+      P2 (27 ms): 71-1 ==[100M e_bridge]==> 71-10 ==[40M]==> 71-21 (CoreB) -> 71-2
+
+    When a multipath flow saturates both independent 40 Mbps core trunks (80 Mbps total <
+    100 Mbps access bridge), both P1 and P2 observe concurrent AIMD congestion while
+    e_bridge is uncongested. Vanilla interface-intersection UMCC without E_bridge
+    subtraction intersects E(P1) cap E(P2) = {e_bridge}, falsely flags e_bridge as a
+    shared bottleneck, and suppresses P2 (halving throughput from ~78 to ~39 Mbps).
+    SAPEX-2 subtracts E_bridge = cap_{p in P} E(p) and sustains full ~78 Mbps.
+    """
+    topo = {
+        "_metadata": {"description": "Single-homed access bridge (100 Mbps) feeding two disjoint 40 Mbps core trunks"},
+        "71-10": {
+            "core": True,
+            "border_routers": {"br-isp-1": {"interfaces": []}, "br-isp-2": {"interfaces": []}},
+            "hosts": {},
+        },
+        "71-20": {"core": True, "border_routers": {"br-ca": {"interfaces": []}}, "hosts": {}},
+        "71-21": {"core": True, "border_routers": {"br-cb": {"interfaces": []}}, "hosts": {}},
+        "71-1": {
+            "core": False,
+            "border_routers": {"br-src-1": {"interfaces": []}},
+            "hosts": {f"src{i}": {"addr": f"10.1.0.{i}"} for i in range(1, 5)},
+        },
+        "71-2": {
+            "core": False,
+            "border_routers": {"br-dst-1": {"interfaces": []}},
+            "hosts": {f"dst{i}": {"addr": f"10.2.0.{i}"} for i in range(1, 5)},
+        },
+    }
+
+    # Unavoidable 100 Mbps single-homed access bridge e_bridge
+    _add_bidir_link(topo, "71-1", "br-src-1", "71-10", "br-isp-1", 5, 100)
+
+    # Two independent disjoint 40 Mbps core trunks behind the ISP
+    _add_bidir_link(topo, "71-10", "br-isp-2", "71-20", "br-ca", 15, 40)
+    _add_bidir_link(topo, "71-20", "br-ca", "71-2", "br-dst-1", 5, 1000)
+
+    _add_bidir_link(topo, "71-10", "br-isp-2", "71-21", "br-cb", 17, 40)
+    _add_bidir_link(topo, "71-21", "br-cb", "71-2", "br-dst-1", 5, 1000)
+
+    out = os.path.join(TOPO_DIR, "micro_bridge_access.json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(topo, f, indent=1)
+    print(f"Wrote {os.path.relpath(out, REPO)}")
+
+
 def generate_multi_isd_topologies():
     """
     Generate hierarchical multi-ISD SCION topologies for N in {20, 50, 100, 150} ASes
@@ -225,9 +281,9 @@ def generate_multi_isd_topologies():
             cs = core_list_by_isd[isd]
             for i in range(len(cs)):
                 for j in range(i + 1, len(cs)):
-                    _add_bidir_link(topo, cs[i], "br-core-1", cs[j], "br-core-1", rng.randint(8, 22), 100)
+                    _add_bidir_link(topo, cs[i], "br-core-1", cs[j], "br-core-1", rng.randint(8, 22), 60)
 
-        # Inter-ISD core links (2 parallel inter-ISD links between every ISD pair)
+        # Inter-ISD core links (2 parallel inter-ISD links between every ISD pair, 35 Mbps to induce real congestion at scale)
         for i in range(len(isds)):
             for j in range(i + 1, len(isds)):
                 a, b = isds[i], isds[j]
@@ -237,7 +293,7 @@ def generate_multi_isd_topologies():
                 for k in range(min(2, len(ca), len(cb))):
                     _add_bidir_link(
                         topo, ca[k], "br-core-1", cb[k], "br-core-1",
-                        base_lat + rng.randint(-5, 10), 80
+                        base_lat + rng.randint(-5, 10), 35
                     )
 
         # Create multihomed customer leaf ASes up to n_ases
@@ -270,4 +326,5 @@ if __name__ == "__main__":
     generate_multihomed_sciera()
     generate_micro_parallel()
     generate_micro_shared_bottleneck()
+    generate_micro_bridge_access()
     generate_multi_isd_topologies()

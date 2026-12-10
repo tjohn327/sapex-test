@@ -14,7 +14,7 @@ from algorithms.dynamic_min_rtt import PerHostFeedbackBaseline
 class PowerOfTwoChoicesAlgorithm(PerHostFeedbackBaseline):
     """Per-host Power-of-d-Choices (default d=2) path selection."""
 
-    def __init__(self, topology, use_beaconing=True, t_round_ms=2000, d=2):
+    def __init__(self, topology, use_beaconing=True, t_round_ms=500, d=2):
         super().__init__(topology, use_beaconing=use_beaconing, t_round_ms=t_round_ms)
         self.d = d
 

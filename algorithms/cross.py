@@ -19,7 +19,7 @@ class CrossAlgorithm(PerHostFeedbackBaseline):
         self,
         topology,
         use_beaconing=True,
-        t_round_ms=2000,
+        t_round_ms=500,
         switching_cost_ratio=0.35,
     ):
         super().__init__(topology, use_beaconing=use_beaconing, t_round_ms=t_round_ms)

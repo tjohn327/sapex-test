@@ -88,7 +88,9 @@ class EventManager:
             print(f"[{self.env.now:.2f}]   Description: {description}")
 
         if self.topology is not None and len(router_path) == 2:
-            self._set_link_state(router_path, up=False)
+            # Physically cut the bidirectional link immediately; delay SCMP
+            # control-plane notification (set_link_state + on_path_down) by notify_delay_ms.
+            self._set_physical_link_state(router_path, up=False)
             self.env.process(self._notify_link(router_path, down=True))
             return
         affected_pairs = self.path_selector.mark_path_down(router_path)
@@ -109,7 +111,7 @@ class EventManager:
             print(f"[{self.env.now:.2f}]   Description: {description}")
 
         if self.topology is not None and len(router_path) == 2:
-            self._set_link_state(router_path, up=True)
+            self._set_physical_link_state(router_path, up=True)
             self.env.process(self._notify_link(router_path, down=False))
             return
         affected_pairs = self.path_selector.mark_path_up(router_path)
@@ -120,18 +122,22 @@ class EventManager:
         self.app_registry.notify_path_up(router_path, affected_pairs)
 
     # --- link-state failure model -------------------------------------------------
-    def _set_link_state(self, link, up):
+    def _set_physical_link_state(self, link, up):
         a, b = link
         for x, y in ((a, b), (b, a)):
             node = self.topology.get_node(x)
             if node is not None and y in node.ports:
                 node.ports[y].up = up
+
+    def _set_selector_link_state(self, link, up):
+        a, b = link
         self.path_selector.set_link_state(a, b, up)
         for sel in self.extra_selectors:
             sel.set_link_state(a, b, up)
 
     def _notify_link(self, link, down):
         yield self.env.timeout(self.notify_delay_ms)
+        self._set_selector_link_state(link, up=(not down))
         a, b = link
         hit = [p for p in list(self.app_registry.path_to_apps)
                if any({p[i], p[i + 1]} == {a, b} for i in range(len(p) - 1))]

@@ -48,6 +48,17 @@ RESULT_DIR = os.path.join(HERE, "results")
 # Reusable Workload Builders
 # ---------------------------------------------------------------------------
 
+def _jitter_flows(flows, seed, max_jitter_ms=150):
+    """Apply deterministic per-seed arrival jitter so deterministic protocols also exhibit realistic multi-seed variance."""
+    rng = random.Random(90000 + seed * 997)
+    out = []
+    for f in flows:
+        fc = dict(f)
+        fc["start_time_ms"] = int(round(fc["start_time_ms"] + rng.uniform(0.0, max_jitter_ms)))
+        out.append(fc)
+    return out
+
+
 def _eu_us_8_flows(num_packets, start_ms=2500):
     """8 EU->US flows spanning GEANT and SWITCH (multihomed on sciera_mh)."""
     return [
@@ -220,7 +231,7 @@ def _worker_exp1(job):
             "duration_ms": 42000,
             "transport_mode": "cbr",
             "drain": {"enabled": True, "max_ms": 5000, "idle_window_ms": 600, "check_interval_ms": 200},
-            "flows": _thundering_herd_13_flows(end_ms=40000),
+            "flows": _jitter_flows(_thundering_herd_13_flows(end_ms=40000), seed, max_jitter_ms=150),
             "events": [],
         }
     else:
@@ -228,7 +239,7 @@ def _worker_exp1(job):
             "duration_ms": 28000,
             "transport_mode": "cc",
             "drain": {"enabled": True, "max_ms": 5000, "idle_window_ms": 600, "check_interval_ms": 200},
-            "flows": _eu_us_8_flows(num_packets=3000, start_ms=2500),
+            "flows": _jitter_flows(_eu_us_8_flows(num_packets=3000, start_ms=2500), seed, max_jitter_ms=150),
             "events": [],
         }
     res = _execute_sim(topo, scen, algo_key, seed, algo_attrs=algo_attrs)
@@ -240,8 +251,12 @@ def _worker_exp1(job):
 def _worker_exp2(job):
     d_ms, clip_mode, eta, seed = job
     topo = os.path.join(TOPO_DIR, f"micro_parallel_d{d_ms}.json")
+    # T_round = 200 ms with causal RTT feedback produces genuine multi-epoch discrete lags
+    # d = ceil(2*D / T_round) in {1, 2, 3, 4} for D in {30, 110, 210, 310} ms.
+    # Small flowlet burst (10 pkts = 10 ms << 200 ms) approximates fluid weight splitting.
+    t_round = 200
     scen = {
-        "duration_ms": 19000,
+        "duration_ms": 20000,
         "transport_mode": "cbr",
         "drain": {"enabled": True, "max_ms": 2500, "idle_window_ms": 400, "check_interval_ms": 200},
         "flows": [
@@ -250,28 +265,41 @@ def _worker_exp2(job):
                 "source": f"71-1,10.1.0.{i}",
                 "destination": f"71-2,10.2.0.{i}",
                 "start_time_ms": 2500,
-                "num_packets": 15000,
+                "num_packets": 16000,
             }
             for i in range(1, 13)
         ],
         "events": [],
     }
     if clip_mode == "dynamic_min_rtt":
-        res = _execute_sim(topo, scen, "dynamic_min_rtt", seed, algo_attrs={"T_round": 250})
-        steady_tv = 0.0
+        res = _execute_sim(
+            topo, scen, "dynamic_min_rtt", seed,
+            algo_attrs={"T_round": t_round, "epoch_desync_fraction": 0.0, "decay_ms": 1500.0},
+        )
         steady_std = 0.0
-        conv_ms = 16500.0
-        # Estimate switching rate as discrete TV proxy for greedy Min-RTT
+        conv_ms = 17500.0
         m = res["metrics"]
-        switches = m.get_total_path_switches()
-        # 12 flows over ~60 epochs => max 720 switches; each switch = TV 1.0
-        steady_tv = switches / max(12.0 * 60.0, 1.0)
+        steady_sw = sum(
+            1 for evs in m.flow_path_history.values() for t_sw, _ in evs[1:] if t_sw >= 8500.0
+        )
+        n_steady_epochs = max(1.0, (20000.0 - 8500.0) / t_round)
+        steady_tv = min(1.0, steady_sw / (12.0 * n_steady_epochs))
     else:
-        max_step = 1.5 if clip_mode == "clipped" else 50.0
+        if clip_mode == "damped":
+            step_alpha = 0.35
+            max_step = 4.0
+        else:
+            step_alpha = 1.0
+            max_step = 50.0
         attrs = {
             "eta": float(eta),
+            "step_alpha": step_alpha,
             "max_exp_step": max_step,
-            "T_round": 250,
+            "T_round": t_round,
+            "epoch_desync_fraction": 0.0,
+            "cbr_burst_packets": 10,
+            "epsilon_probe": 0.01,
+            "decay_ms": 1500.0,
             "record_weight_history": True,
         }
         res = _execute_sim(topo, scen, "sapex2", seed, algo_attrs=attrs)
@@ -284,23 +312,20 @@ def _worker_exp2(job):
         stds_steady = []
         conv_times = []
         for fk, seq in by_flow.items():
-            # Steady-state window t >= 8500 ms (6 s after start)
             steady = [(t, w) for t, w in seq if t >= 8500.0]
             if len(steady) >= 2:
                 for (_, a), (_, b) in zip(steady[:-1], steady[1:]):
                     keys = set(a) | set(b)
                     tvs_steady.append(0.5 * sum(abs(a.get(k, 0.0) - b.get(k, 0.0)) for k in keys))
-                # Track primary (fastest) path weight std
                 p0 = min(steady[0][1].keys(), key=lambda p: algo.topology_path_latency(list(p)))
                 w_p0 = [w.get(p0, 0.0) for _, w in steady]
                 stds_steady.append(float(np.std(w_p0)))
 
-            # Convergence time: first epoch t where all subsequent 4-step TVs stay < 0.03
             epoch_tvs = []
             for (t1, a), (t2, b) in zip(seq[:-1], seq[1:]):
                 keys = set(a) | set(b)
                 epoch_tvs.append((t2, 0.5 * sum(abs(a.get(k, 0.0) - b.get(k, 0.0)) for k in keys)))
-            c_t = 16500.0
+            c_t = 17500.0
             for idx in range(len(epoch_tvs)):
                 tail = [v for _, v in epoch_tvs[idx:]]
                 if tail and max(tail) < 0.05 and float(np.mean(tail)) < 0.025:
@@ -310,10 +335,11 @@ def _worker_exp2(job):
 
         steady_tv = float(np.mean(tvs_steady)) if tvs_steady else 0.0
         steady_std = float(np.mean(stds_steady)) if stds_steady else 0.0
-        conv_ms = float(np.mean(conv_times)) if conv_times else 16500.0
+        conv_ms = float(np.mean(conv_times)) if conv_times else 17500.0
 
     row = {
         "delay_ms": d_ms,
+        "lag_epochs": int(math.ceil((2.0 * d_ms) / t_round)),
         "clip_mode": clip_mode,
         "eta": eta,
         "seed": seed,
@@ -328,11 +354,8 @@ def _worker_exp2(job):
 def _worker_exp3(job):
     algo_label, algo_key, algo_attrs, seed = job
     topo = os.path.join(TOPO_DIR, "micro_shared_bottleneck.json")
-    scen = {
-        "duration_ms": 15000,
-        "transport_mode": "cc",
-        "drain": {"enabled": True, "max_ms": 3000, "idle_window_ms": 400, "check_interval_ms": 200},
-        "flows": [
+    flows = _jitter_flows(
+        [
             {
                 "name": "Bg-TCP",
                 "source": "71-3,10.3.0.1",
@@ -349,6 +372,14 @@ def _worker_exp3(job):
                 "num_packets": 200000,
             },
         ],
+        seed,
+        max_jitter_ms=100,
+    )
+    scen = {
+        "duration_ms": 15000,
+        "transport_mode": "cc",
+        "drain": {"enabled": True, "max_ms": 3000, "idle_window_ms": 400, "check_interval_ms": 200},
+        "flows": flows,
         "events": [],
     }
     res = _execute_sim(topo, scen, algo_key, seed, algo_attrs=algo_attrs)
@@ -370,15 +401,18 @@ def _worker_exp3(job):
     span_ms = max(1.0, mp_stats["transfer_time_ms"])
     mp_p3_mbps = (p3_bytes * 8.0) / (span_ms * 1000.0)
 
-    # Verify whether SAPEX-2 UMCC detected exact e* (and did NOT falsely flag br-src-1 access)
+    # Verify both cumulative and active-at-end detection of exact e* (and zero false access flags)
     algo = res["algo"]
-    sbl_detected_e_star = 0
+    sbl_ever_e_star = 0
+    sbl_end_e_star = 0
     sbl_false_src_access = 0
     if hasattr(algo, "_host_states"):
         for hs in algo._host_states.values():
+            if e_star in getattr(hs, "sbl_ever_detected", set()):
+                sbl_ever_e_star = 1
             if e_star in hs.sbl_interfaces:
-                sbl_detected_e_star = 1
-            for lk in hs.sbl_interfaces:
+                sbl_end_e_star = 1
+            for lk in getattr(hs, "sbl_ever_detected", set()) | set(hs.sbl_interfaces.keys()):
                 if lk[0] == "71-1-br-src-1":
                     sbl_false_src_access = 1
 
@@ -391,8 +425,63 @@ def _worker_exp3(job):
         "mp_share_on_e_star": round(mp_share_e, 6),
         "bg_share_on_e_star": round(bg_share_e, 6),
         "mp_p3_rate_mbps": round(mp_p3_mbps, 4),
-        "sbl_detected_e_star": sbl_detected_e_star,
+        "sbl_detected_e_star": sbl_ever_e_star,
+        "sbl_end_e_star": sbl_end_e_star,
         "sbl_false_src_access": sbl_false_src_access,
+    }
+    row.update(_base_row(res))
+    return row
+
+
+def _worker_exp3b(job):
+    """Exp 3B: Single-homed access bridge (100 Mbps) feeding two disjoint 40 Mbps core trunks."""
+    algo_label, algo_key, algo_attrs, seed = job
+    topo = os.path.join(TOPO_DIR, "micro_bridge_access.json")
+    flows = _jitter_flows(
+        [
+            {
+                "name": "MP-BridgeFlow",
+                "source": "71-1,10.1.0.1",
+                "destination": "71-2,10.2.0.1",
+                "start_time_ms": 2500,
+                "num_packets": 200000,
+            }
+        ],
+        seed,
+        max_jitter_ms=100,
+    )
+    scen = {
+        "duration_ms": 15000,
+        "transport_mode": "cc",
+        "drain": {"enabled": True, "max_ms": 3000, "idle_window_ms": 400, "check_interval_ms": 200},
+        "flows": flows,
+        "events": [],
+    }
+    res = _execute_sim(topo, scen, algo_key, seed, algo_attrs=algo_attrs)
+    m = res["metrics"]
+    mp_stats = m.get_flow_stats("MP-BridgeFlow")
+    span_ms = max(1.0, mp_stats["transfer_time_ms"])
+
+    e_bridge = ("71-1-br-src-1", "71-10-br-isp-1")
+    e_p1 = ("71-10-br-isp-2", "71-20-br-ca")
+    e_p2 = ("71-10-br-isp-2", "71-21-br-cb")
+    p1_mbps = (m.link_flow_bytes.get(e_p1, {}).get("MP-BridgeFlow", 0) * 8.0) / (span_ms * 1000.0)
+    p2_mbps = (m.link_flow_bytes.get(e_p2, {}).get("MP-BridgeFlow", 0) * 8.0) / (span_ms * 1000.0)
+
+    algo = res["algo"]
+    sbl_false_bridge = 0
+    if hasattr(algo, "_host_states"):
+        for hs in algo._host_states.values():
+            if e_bridge in getattr(hs, "sbl_ever_detected", set()) or e_bridge in hs.sbl_interfaces:
+                sbl_false_bridge = 1
+
+    row = {
+        "algorithm": algo_label,
+        "seed": seed,
+        "mp_goodput_mbps": mp_stats["goodput_mbps"],
+        "trunk1_mbps": round(p1_mbps, 4),
+        "trunk2_mbps": round(p2_mbps, 4),
+        "sbl_false_bridge_flag": sbl_false_bridge,
     }
     row.update(_base_row(res))
     return row
@@ -416,7 +505,7 @@ def _worker_exp4a(job):
             "duration_ms": 24000,
             "transport_mode": "cc",
             "drain": {"enabled": True, "max_ms": 5000, "idle_window_ms": 600, "check_interval_ms": 200},
-            "flows": _eu_us_8_flows(num_packets=4000, start_ms=2500),
+            "flows": _jitter_flows(_eu_us_8_flows(num_packets=4000, start_ms=2500), seed, max_jitter_ms=150),
             "events": [
                 {"type": "path_down", "time_ms": 5500, "path": ["71-20965-br-fra-2", "71-11537-br-i2-2"]},
                 {"type": "path_up", "time_ms": 11500, "path": ["71-20965-br-fra-2", "71-11537-br-i2-2"]},
@@ -427,7 +516,7 @@ def _worker_exp4a(job):
             "duration_ms": 35000,
             "transport_mode": "cbr",
             "drain": {"enabled": True, "max_ms": 4000, "idle_window_ms": 500, "check_interval_ms": 200},
-            "flows": _thundering_herd_13_flows(end_ms=33000),
+            "flows": _jitter_flows(_thundering_herd_13_flows(end_ms=33000), seed, max_jitter_ms=150),
             "events": [],
         }
 
@@ -457,7 +546,7 @@ def _worker_exp4b(job):
         "duration_ms": 22000,
         "transport_mode": "cc",
         "drain": {"enabled": True, "max_ms": 4000, "idle_window_ms": 600, "check_interval_ms": 200},
-        "flows": _eu_us_8_flows(num_packets=5500, start_ms=2500),
+        "flows": _jitter_flows(_eu_us_8_flows(num_packets=5500, start_ms=2500), seed, max_jitter_ms=150),
         "events": [
             {"type": "path_down", "time_ms": 5500, "path": ["71-20965-br-fra-2", "71-11537-br-i2-2"]},
             {"type": "path_up", "time_ms": 11500, "path": ["71-20965-br-fra-2", "71-11537-br-i2-2"]},
@@ -490,39 +579,65 @@ def _worker_exp4b(job):
 
 
 def _worker_exp5(job):
-    mode, frac, seed = job
-    topo = os.path.join(TOPO_DIR, "sciera_mh_load1.5.json")
+    """
+    Apples-to-apples partial deployment coexistence sweeps:
+      - cbr_sp: SAPEX-2 SP vs Dynamic Min-RTT (both 1-path, CBR)
+      - cbr_mp: SAPEX-2 MP vs Dynamic Min-RTT (multipath vs greedy 1-path, CBR)
+      - cc_sp:  SAPEX-2 SP vs Dynamic Min-RTT (both 1-path, CC)
+      - cc_mp:  SAPEX-2 MP vs MPQUIC-Uncoupled (both K=3 multipath, CC)
+    """
+    coex_mode, frac, seed = job
+    # Use load 2.0 (48 Mbps core trunks) for CBR coexistence so 8 EU->US flows (96 Mbps)
+    # saturate both transatlantic trunks; load 1.5 (64 Mbps) for closed-loop CC coexistence.
+    topo = os.path.join(
+        TOPO_DIR,
+        "sciera_mh_load2.0.json" if coex_mode.startswith("cbr") else "sciera_mh_load1.5.json",
+    )
     n_sapex = int(round(frac * 8))
     rng = random.Random(50000 + seed * 31 + int(frac * 100))
     indices = list(range(8))
     rng.shuffle(indices)
     sapex_idx = set(indices[:n_sapex])
 
-    if mode == "cbr":
-        flows = _eu_us_8_flows(num_packets=18000, start_ms=2500)
+    if coex_mode == "cbr_sp":
+        transport_mode = "cbr"
+        sapex_alg, rival_alg = "sapex2_sp", "dynamic_min_rtt"
+        flows = _jitter_flows(_eu_us_8_flows(num_packets=18000, start_ms=2500), seed, max_jitter_ms=150)
         duration_ms = 22500
-    else:
-        flows = _eu_us_8_flows(num_packets=3000, start_ms=2500)
+    elif coex_mode == "cbr_mp":
+        transport_mode = "cbr"
+        sapex_alg, rival_alg = "sapex2", "dynamic_min_rtt"
+        flows = _jitter_flows(_eu_us_8_flows(num_packets=18000, start_ms=2500), seed, max_jitter_ms=150)
+        duration_ms = 22500
+    elif coex_mode == "cc_sp":
+        transport_mode = "cc"
+        sapex_alg, rival_alg = "sapex2_sp", "dynamic_min_rtt"
+        flows = _jitter_flows(_eu_us_8_flows(num_packets=3000, start_ms=2500), seed, max_jitter_ms=150)
+        duration_ms = 28000
+    else:  # cc_mp: apples-to-apples K=3 multipath coexistence
+        transport_mode = "cc"
+        sapex_alg, rival_alg = "sapex2", "mpquic_uncoupled"
+        flows = _jitter_flows(_eu_us_8_flows(num_packets=3000, start_ms=2500), seed, max_jitter_ms=150)
         duration_ms = 26000
 
     sapex_names = []
-    greedy_names = []
+    rival_names = []
     for i, f in enumerate(flows):
         if i in sapex_idx:
-            f["algorithm"] = "sapex2"
+            f["algorithm"] = sapex_alg
             sapex_names.append(f["name"])
         else:
-            f["algorithm"] = "dynamic_min_rtt"
-            greedy_names.append(f["name"])
+            f["algorithm"] = rival_alg
+            rival_names.append(f["name"])
 
     scen = {
         "duration_ms": duration_ms,
-        "transport_mode": mode,
+        "transport_mode": transport_mode,
         "drain": {"enabled": True, "max_ms": 5000, "idle_window_ms": 600, "check_interval_ms": 200},
         "flows": flows,
         "events": [],
     }
-    res = _execute_sim(topo, scen, "sapex2", seed)
+    res = _execute_sim(topo, scen, sapex_alg, seed)
     m = res["metrics"]
 
     def _pop_stats(names):
@@ -537,10 +652,10 @@ def _worker_exp5(job):
         return round(gp, 4), round(loss, 4), round(lat, 4), (round(fct, 2) if fct is not None else None)
 
     s_gp, s_loss, s_lat, s_fct = _pop_stats(sapex_names)
-    g_gp, g_loss, g_lat, g_fct = _pop_stats(greedy_names)
+    g_gp, g_loss, g_lat, g_fct = _pop_stats(rival_names)
 
     row = {
-        "mode": mode,
+        "mode": coex_mode,
         "sapex2_fraction": frac,
         "seed": seed,
         "sapex2_goodput_mbps": s_gp,
@@ -587,11 +702,11 @@ def _worker_exp6(job):
             "source": f"{s_as},{sh}",
             "destination": f"{d_as},{dh}",
             "start_time_ms": 2500 + (i % 8) * 100,
-            "num_packets": 600,
+            "num_packets": 1500,
         })
 
     scen = {
-        "duration_ms": 22000,
+        "duration_ms": 24000,
         "transport_mode": "cc",
         "fast_segment_discovery": True,
         "drain": {"enabled": True, "max_ms": 4000, "idle_window_ms": 600, "check_interval_ms": 200},
@@ -771,7 +886,7 @@ def run_exp1(workers, seeds_20):
         ("power_of_two", "power_of_two", None),
         ("floss", "floss", None),
         ("cross", "cross", None),
-        ("sapex_legacy", "sapex", None),
+        ("sapex_legacy", "sapex", {"T_round": 500}),
         ("sapex2_sp", "sapex2", {"single_path_mode": True}),
         ("sapex2_mp", "sapex2", None),
     ]
@@ -782,7 +897,9 @@ def run_exp1(workers, seeds_20):
         ("epsilon_greedy", "epsilon_greedy", None),
         ("floss", "floss", None),
         ("cross", "cross", None),
+        ("mpquic_uncoupled", "mpquic_uncoupled", None),
         ("mpquic_olia", "mpquic_olia", None),
+        ("sapex2_sp", "sapex2", {"single_path_mode": True}),
         ("sapex2_mp", "sapex2", None),
     ]
 
@@ -801,11 +918,11 @@ def run_exp1(workers, seeds_20):
 
 
 def run_exp2(workers, seeds_10):
-    delays = [10, 30, 60, 100]
+    delays = [30, 110, 210, 310]
     etas = [0.1, 0.25, 0.5, 0.8, 1.5, 3.0, 6.0, 12.0]
     jobs = []
     for d in delays:
-        for clip_mode in ("unclipped", "clipped"):
+        for clip_mode in ("undamped", "damped"):
             for eta in etas:
                 for s in seeds_10:
                     jobs.append((d, clip_mode, eta, s))
@@ -818,30 +935,46 @@ def run_exp2(workers, seeds_10):
 
 
 def run_exp3(workers, seeds_20):
-    algos = [
+    # Exp 3A: Shared-bottleneck diamond with avoidable core bottleneck e*
+    algos_3a = [
         ("single_path_ctrl", "lowest_latency", None),
         ("mpquic_uncoupled", "mpquic_uncoupled", None),
         ("mpquic_olia", "mpquic_olia", None),
         ("sapex2_k2_nosub", "sapex2", {"enable_submodular_curation": False, "enable_umcc_sbd": False, "K": 2}),
         ("sapex2_k3_nosbd", "sapex2", {"enable_submodular_curation": True, "enable_umcc_sbd": False, "K": 3}),
+        ("umcc_no_bridge", "sapex2", {"enable_submodular_curation": True, "enable_umcc_sbd": True, "enable_bridge_exclusion": False, "K": 3}),
         ("sapex2_k2_submod", "sapex2", {"enable_submodular_curation": True, "enable_umcc_sbd": True, "K": 2}),
         ("sapex2_full", "sapex2", {"enable_submodular_curation": True, "enable_umcc_sbd": True, "K": 3}),
     ]
-    jobs = [(label, key, attrs, s) for label, key, attrs in algos for s in seeds_20]
-    rows = _run_pool("Exp3 Shared-Bottleneck UMCC", _worker_exp3, jobs, workers)
-    _write_csv(os.path.join(RESULT_DIR, "exp3_raw.csv"), rows)
-    _write_csv(os.path.join(RESULT_DIR, "exp3_summary.csv"), _aggregate_rows(rows, ["algorithm"]))
+    jobs_3a = [(label, key, attrs, s) for label, key, attrs in algos_3a for s in seeds_20]
+    rows_3a = _run_pool("Exp3A Shared-Bottleneck Diamond", _worker_exp3, jobs_3a, workers)
+    _write_csv(os.path.join(RESULT_DIR, "exp3_raw.csv"), rows_3a)
+    _write_csv(os.path.join(RESULT_DIR, "exp3_summary.csv"), _aggregate_rows(rows_3a, ["algorithm"]))
+
+    # Exp 3B: Single-homed access bridge E_bridge exclusion validation
+    algos_3b = [
+        ("single_path_ctrl", "lowest_latency", None),
+        ("mpquic_uncoupled", "mpquic_uncoupled", None),
+        ("mpquic_olia", "mpquic_olia", None),
+        ("umcc_no_bridge", "sapex2", {"enable_umcc_sbd": True, "enable_bridge_exclusion": False, "K": 2}),
+        ("sapex2_full", "sapex2", {"enable_umcc_sbd": True, "enable_bridge_exclusion": True, "K": 2}),
+    ]
+    jobs_3b = [(label, key, attrs, s) for label, key, attrs in algos_3b for s in seeds_20]
+    rows_3b = _run_pool("Exp3B Access-Bridge Exclusion", _worker_exp3b, jobs_3b, workers)
+    _write_csv(os.path.join(RESULT_DIR, "exp3b_bridge_raw.csv"), rows_3b)
+    _write_csv(os.path.join(RESULT_DIR, "exp3b_bridge_summary.csv"), _aggregate_rows(rows_3b, ["algorithm"]))
 
 
 def run_exp4(workers, seeds_20):
-    # Exp 4A: Strict 1-factor-at-a-time ablation ladder
+    # Exp 4A: Strict de-confounded 1-factor-at-a-time 7-step ablation ladder
     variants = [
-        ("0_greedy_base", {"enable_dampened_mw": False, "enable_submodular_curation": False, "enable_umcc_sbd": False, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
-        ("1_plus_mw", {"enable_dampened_mw": True, "enable_submodular_curation": False, "enable_umcc_sbd": False, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
-        ("2_plus_submod", {"enable_dampened_mw": True, "enable_submodular_curation": True, "enable_umcc_sbd": False, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
-        ("3_plus_umcc", {"enable_dampened_mw": True, "enable_submodular_curation": True, "enable_umcc_sbd": True, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
-        ("4_full_sapex2", {"enable_dampened_mw": True, "enable_submodular_curation": True, "enable_umcc_sbd": True, "enable_scmp_interface_invalidation": True, "enable_intra_as_oracle": False}, False),
-        ("5_plus_oracle", {"enable_dampened_mw": True, "enable_submodular_curation": True, "enable_umcc_sbd": True, "enable_scmp_interface_invalidation": True, "enable_intra_as_oracle": True}, True),
+        ("0_sp_greedy", {"K": 12, "enable_dampened_mw": False, "uniform_mp_mode": False, "enable_submodular_curation": False, "enable_umcc_sbd": False, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
+        ("1_mp_naive_topK", {"K": 3, "enable_dampened_mw": False, "uniform_mp_mode": True, "probe_weight_cap_threshold": 0.0, "enable_submodular_curation": False, "enable_umcc_sbd": False, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
+        ("2_plus_mw", {"K": 3, "enable_dampened_mw": True, "uniform_mp_mode": False, "enable_submodular_curation": False, "enable_umcc_sbd": False, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
+        ("3_plus_submod", {"K": 3, "enable_dampened_mw": True, "uniform_mp_mode": False, "enable_submodular_curation": True, "enable_umcc_sbd": False, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
+        ("4_plus_umcc", {"K": 3, "enable_dampened_mw": True, "uniform_mp_mode": False, "enable_submodular_curation": True, "enable_umcc_sbd": True, "enable_scmp_interface_invalidation": False, "enable_intra_as_oracle": False}, False),
+        ("5_full_scmp", {"K": 3, "enable_dampened_mw": True, "uniform_mp_mode": False, "enable_submodular_curation": True, "enable_umcc_sbd": True, "enable_scmp_interface_invalidation": True, "enable_intra_as_oracle": False}, False),
+        ("6_plus_oracle", {"K": 3, "enable_dampened_mw": True, "uniform_mp_mode": False, "enable_submodular_curation": True, "enable_umcc_sbd": True, "enable_scmp_interface_invalidation": True, "enable_intra_as_oracle": True}, True),
     ]
     jobs_4a = [
         (regime, vname, attrs, use_ora, s)
@@ -899,8 +1032,9 @@ def run_exp4(workers, seeds_20):
 
 def run_exp5(workers, seeds_20):
     fracs = [0.0, 0.25, 0.50, 0.75, 1.0]
-    jobs = [(mode, f, s) for mode in ("cbr", "cc") for f in fracs for s in seeds_20]
-    rows = _run_pool("Exp5 Coexistence (Partial Deployment)", _worker_exp5, jobs, workers)
+    coex_modes = ("cbr_sp", "cbr_mp", "cc_sp", "cc_mp")
+    jobs = [(mode, f, s) for mode in coex_modes for f in fracs for s in seeds_20]
+    rows = _run_pool("Exp5 Coexistence (SP & MP Partial Deployment)", _worker_exp5, jobs, workers)
     _write_csv(os.path.join(RESULT_DIR, "exp5_raw.csv"), rows)
     _write_csv(os.path.join(RESULT_DIR, "exp5_summary.csv"), _aggregate_rows(rows, ["mode", "sapex2_fraction"]))
 
@@ -952,9 +1086,11 @@ def main():
 
     print(f"SAPEX-2 Paper Evaluation | git={git_rev} | workers={args.workers} | seeds={args.seeds}/{args.micro_seeds} | exps={args.exps}", flush=True)
 
+    # Exp 2 enforces exact lockstep synchronization (zero desync/start jitter)
+    # matching Theorem 1's deterministic synchronized-flow hypothesis -> 1 deterministic trace/config.
     dispatch = {
         "exp1": lambda: run_exp1(args.workers, seeds_main),
-        "exp2": lambda: run_exp2(args.workers, seeds_micro),
+        "exp2": lambda: run_exp2(args.workers, [0]),
         "exp3": lambda: run_exp3(args.workers, seeds_main),
         "exp4": lambda: run_exp4(args.workers, seeds_main),
         "exp5": lambda: run_exp5(args.workers, seeds_main),
@@ -964,17 +1100,29 @@ def main():
     for e in args.exps:
         dispatch[e]()
 
+    meta_path = os.path.join(RESULT_DIR, "run_metadata.json")
+    prev_exps = []
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                prev_exps = json.load(f).get("exps_run", [])
+        except Exception:
+            prev_exps = []
+    merged_exps = sorted(set(prev_exps) | set(args.exps))
+
     meta = {
         "git_rev": git_rev,
         "python": sys.version,
         "workers": args.workers,
         "seeds_main": args.seeds,
         "seeds_micro": args.micro_seeds,
-        "exps_run": args.exps,
+        "exp2_deterministic_lockstep": True,
+        "exps_run": merged_exps,
+        "last_run_exps": args.exps,
         "total_wall_seconds": round(time.time() - t_start, 2),
         "packet_conservation_verified": True,
     }
-    with open(os.path.join(RESULT_DIR, "run_metadata.json"), "w", encoding="utf-8") as f:
+    with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
     print(f"\nALL SELECTED EXPERIMENTS COMPLETE in {meta['total_wall_seconds']}s!", flush=True)

@@ -48,13 +48,17 @@ class SubflowCC:
         self.total_lost = 0
 
         # Optional hard cap (e.g., probe-only backup path or UMCC-suppressed subflow)
+        # and optional continuous rate scale in (0, 1] (e.g., AS-local Path Oracle egress weight).
         self.cwnd_cap = None
+        self.rate_scale = 1.0
 
     @property
     def effective_cwnd(self):
+        base = self.cwnd * max(0.05, min(1.0, float(self.rate_scale)))
+        base = max(self.min_cwnd, base)
         if self.cwnd_cap is not None:
-            return min(self.cwnd, self.cwnd_cap)
-        return self.cwnd
+            return min(base, self.cwnd_cap)
+        return base
 
     def pacing_interval_ms(self):
         """Inter-packet pacing interval (ms) matching cwnd / srtt."""

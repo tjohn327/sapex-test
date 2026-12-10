@@ -55,8 +55,9 @@ class Application:
         # Use flowlet-burst weighted dispatching (burst=200 pkts > max RTT delta)
         # for single-sequence CBR streams to minimize heterogeneous-RTT reordering;
         # per-packet subflow pacing in CC mode.
+        cbr_burst = int(getattr(path_selector, "cbr_burst_packets", 200))
         self._scheduler = WeightedPathScheduler(
-            burst_packets=200 if self.transport_mode == "cbr" else 1
+            burst_packets=cbr_burst if self.transport_mode == "cbr" else 1
         )
         self._subflows = {}  # tuple(path) -> SubflowCC
         self._retransmit_queue = deque()
@@ -143,6 +144,12 @@ class Application:
                         sf.cwnd_cap = 2.0
                     else:
                         sf.cwnd_cap = None
+                    if hasattr(self.path_selector, "subflow_rate_scale"):
+                        sf.rate_scale = self.path_selector.subflow_rate_scale(
+                            p_tuple, w, self.source.isd_as, app_instance=self
+                        )
+                    else:
+                        sf.rate_scale = 1.0
 
             self.is_path_down = False
             self._signal_cc_wakeup()
@@ -275,7 +282,9 @@ class Application:
         """
         next_new_seq = 0
         cc_mode = getattr(self.path_selector, "cc_mode", "aimd")
-        use_min_rtt_sched = (cc_mode == "olia")
+        # Standard work-conserving Min-RTT subflow packet scheduler across all CC protocols
+        # so fast curated subflows serve packets first without artificial head-of-line tail lag.
+        use_min_rtt_sched = True
         last_retry_ms = -1e9
 
         while len(self._delivered_seqs) < num_packets and self.env.now < self._stop_send_ms:
@@ -401,8 +410,31 @@ class Application:
 
         self._signal_cc_wakeup()
 
+    def _deliver_cbr_feedback_after_delay(self, path_list, latency, is_loss, packet_size, ecn_marked=False):
+        """Causal reverse-path feedback delay for open-loop CBR telemetry (eliminating 0-ms clairvoyance)."""
+        delay_ms = self._base_one_way_ms(path_list)
+        yield self.env.timeout(delay_ms)
+        if hasattr(self.path_selector, "update_path_feedback"):
+            try:
+                self.path_selector.update_path_feedback(
+                    path_list,
+                    latency,
+                    is_loss=is_loss,
+                    packet_size=packet_size,
+                    host=self.source.node_id,
+                    ecn_marked=ecn_marked,
+                )
+            except TypeError:
+                self.path_selector.update_path_feedback(
+                    path_list,
+                    latency,
+                    is_loss=is_loss,
+                    packet_size=packet_size,
+                    host=self.source.node_id,
+                )
+
     def _deliver_loss_after_delay(self, path_list, packet_size, seq_num):
-        """Causal ~1-RTT loss detection delay for closed-loop CC (no omniscient drops)."""
+        """Causal RTT-scale loss detection delay for closed-loop CC (no omniscient drops)."""
         p_tuple = tuple(path_list)
         sf = self._subflows.get(p_tuple)
         delay_ms = max(10.0, (sf.srtt_ms * 0.5) if sf is not None else self._base_one_way_ms(path_list))
@@ -457,23 +489,15 @@ class Application:
                     )
                 )
             elif hasattr(self.path_selector, "update_path_feedback"):
-                try:
-                    self.path_selector.update_path_feedback(
+                self.env.process(
+                    self._deliver_cbr_feedback_after_delay(
                         packet.path,
                         latency,
                         is_loss=False,
                         packet_size=packet.size,
-                        host=self.source.node_id,
                         ecn_marked=getattr(packet, "ecn_marked", False),
                     )
-                except TypeError:
-                    self.path_selector.update_path_feedback(
-                        packet.path,
-                        latency,
-                        is_loss=False,
-                        packet_size=packet.size,
-                        host=self.source.node_id,
-                    )
+                )
 
             if self.verbose:
                 print(f"[{self.env.now:.2f}] App {self.app_id}: Received packet/ACK after {latency:.2f}ms")
@@ -492,12 +516,13 @@ class Application:
                 )
             )
         elif hasattr(self.path_selector, "update_path_feedback"):
-            self.path_selector.update_path_feedback(
-                packet.path,
-                0,
-                is_loss=True,
-                packet_size=packet.size,
-                host=self.source.node_id,
+            self.env.process(
+                self._deliver_cbr_feedback_after_delay(
+                    packet.path,
+                    0,
+                    is_loss=True,
+                    packet_size=packet.size,
+                )
             )
 
         if self.verbose:

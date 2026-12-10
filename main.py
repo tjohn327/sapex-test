@@ -5,7 +5,7 @@ import os
 import sys
 from simulation import Simulation
 from sapex_algorithm import SapexAlgorithm
-from sapex2_algorithm import Sapex2Algorithm
+from sapex2_algorithm import Sapex2Algorithm, Sapex2SinglePathAlgorithm
 from shortest_path_algorithm import ShortestPathAlgorithm
 from algorithms.lowest_latency import LowestLatencyAlgorithm
 from algorithms.lowest_hop_count import LowestHopCountAlgorithm
@@ -26,6 +26,7 @@ from result_logger import ResultLogger
 ALGORITHMS = {
     "sapex": SapexAlgorithm,
     "sapex2": Sapex2Algorithm,
+    "sapex2_sp": Sapex2SinglePathAlgorithm,
     "shortest_path": ShortestPathAlgorithm,
     "lowest_latency": LowestLatencyAlgorithm,
     "lowest_hop_count": LowestHopCountAlgorithm,

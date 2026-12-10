@@ -46,6 +46,11 @@ class _Sapex2PathMetric:
         self.last_update_ms = None
         self.samples_total = 0
         self.samples_since_epoch = 0
+        # Non-destructive congestion-event timestamps for correlated UMCC SBD
+        self.last_loss_ms = -1e9
+        self.last_q_cong_ms = -1e9
+        self.last_ecn_ms = -1e9
+        self.last_cong_ms = -1e9
 
     def update(self, now_ms, latency_ms, is_loss, ecn_marked=False,
                alpha_rtt=0.2, alpha_loss=0.08, alpha_ecn=0.10):
@@ -55,6 +60,8 @@ class _Sapex2PathMetric:
 
         if is_loss:
             self.ewma_loss = (1.0 - alpha_loss) * self.ewma_loss + alpha_loss * 1.0
+            self.last_loss_ms = now_ms
+            self.last_cong_ms = now_ms
         else:
             self.ewma_loss = (1.0 - alpha_loss) * self.ewma_loss
             val = max(float(latency_ms), 1.0)
@@ -65,8 +72,14 @@ class _Sapex2PathMetric:
             # Track true propagation floor (like BBR RTprop)
             if val < self.base_rtt_ms:
                 self.base_rtt_ms = val
+            if (val - self.base_rtt_ms) > 0.25 * self.base_rtt_ms:
+                self.last_q_cong_ms = now_ms
+                self.last_cong_ms = now_ms
             ecn_val = 1.0 if ecn_marked else 0.0
             self.ewma_ecn = (1.0 - alpha_ecn) * self.ewma_ecn + alpha_ecn * ecn_val
+            if ecn_marked:
+                self.last_ecn_ms = now_ms
+                self.last_cong_ms = now_ms
 
     def decayed_state(self, now_ms, decay_ms=8000.0):
         """Return (rtt_ms, queue_delay_ms, loss_rate, ecn_rate) relaxed toward base if stale."""
@@ -92,6 +105,8 @@ class _Sapex2HostState:
     def __init__(self):
         self.metrics = {}            # path_tuple -> _Sapex2PathMetric
         self.sbl_interfaces = {}     # (r_out, r_in) -> expiry_ms
+        self.sbl_confirm = {}        # (r_out, r_in) -> (hit_count, last_hit_ms)
+        self.sbl_ever_detected = set()  # cumulative set of interfaces flagged during transfer
         self.flow_states = {}        # flow_key -> _Sapex2FlowState
 
 
@@ -121,9 +136,11 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         cooldown_ms=5000.0,
         # Dimensionless cost & MW parameters
         eta=0.8,
-        max_exp_step=1.5,
+        step_alpha=0.35,
+        max_exp_step=4.0,
         epsilon_probe=0.003,
-        lambda_div=2.0,
+        lambda_div=1.0,
+        w_ov=3.0,
         w_delay=1.0,
         w_queue=2.5,
         w_loss=1.0,
@@ -134,12 +151,16 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         w_oracle=1.0,
         decay_ms=8000.0,
         sbl_ttl_ms=10000.0,
+        sbl_corr_window_ms=150.0,
+        sbl_confirm_epochs=2,
         # Clean boolean ablation switches (R14 one-factor-at-a-time)
         enable_submodular_curation=True,
         enable_dampened_mw=True,
         enable_umcc_sbd=True,
+        enable_bridge_exclusion=True,
         enable_scmp_interface_invalidation=True,
         enable_intra_as_oracle=False,
+        uniform_mp_mode=False,
         single_path_mode=False,
         hysteresis_delta=0.25,
         max_mig_prob=0.35,
@@ -154,9 +175,11 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         self.cooldown_duration = float(cooldown_ms)
 
         self.eta = float(eta)
+        self.step_alpha = float(step_alpha)
         self.max_exp_step = float(max_exp_step)
         self.epsilon_probe = float(epsilon_probe)
         self.lambda_div = float(lambda_div)
+        self.w_ov = float(w_ov)
         self.w_delay = float(w_delay)
         self.w_queue = float(w_queue)
         self.w_loss = float(w_loss)
@@ -167,13 +190,17 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         self.w_oracle = float(w_oracle)
         self.decay_ms = float(decay_ms)
         self.sbl_ttl_ms = float(sbl_ttl_ms)
+        self.sbl_corr_window_ms = float(sbl_corr_window_ms)
+        self.sbl_confirm_epochs = int(sbl_confirm_epochs)
 
         # Ablation switches
         self.enable_submodular_curation = enable_submodular_curation
         self.enable_dampened_mw = enable_dampened_mw
         self.enable_umcc_sbd = enable_umcc_sbd
+        self.enable_bridge_exclusion = enable_bridge_exclusion
         self.enable_scmp_interface_invalidation = enable_scmp_interface_invalidation
         self.enable_intra_as_oracle = enable_intra_as_oracle
+        self.uniform_mp_mode = uniform_mp_mode
         self.single_path_mode = single_path_mode
         self.hysteresis_delta = float(hysteresis_delta)
         self.max_mig_prob = float(max_mig_prob)
@@ -187,7 +214,7 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
 
         # Decentralized per-host states + interface failure cooldown tracker
         self._host_states = {}        # host_id -> _Sapex2HostState
-        self._interface_cooldown = {} # frozenset({a, b}) -> (until_ms, fail_count)
+        self._interface_cooldown = {} # frozenset({a, b}) -> (until_ms, fail_count, last_down_ms)
         self._as_oracle_costs = {}    # optional Tier-2 intra-AS egress preference: (as_id, (r_out, r_in)) -> float
         self.record_weight_history = False
         self.weight_history = []      # optional [(now_ms, flow_key, {path_tuple: weight})]
@@ -234,10 +261,11 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         key = frozenset((a, b))
         now = self._now_ms()
         if not up:
-            _, count = self._interface_cooldown.get(key, (0.0, 0))
-            count += 1
+            _, prev_count, last_down_ms = self._interface_cooldown.get(key, (0.0, 0, -1e9))
+            # Retain flap count if the link flapped again within 60 s; reset after sustained stability.
+            count = (prev_count + 1) if (now - last_down_ms) <= 60000.0 else 1
             backoff = min(self.cooldown_duration * (2 ** (count - 1)), 60000.0)
-            self._interface_cooldown[key] = (now + backoff, count)
+            self._interface_cooldown[key] = (now + backoff, count, now)
             # Immediately zero affected weights across all active flows on all hosts
             for h_state in self._host_states.values():
                 for f_state in h_state.flow_states.values():
@@ -259,8 +287,18 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
                                 f_state.weights[p] = max(f_state.weights[p], failover_floor)
                             self._renormalize(f_state.weights)
         else:
-            # Link recovered: allow immediate rediscovery once up (clear stale cooldown)
-            self._interface_cooldown.pop(key, None)
+            # Link recovered: an isolated single cut (prev_count <= 1) recovers immediately,
+            # whereas repeated down->up->down flaps within 60 s (prev_count >= 2) enforce
+            # an exponential post-recovery hold-down (10 s -> 20 s -> 40 s -> 60 s) so
+            # flapping interfaces cannot immediately reclaim traffic.
+            if key in self._interface_cooldown:
+                prev_until, prev_count, last_down_ms = self._interface_cooldown[key]
+                if prev_count >= 2:
+                    hold_backoff = min(self.cooldown_duration * (2 ** (prev_count - 1)), 60000.0)
+                    hold_until = max(prev_until, now + hold_backoff)
+                    self._interface_cooldown[key] = (hold_until, prev_count, last_down_ms)
+                else:
+                    self._interface_cooldown[key] = (0.0, prev_count, last_down_ms)
 
     def _is_interface_in_cooldown(self, router_path, now_ms):
         if not self.enable_scmp_interface_invalidation or not self._interface_cooldown:
@@ -300,45 +338,73 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
     def _run_umcc_sbd(self, host_state, active_paths, all_avail_paths, now_ms):
         """
         Interface-level UMCC Shared-Bottleneck Detection over exact SCION directed
-        inter-AS interface edges E(p).
+        inter-AS interface edges E(p) with temporal correlation and multi-epoch confirmation.
 
-        Excludes unavoidable (src, dst) bridge interfaces common to ALL available
-        paths (e.g., a single-homed leaf AS's sole access uplink), so transient
-        failover congestion never triggers false-positive self-suppression on an
-        unavoidable edge that no alternative path can bypass.
+        Flags an inter-AS interface edge e only when:
+          1. Two active paths traversing e experience temporally correlated congestion
+             within sbl_corr_window_ms (150 ms) inside the current fast epoch,
+          2. No uncongested active path traverses e,
+          3. e is not in the unavoidable access-bridge set E_bridge (when enabled), and
+          4. Correlated congestion persists for sbl_confirm_epochs (default 2) distinct epochs,
+             eliminating random coincidences on high-capacity dual-homed access uplinks while
+             retaining ~100% recall on persistent shared bottlenecks.
         """
         if not self.enable_umcc_sbd or len(active_paths) < 2:
             return self._active_sbl(host_state, now_ms)
 
-        fresh_window = max(2.0 * self.T_round, 2000.0)
-        congested = []
+        fresh_window = max(2.0 * self.T_round, 1500.0)
+        cong_window = max(float(self.T_round), 500.0)
+        congested = []     # list of (p_tuple, cong_time_ms)
         uncongested = []
 
         for p_tuple in active_paths:
             m = self._metric(host_state, p_tuple)
             if m.last_update_ms is None or (now_ms - m.last_update_ms) > fresh_window:
                 continue
-            _, q_delay, loss, ecn = m.decayed_state(now_ms, self.decay_ms)
-            is_cong = (q_delay > 0.25 * m.base_rtt_ms) or (loss > 0.01) or (ecn > 0.05)
-            if is_cong:
-                congested.append(p_tuple)
+            recent_event = (now_ms - m.last_cong_ms) <= cong_window
+            if recent_event:
+                congested.append((p_tuple, m.last_cong_ms))
             else:
                 uncongested.append(p_tuple)
 
         if len(congested) >= 2:
-            common = set(self.get_inter_as_links(list(congested[0])))
-            for p_tuple in congested[1:]:
-                common &= set(self.get_inter_as_links(list(p_tuple)))
+            # Pairwise intersection strictly across temporally correlated congested pairs
+            edge_map = {p: set(self.get_inter_as_links(list(p))) for p, _ in congested}
+            common = set()
+            for i in range(len(congested)):
+                pi, ti = congested[i]
+                for j in range(i + 1, len(congested)):
+                    pj, tj = congested[j]
+                    if abs(ti - tj) <= self.sbl_corr_window_ms:
+                        common |= (edge_map[pi] & edge_map[pj])
+
             for p_tuple in uncongested:
                 common -= set(self.get_inter_as_links(list(p_tuple)))
             # Subtract unavoidable bridges shared by EVERY available path.
-            if all_avail_paths and len(all_avail_paths) >= 2:
+            if self.enable_bridge_exclusion and all_avail_paths and len(all_avail_paths) >= 2:
                 bridges = set(self.get_inter_as_links(list(all_avail_paths[0])))
                 for p in all_avail_paths[1:]:
                     bridges &= set(self.get_inter_as_links(list(p)))
                 common -= bridges
+
+            # Multi-epoch persistence confirmation prevents one-off false flags on access uplinks
+            min_sep = 0.5 * float(self.T_round)
+            confirm_ttl = 4.0 * float(self.T_round)
             for link_edge in common:
-                host_state.sbl_interfaces[link_edge] = now_ms + self.sbl_ttl_ms
+                prev_cnt, prev_t = host_state.sbl_confirm.get(link_edge, (0, -1e9))
+                if (now_ms - prev_t) < min_sep:
+                    # Same epoch (e.g., another flow on same host); don't double-count
+                    cnt = prev_cnt
+                elif (now_ms - prev_t) <= confirm_ttl:
+                    cnt = prev_cnt + 1
+                    host_state.sbl_confirm[link_edge] = (cnt, now_ms)
+                else:
+                    cnt = 1
+                    host_state.sbl_confirm[link_edge] = (cnt, now_ms)
+
+                if cnt >= self.sbl_confirm_epochs:
+                    host_state.sbl_interfaces[link_edge] = now_ms + self.sbl_ttl_ms
+                    host_state.sbl_ever_detected.add(link_edge)
 
         return self._active_sbl(host_state, now_ms)
 
@@ -374,7 +440,16 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
     # ------------------------------------------------------------------
 
     def _curate_active_set(self, host_state, candidates, min_base_rtt, sbl_set, source_as, now_ms):
-        """Select up to K paths maximizing quality + marginal SCION interface coverage."""
+        r"""
+        Select up to K paths: anchor p_1 = argmin c(p, t), followed by greedy maximization
+        of the exact normalized, monotone submodular residual backup objective F'(B):
+            F'(B) = sum_{p in B} q(p) + lambda_div * |union_{p in B} E_res(p)| / ell_max,
+        where:
+            E_res(p) = (E(p) \ E(p_1)) \ (E_bridge union S(t)),
+            q(p)     = 1 / (1 + rho_0(p) + w_ov * ov(p, p_1) + w_sb * sb(p)) > 0,
+            ell_max  = max(1, max_{p in P} |E(p) \ E_bridge|).
+        Guarantees exact (1 - 1/e) residual backup coverage (Nemhauser et al., 1978).
+        """
         cand_tuples = [tuple(p) for p in candidates]
         if len(cand_tuples) <= self.K:
             return sorted(
@@ -386,30 +461,53 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
             # Ablation: naive top-K by static propagation latency
             return sorted(cand_tuples, key=lambda p: self._metric(host_state, p).base_rtt_ms)[: self.K]
 
-        # Seed with lowest current-cost path
+        # Precompute inter-AS edge sets, unavoidable bridge set E_bridge, and fixed ell_max
+        edge_map = {p: set(self.get_inter_as_links(list(p))) for p in cand_tuples}
+        if self.enable_bridge_exclusion and len(cand_tuples) >= 2:
+            bridges = set(edge_map[cand_tuples[0]])
+            for p in cand_tuples[1:]:
+                bridges &= edge_map[p]
+        else:
+            bridges = set()
+
+        ell_max = max(1, max(len(edge_map[p] - bridges) for p in cand_tuples))
+
+        # Step 1: Anchor with lowest current-cost path p_1
         first = min(
             cand_tuples,
             key=lambda p: self._normalized_cost(host_state, p, min_base_rtt, sbl_set, source_as, now_ms),
         )
         selected = [first]
-        covered = set(self.get_inter_as_links(list(first)))
+        e_p1 = edge_map[first]
+        excluded = e_p1 | bridges | sbl_set
+        covered_res = set()
         remaining = [p for p in cand_tuples if p != first]
 
+        # Precompute strictly positive modular quality q(p) and residual edge set E_res(p)
+        q_val = {}
+        e_res = {}
+        for p in remaining:
+            m = self._metric(host_state, p)
+            rho0 = max(0.0, (m.base_rtt_ms - min_base_rtt) / min_base_rtt)
+            ep = edge_map[p]
+            ep_nb = ep - bridges
+            ov = (len(ep_nb & e_p1) / max(len(ep_nb), 1)) if ep_nb else 0.0
+            sb_frac = (len(ep & sbl_set) / max(len(ep), 1)) if (ep and sbl_set) else 0.0
+            q_val[p] = 1.0 / (1.0 + rho0 + self.w_ov * ov + self.w_sb * sb_frac)
+            e_res[p] = ep - excluded
+
+        # Step 2: Greedy maximization of monotone submodular F'(B) for |B| <= K - 1
         while len(selected) < self.K and remaining:
             best_p = None
             best_gain = -1e18
             for p in remaining:
-                m = self._metric(host_state, p)
-                base_stretch = max(0.0, (m.base_rtt_ms - min_base_rtt) / min_base_rtt)
-                ep = set(self.get_inter_as_links(list(p)))
-                new_edges = len(ep - covered) / max(len(ep), 1)
-                sb_frac = (len(ep & sbl_set) / max(len(ep), 1)) if sbl_set else 0.0
-                gain = (1.0 / (1.0 + base_stretch)) + self.lambda_div * new_edges - self.w_sb * sb_frac
+                marginal_cov = len(e_res[p] - covered_res) / ell_max
+                gain = q_val[p] + self.lambda_div * marginal_cov
                 if gain > best_gain:
                     best_gain = gain
                     best_p = p
             selected.append(best_p)
-            covered |= set(self.get_inter_as_links(list(best_p)))
+            covered_res |= e_res[best_p]
             remaining.remove(best_p)
 
         return selected
@@ -503,18 +601,39 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         }
         min_c = min(costs.values())
 
-        if self.enable_dampened_mw:
-            # Clipped/dampened Multiplicative Weights (Mirror Descent) update
-            updated = {}
+        if self.uniform_mp_mode:
+            # Ablation: static uniform 1/K weights across active set (no MW adaptation)
+            w_eq = 1.0 / len(f_state.active_set)
+            weights = {p: w_eq for p in f_state.active_set}
+        elif self.enable_dampened_mw:
+            # Simplex-damped Multiplicative Weights (Inertial Mirror Descent):
+            # 1) Exponentiated gradient proposal y_p \propto x_p * exp(-min(eta * excess_c, delta))
+            # 2) Convex simplex damping: \tilde{x}(t+1) = (1 - alpha) x(t) + alpha y
+            # 3) Tiny exploration floor keeps backup paths warm & measured.
+            # Guarantees ||x(t+1) - x(t)||_TV <= alpha * tanh(delta/4) + K * eps
+            # and expands the delayed-feedback stability margin by 1/alpha without
+            # corner-escape lag.
+            prev_w = {
+                p: f_state.weights.get(p, 1.0 / len(f_state.active_set))
+                for p in f_state.active_set
+            }
+            self._renormalize(prev_w)
+            proposal = {}
             for p in f_state.active_set:
                 excess_c = max(0.0, costs[p] - min_c)
                 step = min(self.eta * excess_c, self.max_exp_step)
-                updated[p] = f_state.weights.get(p, 1.0 / len(f_state.active_set)) * math.exp(-step)
-            self._renormalize(updated)
+                proposal[p] = prev_w[p] * math.exp(-step)
+            self._renormalize(proposal)
 
-            # Adaptive tiny exploration floor keeps backup paths warm & measured
+            alpha = max(0.05, min(1.0, self.step_alpha))
+            damped = {
+                p: (1.0 - alpha) * prev_w[p] + alpha * proposal[p]
+                for p in f_state.active_set
+            }
+            self._renormalize(damped)
+
             eps_total = min(0.5, len(f_state.active_set) * self.epsilon_probe)
-            weights = {p: (1.0 - eps_total) * w + self.epsilon_probe for p, w in updated.items()}
+            weights = {p: (1.0 - eps_total) * w + self.epsilon_probe for p, w in damped.items()}
         else:
             # Ablation: undampened greedy selection (eta -> infinity)
             best_p = min(f_state.active_set, key=lambda p: costs[p])
@@ -548,7 +667,7 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         1. Always cap UMCC-suppressed redundant paths sharing a detected bottleneck.
         2. Otherwise cap high-RTT overflow paths (weight <= probe threshold) ONLY while
            all uncapped peer subflows remain strictly uncongested (no loss backoff AND
-           queuing delay < 10% of base RTT). The moment early queuing or congestion
+           queuing delay < 5% of base one-way delay). The moment early queuing or congestion
            appears on any faster peer, unlock disjoint overflow subflows immediately.
         """
         flow_key = (
@@ -558,6 +677,8 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         suppressed = self._last_suppressed_paths.get(flow_key, set())
         if path_tuple in suppressed:
             return True
+        if self.uniform_mp_mode:
+            return False
         if weight > self.probe_weight_cap_threshold:
             return False
         if app_instance is not None and getattr(app_instance, "_subflows", None):
@@ -584,9 +705,27 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
                 if h_state is not None and p_peer in h_state.metrics:
                     m = h_state.metrics[p_peer]
                     _, q_delay, loss, ecn = m.decayed_state(now, self.decay_ms)
-                    if q_delay >= 0.10 * m.base_rtt_ms or loss > 0.005 or ecn > 0.02:
+                    if (
+                        q_delay >= 0.05 * m.base_rtt_ms
+                        or loss > 0.005
+                        or ecn > 0.02
+                        or (now - m.last_loss_ms) <= self.T_round
+                    ):
                         return False
         return True
+
+    def subflow_rate_scale(self, path_tuple, weight, source_as, app_instance=None):
+        """
+        Continuous cwnd multiplier in [0.15, 1.0] translating optional Tier-2 AS-local
+        Path Oracle egress penalties into smooth closed-loop CC steering.
+        """
+        if not self.enable_intra_as_oracle or not self._as_oracle_costs:
+            return 1.0
+        ep = set(self.get_inter_as_links(list(path_tuple)))
+        ora_term = sum(self._as_oracle_costs.get((source_as, edge), 0.0) for edge in ep)
+        if ora_term <= 0.0:
+            return 1.0
+        return max(0.15, math.exp(-self.w_oracle * ora_term))
 
     def select_path(self, source_as, destination_as, app_instance=None):
         """
@@ -638,3 +777,11 @@ class Sapex2Algorithm(PathSelectionAlgorithm):
         if random.random() < mig_prob:
             f_state.sticky_path = best
         return list(f_state.sticky_path)
+
+
+class Sapex2SinglePathAlgorithm(Sapex2Algorithm):
+    """Single-path hysteretic variant of SAPEX-2 for apples-to-apples SP coexistence."""
+
+    def __init__(self, topology, **kwargs):
+        kwargs["single_path_mode"] = True
+        super().__init__(topology, **kwargs)

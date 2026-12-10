@@ -14,12 +14,13 @@ from path_selection import PathSelectionAlgorithm
 class MpquicUncoupledAlgorithm(PathSelectionAlgorithm):
     """Top-K uncoupled AIMD multipath baseline."""
 
-    def __init__(self, topology, use_beaconing=True, num_subflows_k=3, t_round_ms=2000):
+    def __init__(self, topology, use_beaconing=True, num_subflows_k=3, t_round_ms=500):
         super().__init__(topology)
         self.use_beaconing = use_beaconing
         self.discover_paths(use_graph_traversal=not use_beaconing)
         self.K = int(num_subflows_k)
         self.T_round = t_round_ms
+        self.epoch_desync_fraction = 0.20
         self.cc_mode = "aimd"
         self.single_path_mode = False
         self.probe_weight_cap_threshold = 0.0  # never cap subflows

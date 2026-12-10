@@ -16,7 +16,7 @@ from algorithms.dynamic_min_rtt import PerHostFeedbackBaseline
 class EpsilonGreedyAlgorithm(PerHostFeedbackBaseline):
     """Decentralized per-host epsilon-greedy path selection."""
 
-    def __init__(self, topology, use_beaconing=True, t_round_ms=2000, epsilon=0.15):
+    def __init__(self, topology, use_beaconing=True, t_round_ms=500, epsilon=0.15):
         super().__init__(topology, use_beaconing=use_beaconing, t_round_ms=t_round_ms)
         self.epsilon = epsilon
 

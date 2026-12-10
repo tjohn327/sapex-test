@@ -11,31 +11,31 @@
       "isd_as": "71-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 10,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-103",
       "neighbor_router": "br-core-1",
       "latency_ms": 14,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "72-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 83,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "73-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 130,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "74-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 119,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      }
     ]
    },
@@ -179,31 +179,31 @@
       "isd_as": "71-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 10,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-103",
       "neighbor_router": "br-core-1",
       "latency_ms": 16,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "72-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 81,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "73-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 139,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "74-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 116,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      }
     ]
    },
@@ -353,13 +353,13 @@
       "isd_as": "71-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 14,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 16,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      }
     ]
    },
@@ -557,31 +557,31 @@
       "isd_as": "72-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 9,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "72-103",
       "neighbor_router": "br-core-1",
       "latency_ms": 11,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 83,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "73-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 124,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "74-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 82,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      }
     ]
    },
@@ -773,31 +773,31 @@
       "isd_as": "72-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 9,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "72-103",
       "neighbor_router": "br-core-1",
       "latency_ms": 8,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 81,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "73-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 122,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "74-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 83,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      }
     ]
    },
@@ -971,13 +971,13 @@
       "isd_as": "72-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 11,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "72-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 8,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      }
     ]
    },
@@ -1103,31 +1103,31 @@
       "isd_as": "73-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 11,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "73-103",
       "neighbor_router": "br-core-1",
       "latency_ms": 8,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 130,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "72-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 124,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "74-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 155,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      }
     ]
    },
@@ -1277,31 +1277,31 @@
       "isd_as": "73-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 11,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "73-103",
       "neighbor_router": "br-core-1",
       "latency_ms": 8,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 139,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "72-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 122,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "74-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 149,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      }
     ]
    },
@@ -1457,13 +1457,13 @@
       "isd_as": "73-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 8,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "73-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 8,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      }
     ]
    },
@@ -1637,31 +1637,31 @@
       "isd_as": "74-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 15,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "74-103",
       "neighbor_router": "br-core-1",
       "latency_ms": 15,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 119,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "72-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 82,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "73-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 155,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      }
     ]
    },
@@ -1811,31 +1811,31 @@
       "isd_as": "74-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 15,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "74-103",
       "neighbor_router": "br-core-1",
       "latency_ms": 22,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "71-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 116,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "72-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 83,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      },
      {
       "isd_as": "73-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 149,
-      "bandwidth_mbps": 80
+      "bandwidth_mbps": 35
      }
     ]
    },
@@ -2003,13 +2003,13 @@
       "isd_as": "74-101",
       "neighbor_router": "br-core-1",
       "latency_ms": 15,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      },
      {
       "isd_as": "74-102",
       "neighbor_router": "br-core-1",
       "latency_ms": 22,
-      "bandwidth_mbps": 100
+      "bandwidth_mbps": 60
      }
     ]
    },
