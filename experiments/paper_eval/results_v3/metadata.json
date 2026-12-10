@@ -1,0 +1,6 @@
+{
+  "total_runs": 5750,
+  "wall_seconds": 428.34,
+  "workers": 192,
+  "strict_causal": true
+}

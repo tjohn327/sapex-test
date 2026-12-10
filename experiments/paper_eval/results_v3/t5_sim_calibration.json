@@ -1,0 +1,58 @@
+{
+  "T1a_sim_skew_cc": {
+    "sapex3": {
+      "fct_ms": 1426.15,
+      "goodput_mbps": 25.2429,
+      "app_p95_ms": 118.715,
+      "rd95": 214,
+      "rwnd_stall_ms": 320.56
+    },
+    "sapex3-minrtt": {
+      "fct_ms": 1601.91,
+      "goodput_mbps": 22.4732,
+      "app_p95_ms": 92.624,
+      "rd95": 160,
+      "rwnd_stall_ms": 631.65
+    },
+    "olia-mp": {
+      "fct_ms": 1540.03,
+      "goodput_mbps": 23.3762,
+      "app_p95_ms": 92.5705,
+      "rd95": 176,
+      "rwnd_stall_ms": 1028.36
+    },
+    "single-path": {
+      "fct_ms": 1247.7,
+      "goodput_mbps": 28.853,
+      "app_p95_ms": 103.0734,
+      "rd95": 171,
+      "rwnd_stall_ms": 136.4
+    }
+  },
+  "T2a_sim_bridge_uncong": {
+    "sapex3": {
+      "fct_ms": 1082.45,
+      "goodput_mbps": 38.8009
+    },
+    "olia-mp": {
+      "fct_ms": 1028.47,
+      "goodput_mbps": 40.8374
+    },
+    "umcc-mp": {
+      "fct_ms": 1318.95,
+      "goodput_mbps": 31.8434
+    }
+  },
+  "T2b_sim_bridge_sat": {
+    "cubic_sp": {
+      "mp_mbps": 12.715,
+      "bg_mbps": 38.2494,
+      "mp_share_pct": 24.9
+    },
+    "bbr_sp": {
+      "mp_mbps": 11.8367,
+      "bg_mbps": 37.9173,
+      "mp_share_pct": 23.8
+    }
+  }
+}

@@ -27,19 +27,47 @@ class Packet:
         loss_callback=None,
         seq_num=None,
         is_retransmit=False,
+        is_ack=False,
+        path_seq=None,
+        tx_time_ms=0.0,
+        rx_time_ms=0.0,
+        ack_path=None,
+        ack_path_seq=None,
+        ack_stream_seq=None,
+        ack_highest_path_seq=None,
+        ack_ecn_ce=False,
+        ack_rcv_nxt=None,
+        is_audit=False,
+        audit_nonce=None,
+        deadline_ms=None,
     ):
         self.source = source
         self.destination = destination
         self.path = path
         self.payload = payload
-        self.size = size # in bytes
+        self.size = size  # in bytes
         self.is_beacon = is_beacon
-        self.creation_time = 0
+        self.creation_time = 0.0
+        self.enqueue_time_ms = 0.0
         self.flow_name = flow_name
         self.loss_callback = loss_callback
         self.seq_num = seq_num
         self.is_retransmit = is_retransmit
         self.ecn_marked = False
+        # Strictly causal wire telemetry & ACK fields
+        self.is_ack = is_ack
+        self.path_seq = path_seq
+        self.tx_time_ms = tx_time_ms
+        self.rx_time_ms = rx_time_ms
+        self.ack_path = ack_path
+        self.ack_path_seq = ack_path_seq
+        self.ack_stream_seq = ack_stream_seq
+        self.ack_highest_path_seq = ack_highest_path_seq
+        self.ack_ecn_ce = ack_ecn_ce
+        self.ack_rcv_nxt = ack_rcv_nxt
+        self.is_audit = is_audit
+        self.audit_nonce = audit_nonce
+        self.deadline_ms = deadline_ms
 
     def clone(self):
         return copy.deepcopy(self)

@@ -47,6 +47,15 @@ class MetricsCollector:
         self.flow_retransmissions = defaultdict(int)
         self.flow_target_packets = {}
         self.flow_completion_time = {}
+        # Application-level in-order delivery & reorder buffer metrics
+        self.flow_rcv_nxt = defaultdict(int)
+        self.flow_ooo_buffer = defaultdict(dict)       # flow_name -> {seq_num: creation_time}
+        self.flow_app_latencies = defaultdict(list)    # in-order delivery latency (sim_time - creation_time)
+        self.flow_reorder_depths = defaultdict(list)   # OOO buffer occupancy samples
+        self.flow_rwnd_stall_ms = defaultdict(float)
+        self.flow_deadline_total = defaultdict(int)
+        self.flow_deadline_misses = defaultdict(int)
+        self.all_app_latencies = []
         # flow_name -> first packet send time (sim ms)
         self.flow_start_time = {}
         # flow_name -> last packet receive time (sim ms)
@@ -128,7 +137,12 @@ class MetricsCollector:
         if flow_name not in self.flow_start_time:
             self.flow_start_time[flow_name] = sim_time
 
-    def record_packet_received(self, flow_name, sim_time, latency, packet_size=1500, seq_num=None):
+    def record_rwnd_stall(self, flow_name, duration_ms):
+        """Record sender-side receive-window (HoL) stall duration."""
+        self.flow_rwnd_stall_ms[flow_name] += max(0.0, float(duration_ms))
+
+    def record_packet_received(self, flow_name, sim_time, latency, packet_size=1500, seq_num=None,
+                               creation_time=None, deadline_ms=None):
         """Record a packet being received."""
         if isinstance(sim_time, str) and packet_size is not None:
             # Legacy call signature: (flow_name, app_name, sim_time, latency)
@@ -153,7 +167,13 @@ class MetricsCollector:
             b = int(sim_time // self.timeseries_bin_ms)
             self.ts_bytes_received[b] += packet_size
 
+        if deadline_ms is not None:
+            self.flow_deadline_total[flow_name] += 1
+            if latency > deadline_ms:
+                self.flow_deadline_misses[flow_name] += 1
+
         if seq_num is not None:
+            is_first_arrival = seq_num not in self.flow_unique_seqs_delivered[flow_name]
             self.flow_unique_seqs_delivered[flow_name].add(seq_num)
             target = self.flow_target_packets.get(flow_name)
             if (
@@ -170,6 +190,22 @@ class MetricsCollector:
             elif seq_num < prev_max:
                 self.flow_reordered_packets[flow_name] += 1
                 self.total_reordered_packets += 1
+
+            # In-order application reassembly tracking (for HoL / reorder-depth metrics)
+            if is_first_arrival:
+                c_time = (sim_time - latency) if creation_time is None else creation_time
+                rcv_nxt = self.flow_rcv_nxt[flow_name]
+                if seq_num >= rcv_nxt:
+                    ooo = self.flow_ooo_buffer[flow_name]
+                    ooo[seq_num] = c_time
+                    while rcv_nxt in ooo:
+                        ct = ooo.pop(rcv_nxt)
+                        app_lat = max(0.0, sim_time - ct)
+                        self.flow_app_latencies[flow_name].append(app_lat)
+                        self.all_app_latencies.append(app_lat)
+                        rcv_nxt += 1
+                    self.flow_rcv_nxt[flow_name] = rcv_nxt
+                    self.flow_reorder_depths[flow_name].append(len(ooo))
 
     def record_packet_loss(self, flow_name, sim_time=None):
         """Record a packet loss."""
@@ -259,7 +295,35 @@ class MetricsCollector:
             "reordered_packets": reordered,
             "reordering_rate_percent": round(reordering_rate, 4),
             "path_switches": self.get_path_switch_count(flow_name),
+            "rwnd_stall_ms": round(self.flow_rwnd_stall_ms.get(flow_name, 0.0), 2),
         }
+
+        app_lats = self.flow_app_latencies.get(flow_name, [])
+        if app_lats:
+            s_app = sorted(app_lats)
+            na = len(s_app)
+            stats["app_latency_avg_ms"] = round(sum(app_lats) / na, 4)
+            stats["app_latency_p95_ms"] = round(s_app[min(na - 1, int(na * 0.95))], 4)
+            stats["app_latency_p99_ms"] = round(s_app[min(na - 1, int(na * 0.99))], 4)
+        else:
+            stats["app_latency_avg_ms"] = 0.0
+            stats["app_latency_p95_ms"] = 0.0
+            stats["app_latency_p99_ms"] = 0.0
+
+        r_depths = self.flow_reorder_depths.get(flow_name, [])
+        if r_depths:
+            s_rd = sorted(r_depths)
+            stats["reorder_depth_max"] = int(s_rd[-1])
+            stats["reorder_depth_p95"] = int(s_rd[min(len(s_rd) - 1, int(len(s_rd) * 0.95))])
+        else:
+            stats["reorder_depth_max"] = 0
+            stats["reorder_depth_p95"] = 0
+
+        d_tot = self.flow_deadline_total.get(flow_name, 0)
+        stats["deadline_miss_rate_percent"] = (
+            round(self.flow_deadline_misses.get(flow_name, 0) / d_tot * 100.0, 4)
+            if d_tot > 0 else 0.0
+        )
 
         if latencies:
             sorted_lat = sorted(latencies)
@@ -361,6 +425,33 @@ class MetricsCollector:
                 "latency_p95_ms": 0,
                 "latency_p99_ms": 0,
             })
+
+        if self.all_app_latencies:
+            s_app = sorted(self.all_app_latencies)
+            na = len(s_app)
+            stats["app_latency_avg_ms"] = round(sum(s_app) / na, 4)
+            stats["app_latency_p95_ms"] = round(s_app[min(na - 1, int(na * 0.95))], 4)
+            stats["app_latency_p99_ms"] = round(s_app[min(na - 1, int(na * 0.99))], 4)
+        else:
+            stats["app_latency_avg_ms"] = 0.0
+            stats["app_latency_p95_ms"] = 0.0
+            stats["app_latency_p99_ms"] = 0.0
+
+        all_depths = [d for ds in self.flow_reorder_depths.values() for d in ds]
+        if all_depths:
+            s_rd = sorted(all_depths)
+            stats["reorder_depth_max"] = int(s_rd[-1])
+            stats["reorder_depth_p95"] = int(s_rd[min(len(s_rd) - 1, int(len(s_rd) * 0.95))])
+        else:
+            stats["reorder_depth_max"] = 0
+            stats["reorder_depth_p95"] = 0
+
+        stats["total_rwnd_stall_ms"] = round(sum(self.flow_rwnd_stall_ms.values()), 2)
+        d_tot_all = sum(self.flow_deadline_total.values())
+        stats["deadline_miss_rate_percent"] = (
+            round(sum(self.flow_deadline_misses.values()) / d_tot_all * 100.0, 4)
+            if d_tot_all > 0 else 0.0
+        )
 
         if self._wall_start and self._wall_end:
             stats["wall_clock_seconds"] = round(self._wall_end - self._wall_start, 3)

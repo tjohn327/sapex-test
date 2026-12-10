@@ -6,6 +6,7 @@ import sys
 from simulation import Simulation
 from sapex_algorithm import SapexAlgorithm
 from sapex2_algorithm import Sapex2Algorithm, Sapex2SinglePathAlgorithm
+from sapex3_algorithm import Sapex3Algorithm, Sapex3SinglePathAlgorithm
 from shortest_path_algorithm import ShortestPathAlgorithm
 from algorithms.lowest_latency import LowestLatencyAlgorithm
 from algorithms.lowest_hop_count import LowestHopCountAlgorithm
@@ -21,6 +22,14 @@ from algorithms.mpquic_olia import MpquicOliaAlgorithm
 from algorithms.mpquic_uncoupled import MpquicUncoupledAlgorithm
 from algorithms.disjoint_olia import DisjointOliaAlgorithm
 from algorithms.disjoint_umcc import DisjointUmccAlgorithm
+from algorithms.disjoint_olia_blest import (
+    DisjointOliaBlestAlgorithm,
+    DisjointOliaEcfAlgorithm,
+    SimpleCompositionalAlgorithm,
+)
+from algorithms.tv_capped_mw import TvCappedMwAlgorithm
+from algorithms.rfc8382_sbd import Rfc8382SbdAlgorithm
+from algorithms.single_path_cc import LowestLatencyCubicAlgorithm, LowestLatencyBbrAlgorithm
 from metrics import MetricsCollector
 from result_logger import ResultLogger
 
@@ -29,6 +38,8 @@ ALGORITHMS = {
     "sapex": SapexAlgorithm,
     "sapex2": Sapex2Algorithm,
     "sapex2_sp": Sapex2SinglePathAlgorithm,
+    "sapex3": Sapex3Algorithm,
+    "sapex3_sp": Sapex3SinglePathAlgorithm,
     "shortest_path": ShortestPathAlgorithm,
     "lowest_latency": LowestLatencyAlgorithm,
     "lowest_hop_count": LowestHopCountAlgorithm,
@@ -44,6 +55,13 @@ ALGORITHMS = {
     "mpquic_uncoupled": MpquicUncoupledAlgorithm,
     "disjoint_olia": DisjointOliaAlgorithm,
     "disjoint_umcc": DisjointUmccAlgorithm,
+    "disjoint_olia_blest": DisjointOliaBlestAlgorithm,
+    "disjoint_olia_ecf": DisjointOliaEcfAlgorithm,
+    "simple_compositional": SimpleCompositionalAlgorithm,
+    "tv_capped_mw": TvCappedMwAlgorithm,
+    "rfc8382_sbd": Rfc8382SbdAlgorithm,
+    "cubic_sp": LowestLatencyCubicAlgorithm,
+    "bbr_sp": LowestLatencyBbrAlgorithm,
 }
 
 

@@ -48,7 +48,7 @@ class EventManager:
                 continue
 
             # Validate event type
-            if event['type'] not in ['path_down', 'path_up']:
+            if event['type'] not in ['path_down', 'path_up', 'spoof_scmp']:
                 print(f"Warning: Unknown event type '{event['type']}': {event}")
                 continue
 
@@ -81,6 +81,8 @@ class EventManager:
                 self._execute_path_down(event)
             elif event['type'] == 'path_up':
                 self._execute_path_up(event)
+            elif event['type'] == 'spoof_scmp':
+                self._execute_spoof_scmp(event)
 
     def _execute_path_down(self, event):
         """
@@ -133,6 +135,22 @@ class EventManager:
 
         # Optionally notify applications about recovery
         self.app_registry.notify_path_up(router_path, affected_pairs)
+
+    def _execute_spoof_scmp(self, event):
+        """Inject a forged, unauthenticated SCMP External Interface Down error onto a healthy link."""
+        router_path = event['path']
+        if self.topology is None or len(router_path) != 2:
+            return
+        a, b = router_path
+        target_hosts = event.get('target_hosts')
+        if target_hosts is None:
+            # Deliver spoofed SCMP to all active hosts in the topology
+            hosts = [n for n in self.topology.nodes.values() if hasattr(n, 'receive_scmp_down')]
+        else:
+            hosts = [self.topology.get_host(h) for h in target_hosts]
+            hosts = [h for h in hosts if h is not None and hasattr(h, 'receive_scmp_down')]
+        for h in hosts:
+            h.receive_scmp_down(a, b, emit_time_ms=self.env.now)
 
     # --- link-state failure model -------------------------------------------------
     def _set_physical_link_state(self, link, up):

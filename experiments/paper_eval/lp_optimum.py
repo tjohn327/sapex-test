@@ -44,7 +44,7 @@ def _extract_directed_capacities(topology):
     return caps
 
 
-def solve_mcf_lp(topology_path, flows, flow_demand_mbps=12.0, fast_segment_discovery=False):
+def solve_mcf_lp(topology_path, flows, flow_demand_mbps=12.0, fast_segment_discovery=False, path_filter_fn=None):
     """
     Solve the exact path-based multi-commodity flow LP for a topology and flow list.
 
@@ -78,6 +78,8 @@ def solve_mcf_lp(topology_path, flows, flow_demand_mbps=12.0, fast_segment_disco
         src_as = str(f["source"]).split(",")[0]
         dst_as = str(f["destination"]).split(",")[0]
         paths = selector.path_store.get((src_as, dst_as), [])
+        if path_filter_fn is not None:
+            paths = path_filter_fn(topo, selector, src_as, dst_as, paths)
         for p in paths:
             p_tuple = tuple(p)
             lat = selector.topology_path_latency(list(p_tuple)) + 2.0  # +2ms host access links

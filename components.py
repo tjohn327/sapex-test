@@ -10,7 +10,9 @@ class Link:
     def __init__(self, env, latency, bandwidth_mbps, destination_node, loss_notifier,
                  buffer_bytes=None, ecn_threshold_fraction=None,
                  src_node_id=None, topology=None,
-                 scmp_drop_prob=0.0, scmp_rate_limit_ms=50.0):
+                 scmp_drop_prob=0.0, scmp_rate_limit_ms=50.0,
+                 scmp_enabled=True, aqm_mode="droptail",
+                 aqm_target_ms=5.0, aqm_interval_ms=50.0):
         self.env = env
         self.latency = latency                                    # ms, one way
         self.rate_bytes_per_ms = bandwidth_mbps * 1_000_000 / 8 / 1000
@@ -19,6 +21,14 @@ class Link:
         bdp = self.rate_bytes_per_ms * max(2 * latency, 1)
         self.buffer_bytes = buffer_bytes if buffer_bytes is not None else max(bdp, 64 * 1500)
         self.ecn_threshold_fraction = ecn_threshold_fraction
+        self.aqm_mode = str(aqm_mode)
+        self.aqm_target_ms = float(aqm_target_ms)
+        self.aqm_interval_ms = float(aqm_interval_ms)
+        # CoDel sojourn state
+        self._codel_first_above_ms = None
+        self._codel_dropping = False
+        self._codel_drop_next_ms = 0.0
+        self._codel_count = 0
         self.queued_bytes = 0
         self.up = True
         self.queue = simpy.Store(env)
@@ -26,6 +36,7 @@ class Link:
         self.loss_notifier = loss_notifier
         self.src_node_id = src_node_id
         self.topology = topology
+        self.scmp_enabled = bool(scmp_enabled)
         self.scmp_drop_prob = float(scmp_drop_prob)
         self.scmp_rate_limit_ms = float(scmp_rate_limit_ms)
         self._last_scmp_sent_ms = {}  # source_host_id -> last_emit_ms
@@ -35,12 +46,53 @@ class Link:
         self.ecn_marks = 0
         self.env.process(self.run())
 
+    def _codel_check_on_dequeue(self, packet, now_ms):
+        """RFC 8289 CoDel sojourn-time AQM check upon dequeue.
+        Returns True if packet should be dropped (False if forwarded, possibly ECN-marked)."""
+        if self.aqm_mode != "codel":
+            return False
+        if getattr(packet, "is_beacon", False) or getattr(packet, "is_ack", False):
+            return False
+        sojourn_ms = max(0.0, now_ms - getattr(packet, "enqueue_time_ms", now_ms))
+        if sojourn_ms < self.aqm_target_ms or self.queued_bytes <= packet.size:
+            self._codel_first_above_ms = None
+            self._codel_dropping = False
+            return False
+        if self._codel_first_above_ms is None:
+            self._codel_first_above_ms = now_ms + self.aqm_interval_ms
+            return False
+        if now_ms < self._codel_first_above_ms:
+            return False
+        # In prolonged standing queue beyond target sojourn
+        if not self._codel_dropping:
+            self._codel_dropping = True
+            self._codel_count = 1
+            self._codel_drop_next_ms = now_ms + self.aqm_interval_ms / (self._codel_count ** 0.5)
+            if self.ecn_threshold_fraction is not None:
+                packet.ecn_marked = True
+                self.ecn_marks += 1
+                return False
+            return True
+        if now_ms >= self._codel_drop_next_ms:
+            self._codel_count += 1
+            self._codel_drop_next_ms = now_ms + self.aqm_interval_ms / (self._codel_count ** 0.5)
+            if self.ecn_threshold_fraction is not None:
+                packet.ecn_marked = True
+                self.ecn_marks += 1
+                return False
+            return True
+        return False
+
     def run(self):
         while True:
             packet = yield self.queue.get()
+            if self._codel_check_on_dequeue(packet, self.env.now):
+                self.queued_bytes = max(0, self.queued_bytes - packet.size)
+                self._drop(packet)
+                continue
             # Serialisation: the transmitter is busy for size / rate.
             yield self.env.timeout(packet.size / self.rate_bytes_per_ms)
-            self.queued_bytes -= packet.size
+            self.queued_bytes = max(0, self.queued_bytes - packet.size)
             if not self.up:
                 self._drop(packet)
                 continue
@@ -67,9 +119,11 @@ class Link:
         external link, returned along the reversed traversed path prefix to packet.source
         with exact causal reverse propagation latency and per-source rate limiting.
         """
+        if not self.scmp_enabled:
+            return
         if self.topology is None or self.src_node_id is None:
             return
-        if getattr(packet, 'is_beacon', False):
+        if getattr(packet, 'is_beacon', False) or getattr(packet, 'is_ack', False):
             return
         src_host_id = getattr(packet, 'source', None)
         if not src_host_id or ',' not in str(src_host_id):
@@ -126,12 +180,15 @@ class Link:
             self._drop(packet)          # drop-tail queue overflow
             return
         if (
-            self.ecn_threshold_fraction is not None
+            self.aqm_mode == "droptail"
+            and self.ecn_threshold_fraction is not None
             and not getattr(packet, 'is_beacon', False)
+            and not getattr(packet, 'is_ack', False)
             and self.queued_bytes >= self.ecn_threshold_fraction * self.buffer_bytes
         ):
             packet.ecn_marked = True
             self.ecn_marks += 1
+        packet.enqueue_time_ms = self.env.now
         self.queued_bytes += packet.size
         self.queue.put(packet)
 
@@ -338,6 +395,7 @@ class Host(Node):
         self.topology = topology
         self.in_queue = simpy.Store(env)
         self.flow_queues = {}
+        self.ack_queues = {}
         self.application = None # Legacy single-app reference
         self.applications = []  # All active Application instances on this host
         self.path_selector = None  # To be set if this host is used for probing
@@ -365,6 +423,12 @@ class Host(Node):
             self.flow_queues[flow_name] = simpy.Store(self.env)
         return self.flow_queues[flow_name]
 
+    def get_ack_queue(self, flow_name):
+        """Return the reverse-path ACK / receiver-feedback queue for a specific flow."""
+        if flow_name not in self.ack_queues:
+            self.ack_queues[flow_name] = simpy.Store(self.env)
+        return self.ack_queues[flow_name]
+
     def send_packet(self, packet):
         # Prefer the first router on the packet's SCION path if directly connected;
         # otherwise use the host's default local border router.
@@ -387,6 +451,13 @@ class Host(Node):
             # Update path selector with probe result if available
             if self.path_selector and hasattr(self.path_selector, 'update_probe_result'):
                 self.path_selector.update_probe_result(packet.probe_id, rtt)
+            return
+
+        # Reverse-path ACK / receiver feedback packet
+        if getattr(packet, 'is_ack', False):
+            flow_name = getattr(packet, 'flow_name', None)
+            if flow_name is not None:
+                self.get_ack_queue(flow_name).put(packet)
             return
 
         # Regular packet - demultiplex by flow name so handlers do not steal

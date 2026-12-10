@@ -262,23 +262,39 @@ class Simulation:
                 )
                 self.traffic_scenario['duration_ms'] = required_duration_ms
 
-        # Optional ECN marking and SCMP packet-loss / mode parameters.
+        # Optional ECN, AQM, SCMP toggle/drop-prob, and causal transport parameters.
         ecn_thresh = config_params.get("ecn_threshold_fraction", self.traffic_scenario.get("ecn_threshold_fraction"))
         scmp_drop_prob = config_params.get("scmp_drop_prob", self.traffic_scenario.get("scmp_drop_prob"))
+        scmp_enabled = config_params.get("scmp_enabled", self.traffic_scenario.get("scmp_enabled"))
+        aqm_mode = config_params.get("aqm_mode", self.traffic_scenario.get("aqm_mode"))
+        aqm_target_ms = config_params.get("aqm_target_ms", self.traffic_scenario.get("aqm_target_ms"))
         scmp_mode = config_params.get("scmp_mode", self.traffic_scenario.get("scmp_mode"))
         if scmp_mode is not None:
             self.event_manager.scmp_mode = str(scmp_mode)
-        if ecn_thresh is not None or scmp_drop_prob is not None:
+        if any(v is not None for v in (ecn_thresh, scmp_drop_prob, scmp_enabled, aqm_mode, aqm_target_ms)):
             for node in self.topology.nodes.values():
                 for link in node.ports.values():
                     if ecn_thresh is not None:
                         link.ecn_threshold_fraction = float(ecn_thresh)
                     if scmp_drop_prob is not None:
                         link.scmp_drop_prob = float(scmp_drop_prob)
+                    if scmp_enabled is not None:
+                        link.scmp_enabled = bool(scmp_enabled)
+                    if aqm_mode is not None:
+                        link.aqm_mode = str(aqm_mode)
+                    if aqm_target_ms is not None:
+                        link.aqm_target_ms = float(aqm_target_ms)
 
         transport_mode = config_params.get(
             "transport_mode",
             self.traffic_scenario.get("transport_mode", "cbr"),
+        )
+        strict_causal = bool(config_params.get("strict_causal", self.traffic_scenario.get("strict_causal", False)))
+        rwnd_packets = config_params.get("rwnd_packets", self.traffic_scenario.get("rwnd_packets"))
+        scheduler_mode = config_params.get("scheduler_mode", self.traffic_scenario.get("scheduler_mode"))
+        cc_mode_override = config_params.get("cc_mode", self.traffic_scenario.get("cc_mode"))
+        reverse_path_policy = config_params.get(
+            "reverse_path_policy", self.traffic_scenario.get("reverse_path_policy", "symmetric")
         )
         stop_send_ms = self.traffic_scenario.get("duration_ms", 1000)
 
@@ -318,6 +334,11 @@ class Simulation:
                     metrics_collector=self.metrics_collector,
                     num_packets=self.config_parameters.get('num_packets'),
                     transport_mode=flow_config.get('transport_mode', transport_mode),
+                    strict_causal=strict_causal,
+                    rwnd_packets=rwnd_packets,
+                    scheduler_mode=scheduler_mode,
+                    cc_mode_override=cc_mode_override,
+                    reverse_path_policy=reverse_path_policy,
                 )
                 app._stop_send_ms = stop_send_ms
                 self.applications.append(app)

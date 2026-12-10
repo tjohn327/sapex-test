@@ -2,7 +2,7 @@
 from collections import deque
 import random
 from packet import Packet
-from transport import SubflowCC, WeightedPathScheduler
+from transport import ArrivalHorizonScheduler, SubflowCC, WeightedPathScheduler
 
 
 class Application:
@@ -21,6 +21,13 @@ class Application:
         packet_size_bytes=1500,
         verbose=False,
         transport_mode=None,
+        strict_causal=False,
+        rwnd_packets=None,
+        scheduler_mode=None,
+        cc_mode_override=None,
+        cbr_ack_every=2,
+        reverse_path_policy="symmetric",
+        deadline_ms=None,
     ):
         self.env = env
         self.app_id = app_id
@@ -40,11 +47,12 @@ class Application:
         self.active_weights = {}  # tuple(path) -> weight for multipath algorithms
         self.is_path_down = False
         self.finished = False
-        # Weight vs. realized traffic-share instrumentation & SCMP recovery log
+        # Weight vs. realized traffic-share instrumentation & SCMP/failover recovery log
         self._sent_by_path = {}
         self._weight_sum_by_path = {}
         self._weight_samples = 0
         self.scmp_recovery_events = []  # [(recv_ms, emit_ms, failed_edge)]
+        self.causal_failover_events = []  # [(detect_ms, path_tuple)]
         self.verbose = verbose
         self.path_scoring_randomness = random.uniform(0.1, 1)
         self.budget = getattr(path_selector, "point_budget", 50)
@@ -58,21 +66,51 @@ class Application:
             or flow_config.get("transport_mode")
             or "cbr"
         )
+        self.strict_causal = bool(
+            flow_config.get("strict_causal", strict_causal)
+        )
+        self.rwnd_packets = flow_config.get("rwnd_packets", rwnd_packets)
+        self.scheduler_mode = (
+            flow_config.get("scheduler_mode")
+            or scheduler_mode
+            or getattr(path_selector, "scheduler_mode", "min_rtt")
+        )
+        self.cc_mode_override = flow_config.get("cc_mode", cc_mode_override)
+        self.cbr_ack_every = max(1, int(flow_config.get("cbr_ack_every", cbr_ack_every)))
+        self.reverse_path_policy = str(flow_config.get("reverse_path_policy", reverse_path_policy))
+        self.deadline_ms = flow_config.get("deadline_ms", deadline_ms)
 
         # Multipath & closed-loop CC state
-        # Use flowlet-burst weighted dispatching (burst=200 pkts > max RTT delta)
-        # for single-sequence CBR streams to minimize heterogeneous-RTT reordering;
-        # per-packet subflow pacing in CC mode.
         cbr_burst = int(getattr(path_selector, "cbr_burst_packets", 200))
         self._scheduler = WeightedPathScheduler(
             burst_packets=cbr_burst if self.transport_mode == "cbr" else 1
         )
+        self._cc_scheduler = ArrivalHorizonScheduler(mode=self.scheduler_mode)
         self._subflows = {}  # tuple(path) -> SubflowCC
         self._retransmit_queue = deque()
+        self._retransmit_set = set()
         self._delivered_seqs = set()
         self._cc_wakeup = None
         self._last_reported_primary = None
         self._stop_send_ms = float("inf")
+
+        # Strict causal per-path packet-number tracking & receiver reassembly state
+        self._path_next_pn = {}          # path_tuple -> next monotonic path_seq
+        self._in_flight = {}             # path_tuple -> {pn: meta_dict}
+        self._path_consec_losses = {}    # path_tuple -> consecutive causal losses
+        self._path_consec_ptos = {}      # path_tuple -> consecutive PTO timeouts (0 on any ACK)
+        self._path_last_ack_ms = {}      # path_tuple -> last ACK arrival time
+        self._cbr_path_srtt = {}         # path_tuple -> EWMA RTT in CBR mode
+        self._cbr_path_rttvar = {}       # path_tuple -> RTTVAR in CBR mode
+        self._sender_rcv_nxt = 0         # highest contiguous stream seq reported by receiver
+        self._rx_highest_pn = {}         # receiver: path_tuple -> highest observed path_seq
+        self._rx_pending_acks = {}       # receiver: path_tuple -> list of un-reported path_seqs
+        self._rx_delivered_set = set()   # receiver: stream seqs received
+        self._rx_rcv_nxt = 0             # receiver: contiguous in-order stream seq frontier
+        self._audit_counter = 0
+        # Lookahead sequence allocation state for 'deskew'
+        self._head_seq = 0
+        self._sent_ahead = set()
 
     def _supports_multipath(self):
         return (
@@ -132,7 +170,7 @@ class Application:
 
             # Sync SubflowCC instances & cwnd caps if in CC mode.
             if self.transport_mode == "cc":
-                cc_mode = getattr(self.path_selector, "cc_mode", "aimd")
+                cc_mode = self.cc_mode_override or getattr(self.path_selector, "cc_mode", "aimd")
                 probe_floor = getattr(self.path_selector, "probe_weight_cap_threshold", 0.03)
                 for p_tuple, w in self.active_weights.items():
                     if p_tuple not in self._subflows:
@@ -143,24 +181,27 @@ class Application:
                             cc_mode=cc_mode,
                             packet_size_bytes=self.packet_size_bytes,
                         )
-                    # Cap probe-only or UMCC-suppressed backup subflows so they measure RTT
-                    # without inflating queues or stealing bottleneck bandwidth.
                     sf = self._subflows[p_tuple]
-                    if hasattr(self.path_selector, "should_cap_subflow"):
-                        sf.cwnd_cap = (
-                            2.0 if self.path_selector.should_cap_subflow(p_tuple, w, app_instance=self)
-                            else None
-                        )
-                    elif cc_mode != "olia" and w <= probe_floor:
-                        sf.cwnd_cap = 2.0
-                    else:
-                        sf.cwnd_cap = None
-                    if hasattr(self.path_selector, "subflow_rate_scale"):
-                        sf.rate_scale = self.path_selector.subflow_rate_scale(
-                            p_tuple, w, self.source.isd_as, app_instance=self
+                    if hasattr(self.path_selector, "sync_subflow_control"):
+                        self.path_selector.sync_subflow_control(
+                            p_tuple, sf, w, self.source.isd_as, app_instance=self
                         )
                     else:
-                        sf.rate_scale = 1.0
+                        if hasattr(self.path_selector, "should_cap_subflow"):
+                            sf.cwnd_cap = (
+                                2.0 if self.path_selector.should_cap_subflow(p_tuple, w, app_instance=self)
+                                else None
+                            )
+                        elif cc_mode not in ("olia", "cubic", "bbr", "direct") and w <= probe_floor:
+                            sf.cwnd_cap = 2.0
+                        else:
+                            sf.cwnd_cap = None
+                        if hasattr(self.path_selector, "subflow_rate_scale"):
+                            sf.rate_scale = self.path_selector.subflow_rate_scale(
+                                p_tuple, w, self.source.isd_as, app_instance=self
+                            )
+                        else:
+                            sf.rate_scale = 1.0
 
             self.is_path_down = False
             self._signal_cc_wakeup()
@@ -185,10 +226,13 @@ class Application:
 
         if self.transport_mode == "cc" and p_tuple not in self._subflows:
             base_rtt = 2.0 * self._base_one_way_ms(self.current_path)
+            sp_cc = self.cc_mode_override or getattr(self.path_selector, "cc_mode", "aimd")
+            if sp_cc == "olia":
+                sp_cc = "aimd"
             self._subflows[p_tuple] = SubflowCC(
                 p_tuple,
                 base_rtt_ms=base_rtt,
-                cc_mode="aimd",
+                cc_mode=sp_cc,
                 packet_size_bytes=self.packet_size_bytes,
             )
         self.is_path_down = False
@@ -228,8 +272,11 @@ class Application:
         if self.metrics_collector and self.transport_mode == "cc":
             self.metrics_collector.record_flow_target(self.flow_name, num_packets)
 
-        # Start receiver and periodic maintenance processes
+        # Start receiver, periodic maintenance, and (in strict causal mode) ACK & PTO processes
         self.env.process(self.receive_handler())
+        if self.strict_causal:
+            self.env.process(self._ack_receive_handler())
+            self.env.process(self._pto_watchdog())
         self.env.process(self._periodic_maintenance())
 
         try:
@@ -244,10 +291,53 @@ class Application:
             if self.app_registry:
                 self.app_registry.unregister_application(self)
 
+    def _next_path_seq(self, path_tuple):
+        pn = self._path_next_pn.get(path_tuple, 0)
+        self._path_next_pn[path_tuple] = pn + 1
+        return pn
+
+    def send_audit_packet(self, path_list, nonce=None):
+        """Send a small authenticated continuity-audit probe packet on *path_list*."""
+        if self.finished or not path_list:
+            return None
+        p_tuple = tuple(path_list)
+        self._audit_counter += 1
+        if nonce is None:
+            nonce = f"{self.flow_name}:{self._audit_counter}"
+        now = self.env.now
+        pn = self._next_path_seq(p_tuple)
+        pkt = Packet(
+            self.source.node_id,
+            self.destination.node_id,
+            list(path_list),
+            size=64,
+            flow_name=self.flow_name,
+            loss_callback=None,
+            seq_num=None,
+            path_seq=pn,
+            tx_time_ms=now,
+            is_audit=True,
+            audit_nonce=nonce,
+        )
+        pkt.creation_time = now
+        self._in_flight.setdefault(p_tuple, {})[pn] = {
+            "tx_ms": now,
+            "stream_seq": None,
+            "size": 64,
+            "is_audit": True,
+            "nonce": nonce,
+        }
+        self.source.send_packet(pkt)
+        return nonce
+
     def _run_cbr(self, num_packets):
-        """Open-loop CBR sender (1 packet/ms) supporting both single-path and weighted multipath."""
+        """Open-loop CBR sender supporting both single-path, weighted multipath, and modulated pacing."""
         last_retry_ms = -1e9
+        rate_mbps = float(self.flow_config.get("rate_mbps", 12.0))
+        base_inter_ms = max(0.05, (self.packet_size_bytes * 8.0) / (rate_mbps * 1000.0))
         for i in range(num_packets):
+            if self.env.now >= self._stop_send_ms:
+                break
             if self.is_path_down:
                 if (self.env.now - last_retry_ms) >= 10:
                     self._attempt_path_reselection()
@@ -260,15 +350,36 @@ class Application:
                             self.flow_name, self.env.now, [], self.packet_size_bytes
                         )
                         self.metrics_collector.record_packet_loss(self.flow_name)
-                    yield self.env.timeout(1)
+                    yield self.env.timeout(base_inter_ms)
                     continue
 
-            if self._supports_multipath() and self.active_weights:
-                chosen_tuple = self._scheduler.select_next(self.active_weights)
+            now = self.env.now
+            # Apply optional zero-mean per-path lock-in pacing modulation
+            eff_weights = self.active_weights
+            total_rate_mod = 1.0
+            if (
+                self._supports_multipath()
+                and self.active_weights
+                and hasattr(self.path_selector, "get_pacing_mod_factor")
+            ):
+                host_id = self.source.node_id
+                mod_w = {}
+                for pt, w in self.active_weights.items():
+                    m_fac = float(self.path_selector.get_pacing_mod_factor(host_id, pt, now))
+                    mod_w[pt] = w * m_fac
+                tot_m = sum(mod_w.values())
+                if tot_m > 0:
+                    total_rate_mod = max(0.85, min(1.15, tot_m))
+                    eff_weights = {pt: val / tot_m for pt, val in mod_w.items()}
+
+            if self._supports_multipath() and eff_weights:
+                chosen_tuple = self._scheduler.select_next(eff_weights)
                 chosen_path = list(chosen_tuple) if chosen_tuple else list(self.current_path)
             else:
                 chosen_path = list(self.current_path)
 
+            _cpt = tuple(chosen_path)
+            pn = self._next_path_seq(_cpt) if self.strict_causal else None
             packet = Packet(
                 self.source.node_id,
                 self.destination.node_id,
@@ -277,29 +388,68 @@ class Application:
                 flow_name=self.flow_name,
                 loss_callback=self.notify_loss,
                 seq_num=i,
+                path_seq=pn,
+                tx_time_ms=now,
+                deadline_ms=self.deadline_ms,
             )
-            packet.creation_time = self.env.now
+            packet.creation_time = now
+            if self.strict_causal:
+                self._in_flight.setdefault(_cpt, {})[pn] = {
+                    "tx_ms": now,
+                    "stream_seq": i,
+                    "size": self.packet_size_bytes,
+                    "is_audit": False,
+                    "nonce": None,
+                }
             self.source.send_packet(packet)
             self.packets_sent += 1
-            _cpt = tuple(chosen_path)
             self._sent_by_path[_cpt] = self._sent_by_path.get(_cpt, 0) + 1
             if self.metrics_collector:
                 self.metrics_collector.record_packet_sent(
-                    self.flow_name, self.env.now, chosen_path, self.packet_size_bytes
+                    self.flow_name, now, chosen_path, self.packet_size_bytes
                 )
-            yield self.env.timeout(1)
+            yield self.env.timeout(base_inter_ms / total_rate_mod)
+
+    def _pull_unassigned_seq(self, offset, num_packets):
+        """Pull the *offset*-th unassigned sequence number for lookahead TX-deskew."""
+        while self._head_seq in self._sent_ahead:
+            self._sent_ahead.remove(self._head_seq)
+            self._head_seq += 1
+        if self._head_seq >= num_packets:
+            return None
+        if offset <= 0:
+            seq = self._head_seq
+            self._head_seq += 1
+            while self._head_seq in self._sent_ahead:
+                self._sent_ahead.remove(self._head_seq)
+                self._head_seq += 1
+            return seq
+        # Walk forward from _head_seq skipping already-assigned lookahead seqs
+        cand = self._head_seq
+        skipped = 0
+        while cand < num_packets:
+            if cand not in self._sent_ahead:
+                if skipped == offset:
+                    self._sent_ahead.add(cand)
+                    return cand
+                skipped += 1
+            cand += 1
+        return None
+
+    def _remaining_unsent(self, num_packets):
+        while self._head_seq in self._sent_ahead:
+            self._sent_ahead.remove(self._head_seq)
+            self._head_seq += 1
+        return max(0, num_packets - self._head_seq - len(self._sent_ahead))
 
     def _run_cc(self, num_packets):
         """
         Closed-loop reliable multipath/single-path congestion-controlled sender.
-        Delivers all *num_packets* unique sequence numbers with retransmissions,
-        per-subflow AIMD or OLIA cwnd pacing, and causal RTT-delayed feedback.
+        Supports strictly causal per-path PN loss detection, real reverse-path ACKs,
+        rwnd HoL blocking, and pluggable schedulers ('min_rtt', 'blest', 'ecf', 'deskew').
         """
-        next_new_seq = 0
-        cc_mode = getattr(self.path_selector, "cc_mode", "aimd")
-        # Standard work-conserving Min-RTT subflow packet scheduler across all CC protocols
-        # so fast curated subflows serve packets first without artificial head-of-line tail lag.
-        use_min_rtt_sched = True
+        self._head_seq = 0
+        self._sent_ahead = set()
         last_retry_ms = -1e9
 
         while len(self._delivered_seqs) < num_packets and self.env.now < self._stop_send_ms:
@@ -311,21 +461,42 @@ class Application:
                     yield self.env.timeout(10)
                     continue
 
-            # Determine if we have data to send (retransmissions take priority over fresh seqs).
-            has_data = bool(self._retransmit_queue) or (next_new_seq < num_packets)
+            rem_unsent = self._remaining_unsent(num_packets)
+            has_retx = bool(self._retransmit_queue)
+            has_data = has_retx or (rem_unsent > 0)
             if not has_data:
-                # All sequence numbers are currently in flight; wait for ACKs or losses.
                 self._cc_wakeup = self.env.event()
-                yield self._cc_wakeup | self.env.timeout(200)
+                yield self._cc_wakeup | self.env.timeout(100)
                 continue
 
+            # Receive-window (rwnd) HoL blocking check
+            rwnd_avail = None
+            if self.rwnd_packets is not None:
+                rwnd_limit = self._sender_rcv_nxt + int(self.rwnd_packets)
+                rwnd_avail = max(0, rwnd_limit - self._head_seq)
+                if not has_retx and rwnd_avail <= 0:
+                    t0 = self.env.now
+                    self._cc_wakeup = self.env.event()
+                    yield self._cc_wakeup | self.env.timeout(20)
+                    if self.metrics_collector:
+                        self.metrics_collector.record_rwnd_stall(self.flow_name, self.env.now - t0)
+                    continue
+
             now = self.env.now
-            # Filter active subflows that have cwnd headroom and are pacing-ready.
+            # Apply optional active lock-in pacing modulation to each subflow
+            if hasattr(self.path_selector, "get_pacing_mod_factor"):
+                host_id = self.source.node_id
+                for pt in self.active_weights:
+                    sf_m = self._subflows.get(pt)
+                    if sf_m is not None:
+                        sf_m.pacing_mod_factor = float(
+                            self.path_selector.get_pacing_mod_factor(host_id, pt, now)
+                        )
+
             active_tuples = [p for p in self.active_weights if p in self._subflows]
             ready = [p for p in active_tuples if self._subflows[p].can_send(now)]
 
             if not ready:
-                # Wait until earliest pacing slot or ACK/loss wakeup.
                 min_wait = min(
                     (self._subflows[p].time_until_ready(now) for p in active_tuples),
                     default=50.0,
@@ -336,28 +507,43 @@ class Application:
                 yield self._cc_wakeup | self.env.timeout(wait_ms)
                 continue
 
-            # Pick subflow among ready candidates.
-            if len(ready) == 1:
+            active_sfs = [self._subflows[p] for p in active_tuples]
+            lookahead_offset = 0
+            if len(active_sfs) == 1:
                 chosen_tuple = ready[0]
-            elif use_min_rtt_sched:
-                # Standard MPQUIC Min-RTT scheduler among cwnd-available subflows.
-                chosen_tuple = min(ready, key=lambda p: self._subflows[p].srtt_ms)
             else:
-                # SAPEX-2 smooth weighted deficit scheduler across cwnd-available subflows.
-                chosen_tuple = self._scheduler.select_next(self.active_weights, eligible_paths=ready)
+                chosen_tuple, lookahead_offset = self._cc_scheduler.choose_subflow_and_offset(
+                    now_ms=now,
+                    active_subflows=active_sfs,
+                    ready_paths=ready,
+                    remaining_unsent=rem_unsent + (1 if has_retx else 0),
+                    rwnd_avail_pkts=rwnd_avail,
+                )
+                if chosen_tuple is None:
+                    # Scheduler (BLEST / ECF / Deskew) elected to wait for a faster subflow
+                    self._cc_wakeup = self.env.event()
+                    yield self._cc_wakeup | self.env.timeout(10.0)
+                    continue
 
             if self._retransmit_queue:
                 seq = self._retransmit_queue.popleft()
+                self._retransmit_set.discard(seq)
+                if seq in self._delivered_seqs:
+                    continue
                 is_retx = True
             else:
-                seq = next_new_seq
-                next_new_seq += 1
+                seq = self._pull_unassigned_seq(lookahead_offset, num_packets)
+                if seq is None:
+                    self._cc_wakeup = self.env.event()
+                    yield self._cc_wakeup | self.env.timeout(20.0)
+                    continue
                 is_retx = False
 
             chosen_path = list(chosen_tuple)
             sf = self._subflows[chosen_tuple]
             sf.on_send(now)
 
+            pn = self._next_path_seq(chosen_tuple) if self.strict_causal else None
             packet = Packet(
                 self.source.node_id,
                 self.destination.node_id,
@@ -367,8 +553,19 @@ class Application:
                 loss_callback=self.notify_loss,
                 seq_num=seq,
                 is_retransmit=is_retx,
+                path_seq=pn,
+                tx_time_ms=now,
+                deadline_ms=self.deadline_ms,
             )
             packet.creation_time = now
+            if self.strict_causal:
+                self._in_flight.setdefault(chosen_tuple, {})[pn] = {
+                    "tx_ms": now,
+                    "stream_seq": seq,
+                    "size": self.packet_size_bytes,
+                    "is_audit": False,
+                    "nonce": None,
+                }
             self.source.send_packet(packet)
             self.packets_sent += 1
             self._sent_by_path[chosen_tuple] = self._sent_by_path.get(chosen_tuple, 0) + 1
@@ -504,6 +701,247 @@ class Application:
         self._recheck_overflow_caps()
         self._signal_cc_wakeup()
 
+    def _choose_reverse_path(self, forward_path):
+        """Choose reverse path for real wire ACK packets."""
+        if self.reverse_path_policy == "shortest" and hasattr(self.path_selector, "path_store"):
+            cands = self.path_selector.path_store.get(
+                (self.source.isd_as, self.destination.isd_as), []
+            )
+            if cands:
+                best = min(cands, key=lambda p: self._base_one_way_ms(p))
+                return list(reversed(best))
+        return list(reversed(forward_path))
+
+    def _enqueue_retransmit(self, seq_num):
+        if (
+            seq_num is not None
+            and seq_num not in self._delivered_seqs
+            and seq_num not in self._retransmit_set
+        ):
+            self._retransmit_set.add(seq_num)
+            self._retransmit_queue.append(seq_num)
+
+    def _call_selector_feedback(
+        self, path_list, latency, is_loss, packet_size, ecn_marked=False,
+        rtt_ms=None, rel_owd_ms=None, tx_time_ms=None, rx_time_ms=None,
+    ):
+        if not hasattr(self.path_selector, "update_path_feedback"):
+            return
+        try:
+            self.path_selector.update_path_feedback(
+                path_list,
+                latency,
+                is_loss=is_loss,
+                packet_size=packet_size,
+                host=self.source.node_id,
+                ecn_marked=ecn_marked,
+                rtt_ms=rtt_ms,
+                rel_owd_ms=rel_owd_ms,
+                tx_time_ms=tx_time_ms,
+                rx_time_ms=rx_time_ms,
+            )
+        except TypeError:
+            try:
+                self.path_selector.update_path_feedback(
+                    path_list,
+                    latency,
+                    is_loss=is_loss,
+                    packet_size=packet_size,
+                    host=self.source.node_id,
+                    ecn_marked=ecn_marked,
+                )
+            except TypeError:
+                self.path_selector.update_path_feedback(
+                    path_list,
+                    latency,
+                    is_loss=is_loss,
+                    packet_size=packet_size,
+                    host=self.source.node_id,
+                )
+
+    def _declare_causal_loss(self, p_tuple, pn, meta, now_ms, is_timeout=False):
+        """Process a strictly causal per-path packet loss (from PN gap or PTO timeout)."""
+        sf = self._subflows.get(p_tuple)
+        if meta.get("is_audit"):
+            if is_timeout and hasattr(self.path_selector, "on_audit_timeout"):
+                self.path_selector.on_audit_timeout(
+                    self.source.node_id, p_tuple, meta.get("nonce"), now_ms
+                )
+            return
+
+        if sf is not None:
+            sf.on_loss(now_ms)
+        if self.transport_mode == "cc":
+            self._enqueue_retransmit(meta.get("stream_seq"))
+
+        self._path_consec_losses[p_tuple] = self._path_consec_losses.get(p_tuple, 0) + 1
+        if is_timeout:
+            self._path_consec_ptos[p_tuple] = self._path_consec_ptos.get(p_tuple, 0) + 1
+        self._call_selector_feedback(
+            list(p_tuple),
+            0.0,
+            is_loss=True,
+            packet_size=meta.get("size", self.packet_size_bytes),
+            tx_time_ms=meta.get("tx_ms"),
+        )
+        self._recheck_overflow_caps()
+        self._signal_cc_wakeup()
+
+    def _ack_receive_handler(self):
+        """Process real reverse-path ACK / receiver-feedback packets arriving at the sender."""
+        ack_queue = self.source.get_ack_queue(self.flow_name)
+        while True:
+            ack = yield ack_queue.get()
+            now = self.env.now
+            p_tuple = tuple(ack.ack_path) if ack.ack_path is not None else None
+            if p_tuple is None:
+                continue
+
+            rtt_ms = max(1.0, now - ack.tx_time_ms)
+            rel_owd_ms = ack.rx_time_ms - ack.tx_time_ms
+            fwd_latency = max(1.0, rel_owd_ms)
+
+            if ack.ack_rcv_nxt is not None:
+                self._sender_rcv_nxt = max(self._sender_rcv_nxt, int(ack.ack_rcv_nxt))
+
+            # Update CBR RTT/RTTVAR tracker for causal PTO computation
+            if p_tuple not in self._cbr_path_srtt:
+                self._cbr_path_srtt[p_tuple] = rtt_ms
+                self._cbr_path_rttvar[p_tuple] = rtt_ms * 0.25
+            else:
+                self._cbr_path_rttvar[p_tuple] = (
+                    0.75 * self._cbr_path_rttvar[p_tuple]
+                    + 0.25 * abs(self._cbr_path_srtt[p_tuple] - rtt_ms)
+                )
+                self._cbr_path_srtt[p_tuple] = 0.875 * self._cbr_path_srtt[p_tuple] + 0.125 * rtt_ms
+
+            self._path_last_ack_ms[p_tuple] = now
+            self._path_consec_losses[p_tuple] = 0
+            self._path_consec_ptos[p_tuple] = 0
+
+            # Clear ACKed packet(s) from per-path in-flight map
+            inflight_map = self._in_flight.setdefault(p_tuple, {})
+            acked_pns = ack.payload if isinstance(ack.payload, (list, tuple)) else [ack.ack_path_seq]
+            highest_acked = ack.ack_highest_path_seq
+            for apn in acked_pns:
+                if apn is None:
+                    continue
+                meta = inflight_map.pop(apn, None)
+                if highest_acked is None or apn > highest_acked:
+                    highest_acked = apn
+                if meta is not None and meta.get("stream_seq") is not None:
+                    self._delivered_seqs.add(meta["stream_seq"])
+                if meta is not None and meta.get("is_audit"):
+                    if hasattr(self.path_selector, "on_audit_ack"):
+                        self.path_selector.on_audit_ack(
+                            self.source.node_id, p_tuple, meta.get("nonce"), now, rtt_ms
+                        )
+            if ack.ack_stream_seq is not None:
+                self._delivered_seqs.add(ack.ack_stream_seq)
+
+            if ack.is_audit:
+                self._signal_cc_wakeup()
+                continue
+
+            sf = self._subflows.get(p_tuple)
+            if sf is not None:
+                active_sfs = [self._subflows[p] for p in self.active_weights if p in self._subflows]
+                coupled_sfs = None
+                coupling_w = None
+                if hasattr(self.path_selector, "get_coupling_weights"):
+                    coupling_w = self.path_selector.get_coupling_weights(
+                        p_tuple, active_sfs, app_instance=self
+                    )
+                elif hasattr(self.path_selector, "get_coupled_peers"):
+                    coupled_sfs = self.path_selector.get_coupled_peers(
+                        p_tuple, active_sfs, app_instance=self
+                    )
+                sf.on_ack(
+                    now,
+                    rtt_ms,
+                    ecn_marked=bool(ack.ack_ecn_ce),
+                    packet_size=self.packet_size_bytes,
+                    all_subflows=active_sfs,
+                    coupled_subflows=coupled_sfs,
+                    coupling_weights=coupling_w,
+                    rel_owd_ms=rel_owd_ms,
+                )
+
+            self._call_selector_feedback(
+                list(p_tuple),
+                fwd_latency,
+                is_loss=False,
+                packet_size=self.packet_size_bytes,
+                ecn_marked=bool(ack.ack_ecn_ce),
+                rtt_ms=rtt_ms,
+                rel_owd_ms=rel_owd_ms,
+                tx_time_ms=ack.tx_time_ms,
+                rx_time_ms=ack.rx_time_ms,
+            )
+
+            # RFC 9002 per-path causal loss detection (packet threshold = 3 OR time threshold = 1.125*RTT)
+            if highest_acked is not None and inflight_map:
+                time_thresh = 1.125 * max(rtt_ms, sf.srtt_ms if sf is not None else self._cbr_path_srtt[p_tuple])
+                lost_pns = [
+                    pn for pn, meta in inflight_map.items()
+                    if (pn + 3 <= highest_acked) or ((now - meta["tx_ms"]) >= time_thresh and pn < highest_acked)
+                ]
+                for pn in sorted(lost_pns):
+                    meta = inflight_map.pop(pn, None)
+                    if meta is not None:
+                        self._declare_causal_loss(p_tuple, pn, meta, now, is_timeout=False)
+
+            if hasattr(self.path_selector, "on_causal_ack_hook"):
+                self.path_selector.on_causal_ack_hook(self.source.node_id, p_tuple, now, app_instance=self)
+
+            self._recheck_overflow_caps()
+            self._signal_cc_wakeup()
+
+    def _pto_watchdog(self):
+        """Strictly causal per-path PTO silence & timeout watchdog (works with 0% SCMP)."""
+        while not self.finished:
+            yield self.env.timeout(20.0)
+            now = self.env.now
+            triggered_silence = []
+            for p_tuple, inflight_map in list(self._in_flight.items()):
+                if not inflight_map:
+                    continue
+                sf = self._subflows.get(p_tuple)
+                if sf is not None:
+                    pto = sf.pto_ms()
+                else:
+                    srtt = self._cbr_path_srtt.get(p_tuple, 2.0 * self._base_one_way_ms(list(p_tuple)))
+                    rvar = self._cbr_path_rttvar.get(p_tuple, srtt * 0.25)
+                    pto = max(50.0, srtt + max(4.0 * rvar, 15.0) + 25.0)
+
+                expired = [pn for pn, meta in inflight_map.items() if (now - meta["tx_ms"]) >= pto]
+                if not expired:
+                    continue
+                for pn in sorted(expired):
+                    meta = inflight_map.pop(pn, None)
+                    if meta is not None:
+                        self._declare_causal_loss(p_tuple, pn, meta, now, is_timeout=True)
+
+                # Detect causal path silence (e.g., silent link cut with SCMP disabled).
+                # Require consecutive PTO timeouts AND complete ACK silence >= max(2*PTO, 250ms)
+                # so congested drop-tail links (which still deliver ACKs) are NEVER quarantined!
+                last_ack = self._path_last_ack_ms.get(p_tuple, -1e9)
+                silence_thresh = max(2.0 * pto, 250.0)
+                if (
+                    self._path_consec_ptos.get(p_tuple, 0) >= 4
+                    and (now - last_ack) >= silence_thresh
+                    and p_tuple in self.active_weights
+                ):
+                    triggered_silence.append(p_tuple)
+
+            for p_tuple in triggered_silence:
+                self.causal_failover_events.append((now, p_tuple))
+                if hasattr(self.path_selector, "on_path_silence"):
+                    self.path_selector.on_path_silence(
+                        self.source.node_id, p_tuple, now, app_instance=self
+                    )
+                    self._attempt_path_reselection()
+
     def receive_handler(self):
         flow_queue = self.destination.get_incoming_queue(self.flow_name)
         while True:
@@ -514,25 +952,95 @@ class Application:
             if getattr(packet, "flow_name", None) not in (None, self.flow_name):
                 continue
 
-            latency = self.env.now - packet.creation_time
+            now = self.env.now
+            p_tuple = tuple(packet.path)
+
+            # Continuity audit packet: immediately echo reverse ACK without affecting data metrics
+            if getattr(packet, "is_audit", False):
+                rev_path = self._choose_reverse_path(packet.path)
+                ack_pkt = Packet(
+                    source=self.destination.node_id,
+                    destination=self.source.node_id,
+                    path=rev_path,
+                    size=64,
+                    flow_name=self.flow_name,
+                    is_ack=True,
+                    tx_time_ms=packet.tx_time_ms,
+                    rx_time_ms=now,
+                    ack_path=p_tuple,
+                    ack_path_seq=packet.path_seq,
+                    ack_highest_path_seq=packet.path_seq,
+                    ack_rcv_nxt=self._rx_rcv_nxt,
+                    is_audit=True,
+                    audit_nonce=packet.audit_nonce,
+                )
+                self.destination.send_packet(ack_pkt)
+                continue
+
+            latency = now - packet.creation_time
             self.results["latencies"].append(latency)
+            seq_num = getattr(packet, "seq_num", None)
+            if seq_num is not None:
+                self._rx_delivered_set.add(seq_num)
+                while self._rx_rcv_nxt in self._rx_delivered_set:
+                    self._rx_rcv_nxt += 1
+
             if self.metrics_collector:
                 self.metrics_collector.record_packet_received(
                     self.flow_name,
-                    self.env.now,
+                    now,
                     latency,
                     packet_size=packet.size,
-                    seq_num=getattr(packet, "seq_num", None),
+                    seq_num=seq_num,
+                    creation_time=packet.creation_time,
+                    deadline_ms=getattr(packet, "deadline_ms", None),
                 )
 
-            if self.transport_mode == "cc":
+            if self.strict_causal:
+                pn = packet.path_seq
+                prev_hi = self._rx_highest_pn.get(p_tuple, -1)
+                gap_seen = (pn is not None and prev_hi >= 0 and pn > prev_hi + 1)
+                if pn is not None and pn > prev_hi:
+                    self._rx_highest_pn[p_tuple] = pn
+                pend = self._rx_pending_acks.setdefault(p_tuple, [])
+                if pn is not None:
+                    pend.append(pn)
+
+                should_ack = (
+                    self.transport_mode == "cc"
+                    or gap_seen
+                    or bool(getattr(packet, "ecn_marked", False))
+                    or len(pend) >= self.cbr_ack_every
+                )
+                if should_ack:
+                    rev_path = self._choose_reverse_path(packet.path)
+                    ack_pkt = Packet(
+                        source=self.destination.node_id,
+                        destination=self.source.node_id,
+                        path=rev_path,
+                        payload=tuple(pend),
+                        size=64,
+                        flow_name=self.flow_name,
+                        is_ack=True,
+                        tx_time_ms=packet.tx_time_ms,
+                        rx_time_ms=now,
+                        ack_path=p_tuple,
+                        ack_path_seq=pn,
+                        ack_stream_seq=seq_num,
+                        ack_highest_path_seq=self._rx_highest_pn.get(p_tuple, pn),
+                        ack_ecn_ce=bool(getattr(packet, "ecn_marked", False)),
+                        ack_rcv_nxt=self._rx_rcv_nxt,
+                    )
+                    pend.clear()
+                    self.destination.send_packet(ack_pkt)
+            elif self.transport_mode == "cc":
                 self.env.process(
                     self._deliver_ack_after_reverse_delay(
                         packet.path,
                         packet.creation_time,
                         packet.size,
                         getattr(packet, "ecn_marked", False),
-                        getattr(packet, "seq_num", None),
+                        seq_num,
                     )
                 )
             elif hasattr(self.path_selector, "update_path_feedback"):
@@ -547,12 +1055,17 @@ class Application:
                 )
 
             if self.verbose:
-                print(f"[{self.env.now:.2f}] App {self.app_id}: Received packet/ACK after {latency:.2f}ms")
+                print(f"[{now:.2f}] App {self.app_id}: Received packet/ACK after {latency:.2f}ms")
 
     def notify_loss(self, packet):
         self.results["packet_loss"] += 1
         if self.metrics_collector:
             self.metrics_collector.record_packet_loss(self.flow_name, sim_time=self.env.now)
+
+        # In strict_causal mode, router drops NEVER inform the sender directly:
+        # loss is inferred purely from per-path PN gaps on wire ACKs or PTO timeouts.
+        if self.strict_causal:
+            return
 
         if self.transport_mode == "cc":
             self.env.process(
@@ -577,15 +1090,24 @@ class Application:
 
     def on_scmp_interface_down(self, a, b, emit_time_ms=None):
         """
-        Authentic reactive SCMP External Interface Down callback received at this host.
-        Revokes AS-scoped interface (a, b) locally on the host's path selector, strips
-        affected active paths immediately, and triggers reselection/backup promotion.
+        Reactive SCMP External Interface Down callback received at this host.
+        If the selector implements zero-trust advisory handling (`on_scmp_advisory`),
+        it audits the interface before quarantining; otherwise uses direct revocation.
         """
         if self.finished:
             return
         if getattr(self.path_selector, "enable_scmp_interface_invalidation", True) is False:
             return
         now = self.env.now
+        if hasattr(self.path_selector, "on_scmp_advisory"):
+            divert = self.path_selector.on_scmp_advisory(
+                self.source.node_id, a, b, now_ms=now, app_instance=self
+            )
+            if divert:
+                self.scmp_recovery_events.append((now, emit_time_ms, (a, b)))
+                self._attempt_path_reselection()
+            return
+
         if hasattr(self.path_selector, "on_scmp_interface_down"):
             self.path_selector.on_scmp_interface_down(self.source.node_id, a, b, now_ms=now)
 
