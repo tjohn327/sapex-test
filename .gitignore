@@ -6,3 +6,5 @@ plots/
 *.log
 .local/
 .venv/
+paper/
+experiments/paper_eval/figures/

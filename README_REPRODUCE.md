@@ -1,6 +1,6 @@
 # SAPEX Artifact & Reproducibility Guide
 
-This repository contains the complete discrete-event packet-level SCION simulator, SAPEX path-selection implementation, twelve baseline protocols, exact multi-commodity flow LP solver, physics/mechanism verification test suite, multi-seed evaluation harness, figure plotting scripts, and LaTeX manuscript source.
+This repository contains the complete discrete-event packet-level SCION simulator, SAPEX path-selection implementation, twelve baseline protocols, exact multi-commodity flow LP solver, physics/mechanism verification test suite, multi-seed evaluation harness, and figure plotting scripts. The accompanying IEEE conference manuscript is maintained in the separate [sapex-paper](https://github.com/tjohn327/sapex-paper) repository.
 
 ## Environment Setup
 
@@ -37,16 +37,16 @@ Individual experiment suites can be executed via `--exps exp1` .. `exp6`. All ra
 
 ## 4. Figure Generation & Manuscript Compilation
 
-Regenerate all publication figures (PDF + 300 DPI PNG) directly from `experiments/paper_eval/results/*.csv`:
+Regenerate all publication figures (PDF + 300 DPI PNG) directly from `experiments/paper_eval/results/*.csv` (writes to `../sapex-paper/figures/` when a sibling checkout exists, or `experiments/paper_eval/figures/`, overridable via `SAPEX_FIG_DIR`):
 
 ```bash
 MPLCONFIGDIR=/tmp/mpl .venv/bin/python experiments/paper_eval/plot_paper_figures.py
 ```
 
-Compile the IEEE conference manuscript:
+Compile the IEEE conference manuscript from the companion `sapex-paper` repository (`https://github.com/tjohn327/sapex-paper`):
 
 ```bash
-cd paper
+cd ../sapex-paper
 pdflatex -interaction=nonstopmode conference_101719.tex
 bibtex conference_101719
 pdflatex -interaction=nonstopmode conference_101719.tex

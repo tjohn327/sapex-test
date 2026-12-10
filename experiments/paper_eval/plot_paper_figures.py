@@ -23,7 +23,13 @@ from scipy import stats
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 RES_DIR = os.path.join(HERE, "results")
-FIG_DIR = os.path.join(REPO, "paper", "figures")
+_SIBLING_PAPER_DIR = os.path.abspath(os.path.join(REPO, "..", "sapex-paper"))
+_DEFAULT_FIG_DIR = (
+    os.path.join(_SIBLING_PAPER_DIR, "figures")
+    if os.path.isdir(_SIBLING_PAPER_DIR)
+    else os.path.join(HERE, "figures")
+)
+FIG_DIR = os.environ.get("SAPEX_FIG_DIR", _DEFAULT_FIG_DIR)
 os.makedirs(FIG_DIR, exist_ok=True)
 
 plt.rcParams.update({
