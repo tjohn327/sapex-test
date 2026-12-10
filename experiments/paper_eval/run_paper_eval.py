@@ -1620,9 +1620,13 @@ def run_exp4(workers, seeds_20, seeds_10):
                 ts_bins[(alg, pt["t_ms"])]["loss"].append(pt["lost_packets"])
 
     ts_summary = []
+    n_total_4b = len(seeds_20)
     for (alg, t_ms) in sorted(ts_bins.keys()):
-        gps = np.array(ts_bins[(alg, t_ms)]["gp"], dtype=float)
-        lss = np.array(ts_bins[(alg, t_ms)]["loss"], dtype=float)
+        raw_gp = ts_bins[(alg, t_ms)]["gp"]
+        raw_ls = ts_bins[(alg, t_ms)]["loss"]
+        pad_len = max(0, n_total_4b - len(raw_gp))
+        gps = np.array(raw_gp + [0.0] * pad_len, dtype=float)
+        lss = np.array(raw_ls + [0.0] * pad_len, dtype=float)
         n = len(gps)
         t_c = float(stats.t.ppf(0.975, df=n - 1)) if n > 1 else 0.0
         gp_std = float(np.std(gps, ddof=1)) if n > 1 else 0.0
