@@ -647,6 +647,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		rcvNxt    uint32
 		retxQ     []uint32
 		retxSet   = make(map[uint32]bool)
+		holRescue = make(map[uint32]float64)
 
 		nextNonce uint32 = 1
 		nextPair  uint32 = 1
@@ -1262,13 +1263,63 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 					rwndAvail = int(rwndLimit - headSeq)
 				}
 				if !hasRetx && rwndAvail <= 0 {
-					mu.Unlock()
-					tSt := time.Now()
-					time.Sleep(1 * time.Millisecond)
-					mu.Lock()
-					rwndStallMs += float64(time.Since(tSt).Nanoseconds()) / 1e6
-					mu.Unlock()
-					continue
+					// Opportunistic HoL Rescue: if rcvNxt is stranded in-flight on a slower subflow
+					// longer than 1.25x min active SRTT while another subflow is ready, reinject it!
+					rescued := false
+					if isSAPEXNG && len(activeAdmitted) > 1 && !delivered[rcvNxt] {
+						tNowR := nowMs()
+						minSRTT := math.Inf(1)
+						fastestReadyID := ""
+						fastestSRTT := math.Inf(1)
+						for _, d := range activeAdmitted {
+							sfR := ensureSF(d)
+							if sfR.srttMs > 0 && sfR.srttMs < minSRTT {
+								minSRTT = sfR.srttMs
+							}
+							effW := sfR.cwnd * math.Max(0.5, math.Min(1.5, sfR.modFactor))
+							if sfR.hasCap {
+								effW = math.Min(effW, sfR.cwndCap)
+							}
+							if float64(len(sfR.inflight)) < effW && tNowR >= sfR.nextSendMs-0.6 && sfR.srttMs < fastestSRTT {
+								fastestSRTT = sfR.srttMs
+								fastestReadyID = d.ID
+							}
+						}
+						if math.IsInf(minSRTT, 1) {
+							minSRTT = 40.0
+						}
+						lastResc := holRescue[rcvNxt]
+						if fastestReadyID != "" && (lastResc == 0 || (tNowR-lastResc) >= math.Max(35.0, minSRTT)) {
+							holderTx := math.Inf(1)
+							holderID := ""
+							for pidH, sfH := range sfs {
+								for _, recH := range sfH.inflight {
+									if recH.streamSeq == rcvNxt && recH.txMs < holderTx {
+										holderTx = recH.txMs
+										holderID = pidH
+									}
+								}
+							}
+							if holderID != "" && holderID != fastestReadyID && (tNowR-holderTx) >= math.Max(25.0, 1.25*minSRTT) {
+								holRescue[rcvNxt] = tNowR
+								if !retxSet[rcvNxt] {
+									retxQ = append([]uint32{rcvNxt}, retxQ...)
+									retxSet[rcvNxt] = true
+									hasRetx = true
+									rescued = true
+								}
+							}
+						}
+					}
+					if !rescued {
+						mu.Unlock()
+						tSt := time.Now()
+						time.Sleep(1 * time.Millisecond)
+						mu.Lock()
+						rwndStallMs += float64(time.Since(tSt).Nanoseconds()) / 1e6
+						mu.Unlock()
+						continue
+					}
 				}
 			}
 

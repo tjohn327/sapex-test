@@ -657,18 +657,62 @@ class Application:
                 yield self._cc_wakeup | self.env.timeout(100)
                 continue
 
-            # Receive-window (rwnd) HoL blocking check
+            # Receive-window (rwnd) HoL blocking check + Opportunistic HoL Rescue (fast-path reinjection)
             rwnd_avail = None
             if self.rwnd_packets is not None:
                 rwnd_limit = self._sender_rcv_nxt + int(self.rwnd_packets)
                 rwnd_avail = max(0, rwnd_limit - self._head_seq)
                 if not has_retx and rwnd_avail <= 0:
-                    t0 = self.env.now
-                    self._cc_wakeup = self.env.event()
-                    yield self._cc_wakeup | self.env.timeout(20)
-                    if self.metrics_collector:
-                        self.metrics_collector.record_rwnd_stall(self.flow_name, self.env.now - t0)
-                    continue
+                    # Opportunistic HoL Rescue: if the head-of-line seq (_sender_rcv_nxt) is
+                    # stranded in-flight on a slower subflow longer than 1.25x min active SRTT
+                    # while a faster ready subflow is available, reinject it immediately!
+                    rescued = False
+                    if (
+                        self.strict_causal
+                        and getattr(self.path_selector, "fast_retx_routing", False)
+                        and len(self.active_weights) > 1
+                    ):
+                        now_r = self.env.now
+                        hol_seq = self._sender_rcv_nxt
+                        active_pts = [p for p in self.active_weights if p in self._subflows]
+                        min_srtt = min((self._subflows[p].srtt_ms for p in active_pts), default=40.0)
+                        ready_pts = [p for p in active_pts if self._subflows[p].can_send(now_r)]
+                        if ready_pts and hol_seq not in self._delivered_seqs:
+                            if not hasattr(self, "_hol_rescue_ts"):
+                                self._hol_rescue_ts = {}
+                            last_r = self._hol_rescue_ts.get(hol_seq, -1e9)
+                            if (now_r - last_r) >= max(35.0, min_srtt):
+                                # Check if hol_seq is in flight on a slower/delayed subflow
+                                holder_tx = None
+                                holder_pt = None
+                                for pt_f, imap in self._in_flight.items():
+                                    for rec_f in imap.values():
+                                        if rec_f.get("stream_seq") == hol_seq:
+                                            if holder_tx is None or rec_f["tx_ms"] < holder_tx:
+                                                holder_tx = rec_f["tx_ms"]
+                                                holder_pt = pt_f
+                                fast_pt = min(
+                                    ready_pts,
+                                    key=lambda p: self._cc_scheduler.arrival_horizon_ms(self._subflows[p], now_r),
+                                )
+                                if (
+                                    holder_tx is not None
+                                    and holder_pt != fast_pt
+                                    and (now_r - holder_tx) >= max(25.0, 1.25 * min_srtt)
+                                ):
+                                    self._hol_rescue_ts[hol_seq] = now_r
+                                    if hol_seq not in self._retransmit_set:
+                                        self._retransmit_queue.appendleft(hol_seq)
+                                        self._retransmit_set.add(hol_seq)
+                                        has_retx = True
+                                        rescued = True
+                    if not rescued:
+                        t0 = self.env.now
+                        self._cc_wakeup = self.env.event()
+                        yield self._cc_wakeup | self.env.timeout(20)
+                        if self.metrics_collector:
+                            self.metrics_collector.record_rwnd_stall(self.flow_name, self.env.now - t0)
+                        continue
 
             now = self.env.now
             # Apply optional active lock-in pacing modulation to each subflow

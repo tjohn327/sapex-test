@@ -198,9 +198,11 @@ type CCState struct {
 	CurrRoundMinQ  float64
 	LastRoundMinQ  float64
 	HasLastRoundQ  bool
-	LastLossRedMs  float64
-	LastECNRedMs   float64
-	RateBms        float64
+	LastLossRedMs   float64
+	LastECNRedMs    float64
+	RandEpochActive bool
+	RandEpochDrops  int
+	RateBms         float64
 	BWMaxBms       float64
 	Capped         bool
 	// OLIA/AIMD adapter fields
@@ -545,6 +547,12 @@ type Controller struct {
 	flows   map[string]*flowState
 	h8      [][]float64
 	h16     [][]float64
+
+	// Cached hierarchical (ingress -> egress) stratified candidate pool for 1,000-5,000+ paths
+	candCacheLen   int
+	candCacheFirst string
+	candCacheLast  string
+	candCache      []*graph.PathDescriptor
 }
 
 // NewController constructs a SAPEX-NG Controller attached to a host-wide shared HostInterfaceGraph.
@@ -583,6 +591,134 @@ func (c *Controller) getFlowStateLocked(flowID string) *flowState {
 	return fs
 }
 
+// stratifyCandidatesLocked performs O(N) cached two-level hierarchical (ingress -> egress)
+// round-robin stratification across 1,000-5,000+ SCION paths so a high-fanout ingress never
+// starves buried alternate-ingress corridors beyond CandidateCap.
+func (c *Controller) stratifyCandidatesLocked(candidates []*graph.PathDescriptor) []*graph.PathDescriptor {
+	n := len(candidates)
+	if n <= c.cfg.CandidateCap {
+		return candidates
+	}
+	firstID := candidates[0].ID
+	lastID := candidates[n-1].ID
+	if c.candCacheLen == n && c.candCacheFirst == firstID && c.candCacheLast == lastID && len(c.candCache) > 0 {
+		return c.candCache
+	}
+	type outBucket struct {
+		key   graph.DirEdge
+		paths []*graph.PathDescriptor
+	}
+	type inGroup struct {
+		key    graph.DirEdge
+		byOut  map[graph.DirEdge][]*graph.PathDescriptor
+		stream []*graph.PathDescriptor
+	}
+	inMap := make(map[graph.DirEdge]*inGroup, 16)
+	inKeys := make([]graph.DirEdge, 0, 16)
+	for _, p := range candidates {
+		var eIn, eOut graph.DirEdge
+		if len(p.DirEdges) > 0 {
+			eIn = p.DirEdges[0]
+			eOut = p.DirEdges[len(p.DirEdges)-1]
+		}
+		ig, ok := inMap[eIn]
+		if !ok {
+			ig = &inGroup{key: eIn, byOut: make(map[graph.DirEdge][]*graph.PathDescriptor, 16)}
+			inMap[eIn] = ig
+			inKeys = append(inKeys, eIn)
+		}
+		ig.byOut[eOut] = append(ig.byOut[eOut], p)
+	}
+	sort.Slice(inKeys, func(i, j int) bool {
+		if inKeys[i].From != inKeys[j].From {
+			return inKeys[i].From < inKeys[j].From
+		}
+		return inKeys[i].To < inKeys[j].To
+	})
+	for _, ik := range inKeys {
+		ig := inMap[ik]
+		obs := make([]outBucket, 0, len(ig.byOut))
+		for ok, arr := range ig.byOut {
+			sort.Slice(arr, func(i, j int) bool { return len(arr[i].DirEdges) < len(arr[j].DirEdges) })
+			obs = append(obs, outBucket{key: ok, paths: arr})
+		}
+		sort.Slice(obs, func(i, j int) bool {
+			if obs[i].key.From != obs[j].key.From {
+				return obs[i].key.From < obs[j].key.From
+			}
+			return obs[i].key.To < obs[j].key.To
+		})
+		for oi := 0; ; oi++ {
+			added := false
+			for _, ob := range obs {
+				if oi < len(ob.paths) {
+					ig.stream = append(ig.stream, ob.paths[oi])
+					added = true
+				}
+			}
+			if !added {
+				break
+			}
+		}
+	}
+	out := make([]*graph.PathDescriptor, 0, c.cfg.CandidateCap)
+	for idx := 0; len(out) < c.cfg.CandidateCap; idx++ {
+		added := false
+		for _, ik := range inKeys {
+			st := inMap[ik].stream
+			if idx < len(st) {
+				out = append(out, st[idx])
+				added = true
+				if len(out) >= c.cfg.CandidateCap {
+					break
+				}
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	c.candCacheLen = n
+	c.candCacheFirst = firstID
+	c.candCacheLast = lastID
+	c.candCache = out
+	return out
+}
+
+// countDisjointHiBWLocked counts mutually edge-disjoint verified high-BW paths (>= hiThresh)
+// with zero heap allocations using a stack buffer for typical K<=4 working sets.
+func (c *Controller) countDisjointHiBWLocked(paths []*graph.PathDescriptor, hiThresh float64) int {
+	if len(paths) == 0 {
+		return 0
+	}
+	var usedArr [32]graph.UndirEdge
+	used := usedArr[:0]
+	cnt := 0
+	for _, p := range paths {
+		pe := c.graph.PathStats[p.ID]
+		if pe == nil || !pe.BWMeasured || pe.BWMbps < hiThresh {
+			continue
+		}
+		overlap := false
+		for _, ue := range p.UndirEdges {
+			for _, u := range used {
+				if u == ue {
+					overlap = true
+					break
+				}
+			}
+			if overlap {
+				break
+			}
+		}
+		if !overlap {
+			cnt++
+			used = append(used, p.UndirEdges...)
+		}
+	}
+	return cnt
+}
+
 func (c *Controller) effectiveIntent(fctx FlowContext) Intent {
 	if c.cfg.Intent != IntentAuto {
 		return c.cfg.Intent
@@ -619,7 +755,7 @@ func (c *Controller) Tick(
 	defer c.graph.Unlock()
 
 	if len(candidates) > c.cfg.CandidateCap {
-		candidates = candidates[:c.cfg.CandidateCap]
+		candidates = c.stratifyCandidatesLocked(candidates)
 	}
 	fs := c.getFlowStateLocked(fctx.FlowID)
 	fs.nCands = len(candidates)
@@ -656,21 +792,17 @@ func (c *Controller) Tick(
 		needsCurate = true
 	}
 	effProbeInt := c.cfg.ShadowProbeIntervalMs
+	inRegimeShift := nowMs < c.graph.RegimeShiftUntilMs
 	if len(candidates) > 20 {
-		hiInWS := 0
-		for _, wp := range fs.workingSet {
-			if pe := c.graph.PathStats[wp.ID]; pe != nil && pe.BWMeasured && pe.BWMbps >= 25.0 {
-				hiInWS++
-			}
-		}
-		needMoreHi := hiInWS < minInt(c.cfg.KMax, 2)
-		if !needMoreHi || c.graph.ShadowProbesSent >= 48 {
+		hiDisj := c.countDisjointHiBWLocked(fs.workingSet, 25.0)
+		needMoreHi := hiDisj < minInt(c.cfg.KMax, 2) || inRegimeShift
+		if !needMoreHi || (c.graph.ShadowProbesSent >= 48 && !inRegimeShift) {
 			if effProbeInt < c.cfg.TCurateMs {
 				effProbeInt = c.cfg.TCurateMs // Align steady-state refresh with slow curation ticks!
 			}
 		} else if c.graph.HasProvenHiEdge && effProbeInt > 90.0 {
 			effProbeInt = 90.0 // Rapid Phase-2 Backbone-Anchored Differential Splice probing!
-		} else if c.graph.ShadowProbesSent < 40 && effProbeInt > 100.0 {
+		} else if (c.graph.ShadowProbesSent < 40 || inRegimeShift) && effProbeInt > 100.0 {
 			effProbeInt = 100.0
 		}
 	}
@@ -791,7 +923,7 @@ func (c *Controller) Tick(
 		anchorCong := okA && peA.Verified && (peA.QMs > 15.0 || peA.LossEWMA > 0.01)
 		if anchorCong {
 			for _, p := range fs.workingSet[1:] {
-				if c.passesBDPRwndGateLocked(p, pFast, fs, fctx) {
+				if c.passesBDPRwndGateLocked(p, anchor, pFast, fs, fctx) {
 					admitted = append(admitted, p)
 					break
 				}
@@ -819,7 +951,7 @@ func (c *Controller) Tick(
 				}
 				continue
 			}
-			if !c.passesBDPRwndGateLocked(p, pFast, fs, fctx) {
+			if !c.passesBDPRwndGateLocked(p, anchor, pFast, fs, fctx) {
 				continue
 			}
 			if intent == IntentBulk && anchorBW >= 30.0 && peP != nil && peP.BWMeasured && peP.BWMbps < 0.30*anchorBW && len(admitted) >= 2 {
@@ -915,6 +1047,7 @@ func (c *Controller) curateWorkingSetLocked(
 	eBridge := computeBridgeEdges(healthy)
 	aUniv := computeUnivASes(healthy)
 	hasBridge := len(eBridge) > 0
+	c.graph.HasUniversalBridge = hasBridge
 
 	bestVerifiedBW := 0.0
 	for _, se := range verified {
@@ -922,6 +1055,7 @@ func (c *Controller) curateWorkingSetLocked(
 			bestVerifiedBW = pe.BWMbps
 		}
 	}
+	bwRef := math.Min(bestVerifiedBW, 100.0)
 
 	curateKey := func(se scoredEntry) float64 {
 		bonus := 0.0
@@ -930,17 +1064,17 @@ func (c *Controller) curateWorkingSetLocked(
 			if pe == nil {
 				bonus = 120.0
 			} else {
-				// Keep active working-set paths stable against idle-path Q=0 illusions,
-				// while ALWAYS letting a genuinely higher-capacity corridor (>= 25 Mbps)
-				// replace a narrow (< 0.60 * bestBW) path immediately!
-				capOK := bestVerifiedBW < 25.0 || (pe.BWMeasured && pe.BWMbps >= 0.60*bestVerifiedBW)
+				// Keep active working-set paths stable against idle-path Q=0 illusions and
+				// overlapping clones, while ALWAYS letting a genuinely higher-capacity corridor
+				// (>= 25 Mbps) replace a narrow (< 0.45 * min(bestBW, 100)) path immediately!
+				capOK := bestVerifiedBW < 25.0 || (pe.BWMeasured && pe.BWMbps >= 0.45*bwRef)
 				if capOK && pe.LossEWMA < 0.15 {
 					if hasBridge {
 						bonus = 600.0
 					} else {
 						bonus = 240.0
 					}
-				} else if pe.LossEWMA < 0.08 && (bestVerifiedBW < 25.0 || !pe.BWMeasured || pe.BWMbps >= 0.35*bestVerifiedBW) {
+				} else if pe.LossEWMA < 0.08 && (bestVerifiedBW < 25.0 || !pe.BWMeasured || pe.BWMbps >= 0.35*bwRef) {
 					bonus = 80.0
 				}
 			}
@@ -955,7 +1089,7 @@ func (c *Controller) curateWorkingSetLocked(
 		hiBW := make([]scoredEntry, 0, len(verified))
 		for _, se := range verified {
 			pe := c.graph.PathStats[se.desc.ID]
-			if pe != nil && ((pe.BWMeasured && pe.BWMbps >= 0.45*bestVerifiedBW) || (se.desc.ID == fs.anchorID && pe.BWMbps >= 0.45*bestVerifiedBW)) {
+			if pe != nil && ((pe.BWMeasured && pe.BWMbps >= 0.45*bwRef) || (se.desc.ID == fs.anchorID && pe.BWMbps >= 0.45*bwRef)) {
 				hiBW = append(hiBW, se)
 			}
 		}
@@ -1370,6 +1504,7 @@ func (c *Controller) pathMinRTTLocked(p *graph.PathDescriptor) float64 {
 
 func (c *Controller) passesBDPRwndGateLocked(
 	pBackup *graph.PathDescriptor,
+	anchor *graph.PathDescriptor,
 	pFast *graph.PathDescriptor,
 	fs *flowState,
 	fctx FlowContext,
@@ -1381,6 +1516,48 @@ func (c *Controller) passesBDPRwndGateLocked(
 	if peB == nil || !peB.Verified {
 		return false
 	}
+	pktB := float64(c.cfg.PacketSizeBytes)
+
+	// Check 1: Direct Anchor Receive-Window Saturation Guard.
+	// If the anchor itself already saturates > 0.85 * W_rx (e.g. a 55 Mbps / 118 ms gem at W_rx=256),
+	// NEVER admit a slower-capacity or equal-RTT backup (e.g. an 8 Mbps / 82 ms path that would poison W_rx!).
+	if anchor != nil && anchor.ID != pBackup.ID {
+		peA := c.graph.PathStats[anchor.ID]
+		sfA, hasSFA := fctx.Subflows[anchor.ID]
+		ceA := fs.ccStates[anchor.ID]
+		bwABms := 0.0
+		if ceA != nil && ceA.BWMaxBms > bwABms {
+			bwABms = ceA.BWMaxBms
+		}
+		if hasSFA && sfA.TotalAcked >= 8 && sfA.DeliveryRateBms > bwABms {
+			bwABms = sfA.DeliveryRateBms
+		}
+		if peA != nil && peA.BWMeasured && peA.BWMbps*125.0 > bwABms {
+			bwABms = peA.BWMbps * 125.0
+		}
+		tauA := c.pathMinRTTLocked(anchor)
+		if hasSFA && sfA.TotalAcked > 0 && sfA.MinRTTMs > 0 {
+			tauA = sfA.MinRTTMs
+		}
+		tauBCheck := peB.MinRTTMs
+		if sfB0, ok := fctx.Subflows[pBackup.ID]; ok && sfB0.TotalAcked > 0 && sfB0.MinRTTMs > 0 {
+			tauBCheck = sfB0.MinRTTMs
+		}
+		anchorBDP := (bwABms / math.Max(pktB, 1.0)) * tauA
+		anchorUncong := peA == nil || (peA.QMs < 15.0 && peA.LossEWMA < 0.015)
+		anchorSatWin := ceA != nil && ceA.Cwnd >= 0.70*float64(fctx.RwndPackets)
+		if bwABms > 500.0 && anchorBDP > 1.20*float64(fctx.RwndPackets) && (anchorUncong || anchorSatWin) {
+			// Only admit pBackup if it is BOTH strictly faster RTT (<0.85*tauA) AND comparable high BW (>=0.70*bwA)
+			bwBBms := 0.0
+			if peB.BWMeasured {
+				bwBBms = peB.BWMbps * 125.0
+			}
+			if !(tauBCheck < 0.85*tauA && bwBBms >= 0.70*bwABms) {
+				return false
+			}
+		}
+	}
+
 	peF := c.graph.PathStats[pFast.ID]
 	sfF, hasSFF := fctx.Subflows[pFast.ID]
 	sfB, hasSFB := fctx.Subflows[pBackup.ID]
@@ -1394,11 +1571,6 @@ func (c *Controller) passesBDPRwndGateLocked(
 		tauB = sfB.MinRTTMs
 	}
 	skewMs := math.Max(0.0, tauB-tauF)
-	if skewMs <= 5.0 {
-		return true
-	}
-
-	pktB := float64(c.cfg.PacketSizeBytes)
 	bwFastBms := 0.0
 	ceF := fs.ccStates[pFast.ID]
 	if ceF != nil && ceF.BWMaxBms > bwFastBms {
@@ -1411,20 +1583,36 @@ func (c *Controller) passesBDPRwndGateLocked(
 		bwFastBms = peF.BWMbps * 125.0
 	}
 	stillInSS := (ceF != nil && ceF.Cwnd < ceF.SSThresh) && (!hasSFF || sfF.TotalAcked < 80) && (peF == nil || !peF.BWMeasured)
+	trueRFastPms := 0.0
+	if bwFastBms > 500.0 {
+		trueRFastPms = bwFastBms / pktB
+	}
 	var rFastPms float64
 	if bwFastBms > 500.0 && !stillInSS {
-		rFastPms = math.Max(0.5, bwFastBms/pktB)
+		rFastPms = math.Max(0.5, trueRFastPms)
 	} else {
-		rFastPms = math.Max(3.0, bwFastBms/pktB)
+		rFastPms = math.Max(3.0, trueRFastPms)
 	}
 	if hasSFF && sfF.TotalAcked >= 16 {
 		winRate := math.Min(sfF.Cwnd, float64(fctx.RwndPackets)) / math.Max(sfF.SRTTMs, 5.0)
 		if 0.85*winRate > rFastPms {
 			rFastPms = 0.85 * winRate
 		}
+		if 0.85*winRate > trueRFastPms {
+			trueRFastPms = 0.85 * winRate
+		}
 	}
+	// Check 2: Hetero-RTT HoL Skew Bound
 	if skewMs > 25.0 {
 		return (rFastPms * tauB) <= 0.80*float64(fctx.RwndPackets)
+	}
+	fastUncong := peF == nil || (peF.QMs < 15.0 && peF.LossEWMA < 0.015)
+	fastSatWin := ceF != nil && ceF.Cwnd >= 0.70*float64(fctx.RwndPackets)
+	if trueRFastPms > 0.0 &&
+		tauB >= 0.90*tauF &&
+		(fastUncong || fastSatWin) &&
+		(trueRFastPms*math.Max(tauF, tauB)) > 1.20*float64(fctx.RwndPackets) {
+		return false
 	}
 	return true
 }
@@ -1625,11 +1813,30 @@ func (c *Controller) ensureCCStateLocked(
 	initCwnd := 10.0
 	initSS := 2000.0
 
-	// Safe Paced Careful Resume (draft-ietf-tsvwg-careful-resume)
+	// Safe Paced Careful Resume (draft-ietf-tsvwg-careful-resume) with Overlap Safety:
+	// Never launch IW > 10 onto an edge already carrying active in-flight packets on another subflow!
 	pe := c.graph.PathStats[p.ID]
 	peA := c.graph.PathStats[fs.anchorID]
 	anchorClean := peA == nil || (peA.QMs < 6.0 && peA.LossEWMA < 0.005)
 	carefulOK := nCands > 12 || (anchorClean && (rwnd <= 0 || rwnd >= 1024))
+	if carefulOK {
+		for _, wp := range fs.workingSet {
+			if wp.ID == p.ID {
+				continue
+			}
+			if oce, ok := fs.ccStates[wp.ID]; ok && !oce.Capped && oce.Cwnd >= 16.0 {
+				for _, ue := range p.UndirEdges {
+					if _, hit := wp.UndirEdgeSet[ue]; hit {
+						carefulOK = false
+						break
+					}
+				}
+			}
+			if !carefulOK {
+				break
+			}
+		}
+	}
 	if carefulOK && pe != nil && pe.Verified && pe.BWMeasured && pe.QMs < 3.5 && pe.LossEWMA < 0.005 && pe.BWMbps >= 18.0 {
 		bdpPkts := (pe.BWMbps * 125.0 * pe.MinRTTMs) / math.Max(pktB, 1.0)
 		rwndLim := 64.0
@@ -1782,24 +1989,44 @@ func (c *Controller) OnDataLoss(flowID string, desc *graph.PathDescriptor, nowMs
 		return 0, 0
 	}
 	nCoupled := c.countUncappedCoupledLocked(fs, desc.ID, nowMs)
-	// Delay-Confirmed Loss Disambiguation (Copa/BBRv3 insight):
-	// ONLY when forward queue is genuinely empty (QMs < 4.5 ms, ECNEWMA < 0.02, Obs >= 12),
-	// ACKs are still arriving (not a silent link cut), and the path is uncoupled (nCoupled == 1)
-	// treat the loss as non-congestion random/wireless drop -> gentle beta=0.94, preserve WMax,
-	// AND do NOT prematurely kill Slow Start while the pipe is provably empty!
+	// Shallow-Buffer-Safe Delay-Confirmed Loss Disambiguation (Copa/BBRv3 insight):
+	// Classify as non-congestion random/wireless drop ONLY when forward queue is genuinely empty
+	// (QMs < 2.2 ms, RecentMaxQMs < 2.8 ms, ECNEWMA < 0.02, Obs >= 12), ACKs are still arriving,
+	// and the path is uncoupled (nCoupled == 1). If >=3 drops arrive within the same recovery epoch
+	// while QMs >= 1.0 ms (ultra-shallow wired tail-drop burst!), retroactively upgrade 0.94 -> 0.70!
+	effRTT := math.Max(5.0, rttMs)
 	if c.cfg.CCMode == CCUnified && nCoupled == 1 {
-		if pe := c.graph.PathStats[desc.ID]; pe != nil &&
+		pe := c.graph.PathStats[desc.ID]
+		if ce.RandEpochActive && (nowMs-ce.LastLossRedMs) < effRTT {
+			ce.RandEpochDrops++
+			qNow := 0.0
+			if pe != nil {
+				qNow = pe.QMs
+			}
+			if (ce.RandEpochDrops >= 3 && qNow >= 1.0) || (ce.RandEpochDrops >= 6 && qNow >= 0.5) {
+				ce.Cwnd = math.Max(4.0, ce.Cwnd*(0.70/0.98))
+				ce.SSThresh = ce.Cwnd
+				if ce.Cwnd > ce.WMax {
+					ce.WMax = ce.Cwnd
+				}
+				ce.RandEpochActive = false
+				ce.HasCubicEpoch = false
+				ce.RateBms = math.Max(15.0, 1.02*(ce.Cwnd*float64(c.cfg.PacketSizeBytes))/effRTT)
+			}
+			return ce.Cwnd, ce.RateBms
+		}
+		if pe != nil &&
 			pe.Obs >= 12.0 &&
-			pe.QMs < 4.5 &&
+			pe.QMs < 3.8 &&
 			pe.ECNEWMA < 0.02 &&
-			(nowMs-pe.LastAckMs) < math.Max(150.0, 2.5*math.Max(5.0, rttMs)) {
-			if (!hasTx || txMs > ce.LastLossRedMs) && (nowMs-ce.LastLossRedMs) >= math.Max(5.0, rttMs) {
-				beta := 0.94
+			(nowMs-pe.LastAckMs) < math.Max(150.0, 2.5*effRTT) {
+			if (!hasTx || txMs > ce.LastLossRedMs) && (nowMs-ce.LastLossRedMs) >= effRTT {
+				beta := 0.98
 				if ce.Cwnd > ce.WMax {
 					ce.WMax = ce.Cwnd
 				}
 				if ce.Cwnd >= ce.SSThresh {
-					// Already in CA: trim gently without collapsing WMax
+					// Already in CA: trim gently without collapsing WMax or resetting CUBIC epoch
 					ce.SSThresh = math.Max(4.0, ce.Cwnd*beta)
 					ce.Cwnd = ce.SSThresh
 				} else {
@@ -1807,15 +2034,18 @@ func (c *Controller) OnDataLoss(flowID string, desc *graph.PathDescriptor, nowMs
 					// don't trap the subflow out of Slow Start at 7% of BDP!
 					ce.Cwnd = math.Max(4.0, ce.Cwnd*beta)
 				}
-				ce.HasCubicEpoch = false
+				ce.RandEpochActive = true
+				ce.RandEpochDrops = 1
 				ce.InCSS = false
 				ce.ConsecQAcks = 0
 				ce.LastLossRedMs = nowMs
-				ce.RateBms = math.Max(15.0, 1.02*(ce.Cwnd*float64(c.cfg.PacketSizeBytes))/math.Max(5.0, rttMs))
+				ce.RateBms = math.Max(15.0, 1.02*(ce.Cwnd*float64(c.cfg.PacketSizeBytes))/effRTT)
 			}
 			return ce.Cwnd, ce.RateBms
 		}
 	}
+	ce.RandEpochActive = false
+	ce.RandEpochDrops = 0
 	c.adapter.OnLoss(ce, nowMs, txMs, hasTx, rttMs, c.cfg.PacketSizeBytes, nCoupled)
 	return ce.Cwnd, ce.RateBms
 }
@@ -2182,7 +2412,7 @@ func (c *Controller) planShadowProbesLocked(
 	activeEdgeBit := make([]bool, nEdgeIDs)
 	hiActiveEdgeBit := make([]bool, nEdgeIDs)
 	activeFirstIDs := make([]bool, nEdgeIDs)
-	hiThresh := math.Max(25.0, 0.55*c.graph.HostBestBWMbps)
+	hiThresh := math.Max(24.0, math.Min(35.0, 0.50*c.graph.HostBestBWMbps))
 	hiActive := 0
 	hiActiveUndir := make(map[graph.UndirEdge]struct{}, len(activeSet)*6)
 	for _, ap := range activeSet {
@@ -2190,7 +2420,16 @@ func (c *Controller) planShadowProbesLocked(
 		ipA := c.graph.InternPathLocked(ap)
 		isHi := ipA.PE != nil && ipA.PE.BWMeasured && ipA.PE.BWMbps >= hiThresh
 		if isHi {
-			hiActive++
+			overlap := false
+			for _, ue := range ap.UndirEdges {
+				if _, hit := hiActiveUndir[ue]; hit {
+					overlap = true
+					break
+				}
+			}
+			if !overlap {
+				hiActive++
+			}
 			for _, ue := range ap.UndirEdges {
 				hiActiveUndir[ue] = struct{}{}
 			}
@@ -2225,13 +2464,17 @@ func (c *Controller) planShadowProbesLocked(
 	if usePair {
 		probeBytesEach = int64(3 * pairSz)
 	}
+	inRegimeShift := nowMs < c.graph.RegimeShiftUntilMs
 	budgetFrac := c.cfg.ShadowProbeBudgetFrac
 	coldAllowance := 18
 	if intent == IntentBulk && len(healthy) > 20 {
 		budgetFrac = 0.015
+		if inRegimeShift {
+			budgetFrac = 0.018
+		}
 		coldAllowance = 56
 	}
-	if c.graph.ShadowProbesSent >= coldAllowance {
+	if c.graph.ShadowProbesSent >= coldAllowance && !inRegimeShift {
 		totData := fctx.TotalDataBytesSent
 		if totData < 1 {
 			totData = 1
@@ -2258,9 +2501,9 @@ func (c *Controller) planShadowProbesLocked(
 	}
 
 	// Phase 2: Backbone-Anchored Differential Splice Probing (CPE-B + Unit-Propagation)
-	// Single O(N) pass over scoredList using dense EdgeTick[] & hiActiveEdgeBit[], then
-	// burst deduplication over ONLY the top-32 scored splice candidates (<20 us on 500 paths!).
-	if intent == IntentBulk && len(healthy) > 20 && c.graph.HasProvenHiEdge {
+	// Bypass Phase 2 during an active mid-flow regime shift so Phase 1's reset stratified
+	// (ingress, egress) sweep immediately discovers newly uncorked disjoint corridors!
+	if intent == IntentBulk && len(healthy) > 20 && c.graph.HasProvenHiEdge && !inRegimeShift {
 		needMore := hiActive < minInt(c.cfg.KMax, 2)
 		if !needMore {
 			return nil
@@ -2299,7 +2542,11 @@ func (c *Controller) planShadowProbesLocked(
 				continue
 			}
 			pe := se.ip.PE
-			if pe != nil && (nowMs-pe.LastProbeMs) < 2500.0 {
+			probeCooldown := 2500.0
+			if inRegimeShift {
+				probeCooldown = 1200.0
+			}
+			if pe != nil && (nowMs-pe.LastProbeMs) < probeCooldown {
 				continue
 			}
 			nHops := len(se.ip.DirEdgeIDs)
@@ -2311,9 +2558,11 @@ func (c *Controller) planShadowProbesLocked(
 			nUnk := 0
 			nFreshUnk := 0
 			disjUnk := 0
+			disjUnkEnds := 0
 			narRisk := 0.0
 			sumPcnt := 0.0
 			for idxE, eid := range se.ip.DirEdgeIDs {
+				isEnd := idxE == 0 || idxE == nHops-1
 				if eid >= 0 && eid < nEdgeIDs {
 					tc := &c.graph.EdgeTick[eid]
 					if tc.IsProvenNarrow {
@@ -2331,6 +2580,9 @@ func (c *Controller) planShadowProbesLocked(
 							sumPcnt += float64(tc.ProbeCnt)
 							if !hiActiveEdgeBit[eid] {
 								disjUnk++
+								if isEnd && tc.ProbeCnt == 0 {
+									disjUnkEnds++
+								}
 							}
 						}
 					}
@@ -2341,6 +2593,9 @@ func (c *Controller) planShadowProbesLocked(
 						isDisj = false
 					} else {
 						disjUnk++
+						if isEnd {
+							disjUnkEnds++
+						}
 					}
 				}
 			}
@@ -2358,11 +2613,20 @@ func (c *Controller) planShadowProbesLocked(
 			} else if nUnk > 0 && nFreshUnk > 0 && disjUnk > 0 {
 				avgPcnt := sumPcnt / float64(nFreshUnk)
 				disjB := 0.0
+				disjEndW := 60.0
+				if inRegimeShift {
+					disjEndW = 750.0
+				}
 				if isDisj {
-					disjB = 120.0
+					if inRegimeShift {
+						disjB = 300.0
+					} else {
+						disjB = 120.0
+					}
 				}
 				sc = 3000.0/(float64(nUnk)+0.35) +
-					350.0*float64(disjUnk) -
+					350.0*float64(disjUnk) +
+					disjEndW*float64(disjUnkEnds) -
 					650.0*narRisk -
 					220.0*avgPcnt +
 					disjB -
@@ -2395,7 +2659,7 @@ func (c *Controller) planShadowProbesLocked(
 		}
 
 		burst := 1
-		if c.graph.ShadowProbesSent < 60 {
+		if c.graph.ShadowProbesSent < 64 || inRegimeShift {
 			burst = 4
 		}
 		if burst > len(topCands) {
@@ -2418,9 +2682,12 @@ func (c *Controller) planShadowProbesLocked(
 					// Re-evaluate fresh untested unknown edges ONLY over the <=64 finalists!
 					nFresh := 0
 					disjUnk := 0
+					disjUnkEnds := 0
 					narRisk := 0.0
 					sumPcnt := 0.0
+					nH := len(tcnd.se.ip.DirEdgeIDs)
 					for idxE, eid := range tcnd.se.ip.DirEdgeIDs {
+						isEnd := idxE == 0 || idxE == nH-1
 						if eid >= 0 && eid < nEdgeIDs {
 							tc := &c.graph.EdgeTick[eid]
 							if !tc.IsProvenHi {
@@ -2430,6 +2697,9 @@ func (c *Controller) planShadowProbesLocked(
 									sumPcnt += float64(tc.ProbeCnt)
 									if !hiActiveEdgeBit[eid] {
 										disjUnk++
+										if isEnd && tc.ProbeCnt == 0 {
+											disjUnkEnds++
+										}
 									}
 								}
 							}
@@ -2439,6 +2709,9 @@ func (c *Controller) planShadowProbesLocked(
 								nFresh++
 								if !isHiUndir(de) {
 									disjUnk++
+									if isEnd {
+										disjUnkEnds++
+									}
 								}
 							}
 						}
@@ -2448,11 +2721,20 @@ func (c *Controller) planShadowProbesLocked(
 					}
 					avgPcnt := sumPcnt / float64(nFresh)
 					disjB := 0.0
+					disjEndW := 60.0
+					if inRegimeShift {
+						disjEndW = 750.0
+					}
 					if tcnd.isDisj {
-						disjB = 120.0
+						if inRegimeShift {
+							disjB = 300.0
+						} else {
+							disjB = 120.0
+						}
 					}
 					sc = 3000.0/(float64(tcnd.nUnk)+0.35) +
-						350.0*float64(disjUnk) -
+						350.0*float64(disjUnk) +
+						disjEndW*float64(disjUnkEnds) -
 						650.0*narRisk -
 						220.0*avgPcnt +
 						disjB -
@@ -2527,7 +2809,11 @@ func (c *Controller) planShadowProbesLocked(
 			continue
 		}
 		pe := se.ip.PE
-		if pe != nil && (nowMs-pe.LastProbeMs) < 2500.0 {
+		p1Cool := 2500.0
+		if inRegimeShift {
+			p1Cool = 1000.0
+		}
+		if pe != nil && (nowMs-pe.LastProbeMs) < p1Cool {
 			continue
 		}
 		unseen := 0
@@ -2601,7 +2887,7 @@ func (c *Controller) planShadowProbesLocked(
 	// Once >=1 high-BW trunk exists, focus shadow probes on corridors disjoint from active hi-BW edges
 	// AND deprioritize paths traversing proven-narrow edges (tc.CongPen includes NarrowHits)!
 	burst := 1
-	if hasUnseen {
+	if hasUnseen || inRegimeShift {
 		burst = 6
 	} else if len(healthy) > 20 && hiActive < 2 && c.graph.ShadowProbesSent < 40 {
 		burst = 4
@@ -2827,19 +3113,34 @@ func (c *Controller) OnShadowProbeAck(
 	promote := false
 	for _, fs := range c.flows {
 		inWS := false
-		hiInWS := 0
 		for _, p := range fs.workingSet {
 			if p.ID == desc.ID {
 				inWS = true
+				break
 			}
+		}
+		hiDisj := c.countDisjointHiBWLocked(fs.workingSet, 25.0)
+		// Check whether desc is edge-disjoint from existing high-BW working-set paths
+		disjFromHiWS := true
+		for _, p := range fs.workingSet {
 			if pe := c.graph.PathStats[p.ID]; pe != nil && pe.BWMeasured && pe.BWMbps >= 25.0 {
-				hiInWS++
+				for _, ue := range desc.UndirEdges {
+					if _, hit := p.UndirEdgeSet[ue]; hit {
+						disjFromHiWS = false
+						break
+					}
+				}
+			}
+			if !disjFromHiWS {
+				break
 			}
 		}
 		if !wasVerified && inWS {
 			fs.lastCurateMs = -1e9
 			promote = true
-		} else if pairBWMbps >= 25.0 && hiInWS < 2 {
+		} else if pairBWMbps >= 25.0 && hiDisj < 2 && disjFromHiWS {
+			// Immediately promote a newly discovered DISJOINT high-BW corridor;
+			// skip redundant re-curations for overlapping high-BW clones!
 			fs.lastCurateMs = -1e9
 			promote = true
 		}

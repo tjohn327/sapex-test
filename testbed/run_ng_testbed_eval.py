@@ -232,6 +232,37 @@ def main():
             f"Loss={sum(r['loss_pct'] for r in runs)/2:4.2f}%"
         )
     results["I6f_wireless_loss_1pct"] = i6f
+
+    # ------------------------------------------------------------------
+    # I6g: Real Linux tc Shallow-Buffer (24 KB / ~16 pkt FIFO) vs Kernel CUBIC
+    # ------------------------------------------------------------------
+    print("\n=== [I6g] Real Linux tc Shallow 24KB FIFO Bridge vs Kernel TCP CUBIC ===")
+    set_profile("bridge_shallow")
+    th_sh, iperf_sh = run_iperf3_bg("as112", "10.200.1.2", "as102", duration=10, cc="cubic")
+    time.sleep(0.4)
+    rep_sh = run_client("as102", "10.102.0.1", "sapex-ng", mode="cc", intent="bulk", pkts=0, rwnd=512, k=3, dur=10.0, seed=57)
+    th_sh.join(timeout=15)
+    tot_sh = max(0.1, rep_sh["goodput_mbps"] + iperf_sh["mbps"])
+    sh_pct = round(100.0 * rep_sh["goodput_mbps"] / tot_sh, 1)
+    results["I6g_shallow_buffer_vs_cubic"] = {"sapex_ng": rep_sh, "kernel_iperf3": iperf_sh, "sapex_share_pct": sh_pct}
+    print(f"  vs Linux CUBIC (24KB FIFO): SAPEX-NG={rep_sh['goodput_mbps']:5.2f}M ({sh_pct:4.1f}%, Loss={rep_sh['loss_pct']:.2f}%), Kernel CUBIC={iperf_sh['mbps']:5.2f}M LockIn={rep_sh['lockin_confirmations']}")
+
+    # ------------------------------------------------------------------
+    # I6h: Real Mid-Flow Dynamic Regime Shift (tc collapse 55->6M + uncork 110->140 to 55M @ t=2.5s)
+    # ------------------------------------------------------------------
+    print("\n=== [I6h] Real Mid-Flow Dynamic Regime Shift on 2,880 SCION Paths ===")
+    set_profile("hidden_gems")
+    def _trigger_shift():
+        time.sleep(2.5)
+        run(f"python3 {SETUP_PY} profile --profile regime_shifted")
+    sth = threading.Thread(target=_trigger_shift, daemon=True)
+    sth.start()
+    shift_rep = run_client("as101", "10.101.0.1", "sapex-ng", mode="cc", intent="bulk", pkts=18000, rwnd=1024, k=3, dur=16.0, seed=13)
+    sth.join(timeout=15)
+    new_corridor_pct = round(sum(v for k, v in (shift_rep.get("path_shares_pct") or {}).items() if ":110#" in k and ":140#" in k), 1)
+    shift_rep["new_corridor_share_pct"] = new_corridor_pct
+    results["I6h_midflow_regime_shift"] = shift_rep
+    print(f"  Mid-Flow Shift : Completed={shift_rep['completed']} Gp={shift_rep['goodput_mbps']:.2f}M FCT={shift_rep['fct_ms']:.0f}ms OrigGem={shift_rep['gem_share_pct']:.1f}% New110->140={new_corridor_pct:.1f}%")
     set_profile("hidden_gems")
 
     with open(OUT_JSON, "w") as f:

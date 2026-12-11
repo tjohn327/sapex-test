@@ -203,6 +203,20 @@ def configure_profile(profile):
             lp = 1.0 if a == "101" else 0.0
             apply_tc(f"as{a}", f"v{a}_{b}", d, r, aqm=aqm, loss_pct=lp)
             apply_tc(f"as{b}", f"v{b}_{a}", d, r, aqm=aqm, loss_pct=0.0)
+    elif profile == "bridge_shallow":
+        # Shallow ~16-packet (24 KB limit, ~4.2ms max Q) drop-tail FIFO 45 Mbps access bridge, NO ECN!
+        # Verifies shallow-buffer safety guard vs real Linux Kernel TCP CUBIC!
+        run("sudo ip netns exec as102 tc qdisc del dev v102_112 root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as102 tc qdisc add dev v102_112 root handle 1: tbf rate 45mbit burst 8kb limit 24000")
+        run("sudo ip netns exec as112 tc qdisc del dev v112_102 root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as112 tc qdisc add dev v112_102 root netem delay 20ms rate 45mbit limit 200")
+    elif profile == "regime_shifted":
+        # Mid-flow regime shift: collapse original fiber uplinks (101->112, 101->113) to 6 Mbps,
+        # while simultaneously uncorking as101->110->120->130->140->201 to 55 Mbps!
+        apply_tc("as101", "v101_112", 11, 6, aqm="tbf")
+        apply_tc("as101", "v101_113", 12, 6, aqm="tbf")
+        for a, b, d in (("101", "110", 6), ("110", "120", 6), ("120", "130", 6), ("130", "140", 6), ("140", "201", 6)):
+            apply_tc(f"as{a}", f"v{a}_{b}", d, 55, aqm="tbf")
     print(f"Applied tc profile '{profile}'.")
 
 

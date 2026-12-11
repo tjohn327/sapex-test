@@ -773,10 +773,10 @@ def run_v2_stress_checks():
         random.seed(61)
         env = simpy.Environment()
         topo = Topology(env, tp_rl)
-        for src_r, dst_r in [("1-ff00:0:110-br-1", "1-ff00:0:111-br-1"), ("1-ff00:0:110-br-1", "1-ff00:0:112-br-1")]:
+        for link_idx, (src_r, dst_r) in enumerate([("1-ff00:0:110-br-1", "1-ff00:0:111-br-1"), ("1-ff00:0:110-br-1", "1-ff00:0:112-br-1")]):
             lk = topo.get_node(src_r).ports[dst_r]
             orig_enq = lk.enqueue
-            rng_l = random.Random(6100 + hash((src_r, dst_r)) % 1000)
+            rng_l = random.Random(6100 + link_idx * 97)
             def _wrap(pkt, _orig=orig_enq, _r=rng_l):
                 if getattr(pkt, "seq_num", None) is not None and not getattr(pkt, "is_ack", False) and _r.random() < 0.01:
                     if pkt.loss_callback:
@@ -861,6 +861,306 @@ def run_v2_stress_checks():
     return pass_v2a and pass_v2b and pass_v2c
 
 
+# ---------------------------------------------------------------------------
+# R1-R2: Shallow-Buffer Wired Safety (0.25-BDP) & Gilbert-Elliott Bursty Wireless
+# ---------------------------------------------------------------------------
+
+def run_r1_r2_shallow_and_bursty():
+    print("\n=== [R1-R2] Shallow-Buffer Wired Safety (0.25-BDP) & Bursty Wireless Fading ===")
+    # R1: 55 Mbps shared access bridge with TINY 15-packet (22.5 KB, max Q=3.27ms) drop-tail FIFO, NO ECN!
+    # Verify BOTH: (a) SAPEX-NG(K=2) respects RFC 6356 parity vs Single-Path SAPEX-NG(K=1) (<=62% share,
+    # Lock-In SBD confirms on shallow FIFO, loss<=6%), AND (b) SAPEX-NG(K=2) vs unpaced CUBIC is <= K=1!
+    tp_sh = _write_temp_topo(_make_opaque_or_bridge_topo(access_bw=55, trunk_bw=55, n_hosts=2))
+    p1 = ["1-ff00:0:101-br-1", "1-ff00:0:110-br-1", "1-ff00:0:111-br-1", "1-ff00:0:120-br-1"]
+    p2 = ["1-ff00:0:101-br-1", "1-ff00:0:110-br-1", "1-ff00:0:112-br-1", "1-ff00:0:120-br-1"]
+
+    def _run_shallow(mk1, ps1, mk2, rev2):
+        random.seed(81)
+        env = simpy.Environment()
+        topo = Topology(env, tp_sh)
+        lk_acc = topo.get_node("1-ff00:0:101-br-1").ports["1-ff00:0:110-br-1"]
+        lk_acc.buffer_bytes = 15 * 1500
+        lk_acc.ecn_threshold_fraction = None
+        a1 = mk1(topo)
+        _inject_paths(a1, "1-ff00:0:101", "1-ff00:0:120", ps1)
+        a2 = mk2(topo)
+        _inject_paths(a2, "1-ff00:0:101", "1-ff00:0:120", [p1])
+        mc = MetricsCollector()
+        f1 = Application(
+            env, "f1", topo.get_host("1-ff00:0:101,10.0.1.1"), topo.get_host("1-ff00:0:120,10.0.2.1"),
+            a1, {"name": "f1", "num_packets": 4000, "start_time_ms": 0, "transport_mode": "cc"},
+            {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+            rwnd_packets=512, reverse_path_policy="cleanest",
+        )
+        f2 = Application(
+            env, "f2", topo.get_host("1-ff00:0:101,10.0.1.2"), topo.get_host("1-ff00:0:120,10.0.2.2"),
+            a2, {"name": "f2", "num_packets": 4000, "start_time_ms": 0, "transport_mode": "cc"},
+            {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+            rwnd_packets=512, reverse_path_policy=rev2,
+        )
+        env.process(f1.run())
+        env.process(f2.run())
+        _quiet_run(env, until=12000)
+        lockin = a1.get_host_graph("1-ff00:0:101,10.0.1.1").lockin_confirmed_pairs if hasattr(a1, "get_host_graph") else 0
+        return _flow_m(mc, "f1"), _flow_m(mc, "f2"), lockin
+
+    m_mp_sp, m_sp_peer, sh_lockin = _run_shallow(
+        lambda t: SAPEXNGAlgorithm(t, k_max=2, seed=81), [p1, p2],
+        lambda t: SAPEXNGAlgorithm(t, k_max=1, seed=82), "cleanest",
+    )
+    m_mp_cub, m_cub_mp, sh_lockin_cub = _run_shallow(
+        lambda t: SAPEXNGAlgorithm(t, k_max=2, seed=81), [p1, p2],
+        lambda t: LowestLatencyCubicAlgorithm(t), "symmetric",
+    )
+    m_sp_cub, _, _ = _run_shallow(
+        lambda t: SAPEXNGAlgorithm(t, k_max=1, seed=81), [p1],
+        lambda t: LowestLatencyCubicAlgorithm(t), "symmetric",
+    )
+    os.remove(tp_sh)
+    sh_share = 100.0 * m_mp_sp["goodput_mbps"] / max(0.1, m_mp_sp["goodput_mbps"] + m_sp_peer["goodput_mbps"])
+
+    # R2: Gilbert-Elliott 2-State Correlated Bursty Wireless Fading (~1.6% overall, ~2.5-pkt bursts)
+    tp_ge = _write_temp_topo(_make_skew_topo(bw_fast=40, bw_slow=40, d_fast=20, d_mid=26, d_slow=35))
+    paths_ge = _skew_paths()[:2]
+
+    def _run_ge(algo_fn, rev_pol):
+        random.seed(82)
+        env = simpy.Environment()
+        topo = Topology(env, tp_ge)
+        for link_idx, (src_r, dst_r) in enumerate([("1-ff00:0:110-br-1", "1-ff00:0:111-br-1"), ("1-ff00:0:110-br-1", "1-ff00:0:112-br-1")]):
+            lk = topo.get_node(src_r).ports[dst_r]
+            orig_enq = lk.enqueue
+            rng_g = random.Random(8200 + link_idx * 97)
+            state = {"bad": False}
+            def _wrap_ge(pkt, _orig=orig_enq, _r=rng_g, _st=state):
+                if getattr(pkt, "seq_num", None) is not None and not getattr(pkt, "is_ack", False):
+                    if _st["bad"]:
+                        if _r.random() < 0.40:
+                            _st["bad"] = False
+                    else:
+                        if _r.random() < 0.025:
+                            _st["bad"] = True
+                    p_drop = 0.25 if _st["bad"] else 0.002
+                    if _r.random() < p_drop:
+                        if pkt.loss_callback:
+                            pkt.loss_callback(pkt)
+                        return False
+                return _orig(pkt)
+            lk.enqueue = _wrap_ge
+        algo = algo_fn(topo)
+        _inject_paths(algo, "1-ff00:0:110", "1-ff00:0:120", paths_ge)
+        mc = MetricsCollector()
+        app = Application(
+            env, "ge", topo.get_host("1-ff00:0:110,10.0.1.1"), topo.get_host("1-ff00:0:120,10.0.2.1"),
+            algo, {"name": "ge", "num_packets": 4000, "start_time_ms": 0, "transport_mode": "cc"},
+            {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+            rwnd_packets=1024, reverse_path_policy=rev_pol,
+        )
+        env.process(app.run())
+        _quiet_run(env, until=15000)
+        return _flow_m(mc, "ge")
+
+    sp_ge = _run_ge(lambda t: LowestLatencyCubicAlgorithm(t), "symmetric")
+    ng_ge = _run_ge(lambda t: SAPEXNGAlgorithm(t, seed=82), "cleanest")
+    os.remove(tp_ge)
+
+    pass_r1 = (
+        (sh_share <= 62.0)
+        and (sh_lockin_cub >= 1)
+        and (m_mp_cub["goodput_mbps"] <= 1.05 * m_sp_cub["goodput_mbps"])
+        and (m_mp_cub["loss_rate_percent"] <= 6.0)
+    )
+    pass_r2 = (ng_ge["goodput_mbps"] >= 30.0) and (ng_ge["goodput_mbps"] >= 4.0 * sp_ge["goodput_mbps"])
+    print(f"  R1 Shallow 15p FIFO   : MP-vs-SP={m_mp_sp['goodput_mbps']:.2f}M/{m_sp_peer['goodput_mbps']:.2f}M ({sh_share:.1f}%), MP-vs-CUBIC={m_mp_cub['goodput_mbps']:.2f}M<=SP({m_sp_cub['goodput_mbps']:.2f}M), loss={m_mp_cub['loss_rate_percent']:.2f}%, lockin={sh_lockin_cub} -> {'PASS' if pass_r1 else 'FAIL'}")
+    print(f"  R2 Bursty GE Wireless : Single-Path CUBIC={sp_ge['goodput_mbps']:.2f}M | SAPEX-NG={ng_ge['goodput_mbps']:.2f}M ({ng_ge['goodput_mbps']/max(sp_ge['goodput_mbps'],0.1):.1f}x) -> {'PASS' if pass_r2 else 'FAIL'}")
+    return pass_r1 and pass_r2
+
+
+# ---------------------------------------------------------------------------
+# R3: Mid-Flow Dynamic Regime Shift on 400-Path DAG (Gem Collapse + Uncorking)
+# ---------------------------------------------------------------------------
+
+def run_r3_regime_shift():
+    print("\n=== [R3] Mid-Flow Dynamic Regime Shift on 400-Path DAG ===")
+    topo_data, all_paths = _make_400path_topo()
+    paths_400 = [p for _, _, p in all_paths]
+    topo_path = _write_temp_topo(topo_data)
+    random.seed(83)
+    env = simpy.Environment()
+    topo = Topology(env, topo_path)
+    algo = SAPEXNGAlgorithm(topo, seed=83)
+    _inject_paths(algo, "1-ff00:0:101", "2-ff00:0:201", paths_400)
+    mc = MetricsCollector()
+    app = Application(
+        env, "shift", topo.get_host("1-ff00:0:101,10.1.0.1"), topo.get_host("2-ff00:0:201,10.2.0.1"),
+        algo, {"name": "shift", "num_packets": 14000, "start_time_ms": 0, "transport_mode": "cc"},
+        {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+        rwnd_packets=1024, reverse_path_policy="cleanest",
+    )
+    env.process(app.run())
+
+    new_gem_chain = [
+        ("1-ff00:0:101-br-1", "1-ff00:0:110-br-1"),
+        ("1-ff00:0:110-br-1", "1-ff00:0:120-br-1"),
+        ("1-ff00:0:120-br-1", "2-ff00:0:130-br-1"),
+        ("2-ff00:0:130-br-1", "2-ff00:0:140-br-1"),
+        ("2-ff00:0:140-br-1", "2-ff00:0:201-br-1"),
+    ]
+    new_gem_path = (
+        "1-ff00:0:101-br-1", "1-ff00:0:110-br-1", "1-ff00:0:120-br-1",
+        "2-ff00:0:130-br-1", "2-ff00:0:140-br-1", "2-ff00:0:201-br-1",
+    )
+    snap_at_shift = {}
+
+    def _regime_shift():
+        yield env.timeout(1400.0)
+        snap_at_shift.update(app._sent_by_path)
+        # Collapse BOTH original 55 Mbps gem ingress links to 6 Mbps!
+        for dst_r in ("1-ff00:0:112-br-1", "1-ff00:0:113-br-1"):
+            lk = topo.get_node("1-ff00:0:101-br-1").ports[dst_r]
+            lk.rate_bytes_per_ms = 6.0 * 1_000_000 / 8 / 1000
+            lk.bandwidth = lk.rate_bytes_per_ms
+        # Simultaneously uncork previously-narrow A0->B0->C0->D0->dst corridor to 55 Mbps!
+        for u, v in new_gem_chain:
+            lk = topo.get_node(u).ports[v]
+            lk.rate_bytes_per_ms = 55.0 * 1_000_000 / 8 / 1000
+            lk.bandwidth = lk.rate_bytes_per_ms
+            lk.buffer_bytes = max(lk.buffer_bytes, int(lk.rate_bytes_per_ms * 80.0))
+
+    env.process(_regime_shift())
+    _quiet_run(env, until=9000)
+    m = _flow_m(mc, "shift")
+    os.remove(topo_path)
+
+    post_tot = 0
+    post_new = 0
+    for p, cnt in app._sent_by_path.items():
+        delta = cnt - snap_at_shift.get(p, 0)
+        if delta > 0:
+            post_tot += delta
+            if p == new_gem_path:
+                post_new += delta
+    new_share = 100.0 * post_new / max(1, post_tot)
+    pass_r3 = (new_share >= 35.0) and (m["goodput_mbps"] >= 22.0)
+    print(f"  R3 400p Regime Shift  : post_shift_new_gem_share={new_share:.1f}%, overall_gp={m['goodput_mbps']:.2f}M (FCT={m['fct_eff']:.0f}ms) -> {'PASS' if pass_r3 else 'FAIL'}")
+    return pass_r3
+
+
+# ---------------------------------------------------------------------------
+# R4: Extreme 10:1 RTT Asymmetry (15ms Terrestrial + 150ms Satellite)
+# ---------------------------------------------------------------------------
+
+def run_r4_extreme_10x_rtt():
+    print("\n=== [R4] Extreme 10:1 RTT Asymmetry (15ms Terrestrial + 150ms Satellite) ===")
+    tp_10x = _write_temp_topo(_make_skew_topo(bw_fast=30, bw_slow=50, d_fast=8, d_mid=75, d_slow=90))
+    paths_10x = _skew_paths()[:2]  # 16ms RTT (30 Mbps) + 150ms RTT (50 Mbps) -> ~10:1 ratio!
+
+    def _run_10x(algo_fn, rwnd, num_pkts, rev_pol):
+        random.seed(84)
+        env = simpy.Environment()
+        topo = Topology(env, tp_10x)
+        algo = algo_fn(topo)
+        _inject_paths(algo, "1-ff00:0:110", "1-ff00:0:120", paths_10x)
+        mc = MetricsCollector()
+        app = Application(
+            env, "r10", topo.get_host("1-ff00:0:110,10.0.1.1"), topo.get_host("1-ff00:0:120,10.0.2.1"),
+            algo, {"name": "r10", "num_packets": num_pkts, "start_time_ms": 0, "transport_mode": "cc"},
+            {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+            rwnd_packets=rwnd, reverse_path_policy=rev_pol,
+        )
+        env.process(app.run())
+        _quiet_run(env, until=12000)
+        return _flow_m(mc, "r10")
+
+    sp_tight = _run_10x(lambda t: LowestLatencyCubicAlgorithm(t), 128, 2500, "symmetric")
+    ng_tight = _run_10x(lambda t: SAPEXNGAlgorithm(t, seed=84), 128, 2500, "cleanest")
+    sp_wide = _run_10x(lambda t: LowestLatencyCubicAlgorithm(t), 2048, 5000, "symmetric")
+    ng_wide = _run_10x(lambda t: SAPEXNGAlgorithm(t, seed=84), 2048, 5000, "cleanest")
+    os.remove(tp_10x)
+
+    pass_4a = ng_tight["goodput_mbps"] >= 0.95 * sp_tight["goodput_mbps"]
+    pass_4b = ng_wide["goodput_mbps"] >= 1.45 * sp_wide["goodput_mbps"]
+    print(f"  R4a 10:1 Tight W=128  : Single-Path={sp_tight['goodput_mbps']:.2f}M | SAPEX-NG={ng_tight['goodput_mbps']:.2f}M (stall={ng_tight.get('rwnd_stall_ms',0):.0f}ms) -> {'PASS' if pass_4a else 'FAIL'}")
+    print(f"  R4b 10:1 Wide  W=2048 : Single-Path={sp_wide['goodput_mbps']:.2f}M | SAPEX-NG={ng_wide['goodput_mbps']:.2f}M ({ng_wide['goodput_mbps']/max(sp_wide['goodput_mbps'],0.1):.2f}x) -> {'PASS' if pass_4b else 'FAIL'}")
+    return pass_4a and pass_4b
+
+
+# ---------------------------------------------------------------------------
+# R5: Double Sequential 0%-SCMP Failure & Incremental Deployment Safety
+# ---------------------------------------------------------------------------
+
+def run_r5_double_cut_and_inc_deploy():
+    print("\n=== [R5] Double Sequential 0%-SCMP Failure & Incremental Deployment ===")
+    # R5a: 3 disjoint 35 Mbps trunks; Trunk 1 blackholes @ 600ms, Trunk 2 blackholes @ 1800ms (0% SCMP!)
+    tp_dc = _write_temp_topo(_make_skew_topo(bw_fast=35, bw_slow=35, d_fast=16, d_mid=22, d_slow=28))
+    paths_dc = _skew_paths()
+    random.seed(85)
+    env = simpy.Environment()
+    topo = Topology(env, tp_dc)
+    for u, v in [("1-ff00:0:110-br-1", "1-ff00:0:111-br-1"), ("1-ff00:0:110-br-1", "1-ff00:0:112-br-1")]:
+        topo.get_node(u).ports[v].scmp_enabled = False
+    algo_dc = SAPEXNGAlgorithm(topo, seed=85, enable_scmp_advisory=False)
+    _inject_paths(algo_dc, "1-ff00:0:110", "1-ff00:0:120", paths_dc)
+    mc_dc = MetricsCollector()
+    app_dc = Application(
+        env, "dbl", topo.get_host("1-ff00:0:110,10.0.1.1"), topo.get_host("1-ff00:0:120,10.0.2.1"),
+        algo_dc, {"name": "dbl", "num_packets": 4000, "start_time_ms": 0, "transport_mode": "cc"},
+        {"latencies": [], "packet_loss": 0}, metrics_collector=mc_dc, strict_causal=True,
+        rwnd_packets=512, reverse_path_policy="cleanest",
+    )
+    env.process(app_dc.run())
+
+    def _double_cut():
+        yield env.timeout(600.0)
+        topo.get_node("1-ff00:0:110-br-1").ports["1-ff00:0:111-br-1"].up = False
+        yield env.timeout(1200.0)
+        topo.get_node("1-ff00:0:110-br-1").ports["1-ff00:0:112-br-1"].up = False
+
+    env.process(_double_cut())
+    _quiet_run(env, until=10000)
+    m_dc = _flow_m(mc_dc, "dbl")
+    os.remove(tp_dc)
+    completed_dc = m_dc["fct_ms"] is not None
+
+    # R5b: Incremental Deployment Sweep (0%, 25%, 50%, 75%, 100% SAPEX-NG among 8 flows on 3x40 Mbps trunks)
+    tp_inc = _make_skew_topo(bw_fast=40, bw_slow=40, d_fast=18, d_mid=24, d_slow=30)
+    tp_inc["1-ff00:0:110"]["hosts"] = {f"h{i}": {"addr": f"10.0.1.{i+1}"} for i in range(8)}
+    tp_inc["1-ff00:0:120"]["hosts"] = {f"h{i}": {"addr": f"10.0.2.{i+1}"} for i in range(8)}
+    tp_inc_path = _write_temp_topo(tp_inc)
+    inc_gps = {}
+    for n_ng in (0, 2, 4, 6, 8):
+        random.seed(86)
+        env = simpy.Environment()
+        topo = Topology(env, tp_inc_path)
+        mc = MetricsCollector()
+        for i in range(8):
+            if i < n_ng:
+                al = SAPEXNGAlgorithm(topo, seed=860 + i)
+                rp = "cleanest"
+            else:
+                al = LowestLatencyCubicAlgorithm(topo)
+                rp = "symmetric"
+            _inject_paths(al, "1-ff00:0:110", "1-ff00:0:120", paths_dc)
+            ap = Application(
+                env, f"f{i}", topo.get_host(f"1-ff00:0:110,10.0.1.{i+1}"), topo.get_host(f"1-ff00:0:120,10.0.2.{i+1}"),
+                al, {"name": f"f{i}", "num_packets": 2000, "start_time_ms": i * 25, "transport_mode": "cc"},
+                {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+                rwnd_packets=512, reverse_path_policy=rp,
+            )
+            env.process(ap.run())
+        _quiet_run(env, until=12000)
+        tot_gp = sum(_flow_m(mc, f"f{i}")["goodput_mbps"] for i in range(8))
+        inc_gps[int(100 * n_ng / 8)] = round(tot_gp, 2)
+    os.remove(tp_inc_path)
+
+    pass_5a = completed_dc and (m_dc["goodput_mbps"] >= 18.0)
+    base_0 = inc_gps[0]
+    pass_5b = all(gp >= 0.95 * base_0 for gp in inc_gps.values()) and (inc_gps[100] >= 1.5 * base_0)
+    print(f"  R5a Double 0%-SCMP Cut: completed={completed_dc}, gp={m_dc['goodput_mbps']:.2f}M (FCT={m_dc['fct_eff']:.0f}ms) -> {'PASS' if pass_5a else 'FAIL'}")
+    print(f"  R5b Inc. Deploy Mix   : {inc_gps} Mbps -> {'PASS' if pass_5b else 'FAIL'}")
+    return pass_5a and pass_5b
+
+
 def main():
     t0 = time.time()
     results = {
@@ -870,6 +1170,10 @@ def main():
         "I4_ZeroTrustExpiry": run_i4_zero_trust_and_expiry(),
         "I5_RevDropsAQMBBR": run_i5_rev_drops_and_bbr(),
         "V2_WirelessCoDelCBR": run_v2_stress_checks(),
+        "R1R2_ShallowAndBursty": run_r1_r2_shallow_and_bursty(),
+        "R3_MidFlowRegimeShift": run_r3_regime_shift(),
+        "R4_Extreme10xRTT": run_r4_extreme_10x_rtt(),
+        "R5_DoubleCutIncDeploy": run_r5_double_cut_and_inc_deploy(),
     }
     print("\n================ SAPEX-NG INVARIANT SCORECARD ================")
     for k, ok in results.items():

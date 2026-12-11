@@ -197,10 +197,10 @@ def test_delay_confirmed_loss_disambiguation_and_composite_sbd():
         "bw_max_win": [], "bw_max_b_ms": 5000.0, "last_loss_red_ms": -1e9, "capped": False,
     }
 
-    # Case 1: Random wireless drop with empty queue (q_ms < 3.5 ms) -> gentle beta=0.94, w_max preserved!
+    # Case 1: Random wireless drop with empty queue (q_ms < 1.8 ms) -> gentle beta=0.98, w_max preserved!
     algo.update_path_feedback(list(p), 40.0, is_loss=True, host="h1", tx_time_ms=190.0)
     ce = fstate["cc_state"][p]
-    assert ce["cwnd"] == pytest.approx(94.0, abs=0.5)
+    assert ce["cwnd"] == pytest.approx(98.0, abs=0.5)
     assert ce["w_max"] == pytest.approx(100.0, abs=0.5)
     # Composite SBD must have appended the 35.0 loss impulse to lockin_samples!
     assert g.lockin_samples[p][-1][1] == pytest.approx(35.0)
@@ -252,6 +252,58 @@ def test_equalized_cbr_reorder_depth_reduction():
     os.remove(tp)
     assert m_eq["loss_rate_percent"] <= 0.2
     assert m_eq["reorder_depth_p95"] <= 0.5 * m_def["reorder_depth_p95"]
+
+
+def test_stratified_candidate_filter_and_shallow_buffer_guard():
+    """Verify 2,000-path stratified pre-filter preserves buried corridors & shallow-buffer guard uses beta=0.70."""
+    env = simpy.Environment()
+    tp = _write_temp_topo(_make_skew_topo(bw_fast=40, bw_slow=40, d_fast=20, d_mid=22, d_slow=24))
+    topo = Topology(env, tp)
+    algo = SAPEXNGAlgorithm(topo, seed=99)
+
+    # 1. Stratified pre-filter across 2,000 paths preserves buried (ingress, egress) corridor at index 1999!
+    paths_2000 = [
+        ["1-ff00:0:101-br-1", "1-ff00:0:110-br-1", f"1-ff00:0:{200+i}-br-1", "1-ff00:0:201-br-1"]
+        for i in range(1999)
+    ]
+    buried_gem = ["1-ff00:0:101-br-1", "1-ff00:0:113-br-1", "1-ff00:0:143-br-1", "1-ff00:0:201-br-1"]
+    paths_2000.append(buried_gem)
+    algo.path_store[("1-ff00:0:101", "1-ff00:0:201")] = paths_2000
+    filtered = algo._get_candidates("1-ff00:0:101", "1-ff00:0:201")
+    assert len(filtered) == algo.candidate_cap
+    assert tuple(buried_gem) in filtered
+
+    # 2. Shallow-buffer guard: recent_max_q >= 2.0 ms + non-growing delivery rate -> standard RFC 8312 beta=0.70!
+    pt = tuple(_skew_paths()[0])
+    host_id = "1-ff00:0:110,10.0.1.1"
+    g = algo.get_host_graph(host_id)
+    for i in range(18):
+        env._now = 100.0 + i * 2.0
+        # Simulate shallow 15-pkt drop-tail filling to ~2.4 ms right before drop
+        q_val = 0.0 if i < 12 else 2.4
+        g.observe_path_feedback(
+            pt, env.now, is_loss=False, rtt_ms=40.0 + q_val, rel_owd_ms=20.0 + q_val,
+            packet_size=1500, tx_time_ms=env.now - 30.0,
+        )
+    fkey = (host_id, "test_shallow")
+    fstate = algo._get_flow_state(fkey)
+    fstate["weights"] = {pt: 1.0}
+    fstate["cc_state"][pt] = {
+        "cwnd": 100.0, "ssthresh": 200.0, "w_max": 100.0, "w_max_saved": 100.0,
+        "cubic_k": 0.0, "cubic_origin": 100.0, "cubic_epoch_ms": None, "w_tcp": 100.0,
+        "in_css": False, "css_rounds": 0, "css_baseline_min_rtt": float("inf"),
+        "round_start_ms": -1e9, "curr_round_min_rtt": float("inf"), "last_round_min_rtt": float("inf"),
+        "rtt_sample_cnt": 0, "consec_q_acks": 0, "rate_b_ms": 3750.0,
+        "bw_max_win": [], "bw_max_b_ms": 3750.0, "last_loss_red_ms": -1e9,
+        "last_rand_loss_bw_bms": 3750.0, "last_rand_loss_ms": 110.0,
+        "consec_rand_loss_rounds": 0, "capped": False,
+    }
+    env._now = 160.0
+    algo.update_path_feedback(pt, 22.4, is_loss=True, packet_size=1500, host=host_id, tx_time_ms=140.0)
+    # Must recognize shallow-buffer ceiling (recent_max_q >= 2.0 & flat rate) -> beta=0.70!
+    assert abs(fstate["cc_state"][pt]["cwnd"] - 70.0) < 0.5
+    assert abs(fstate["cc_state"][pt]["ssthresh"] - 70.0) < 0.5
+    os.remove(tp)
 
 
 def test_redteam_invariants_i1_i4_i5():

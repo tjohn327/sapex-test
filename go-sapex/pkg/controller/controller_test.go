@@ -188,15 +188,15 @@ func TestDelayConfirmedLossAndBackboneSpliceV2(t *testing.T) {
 		t.Fatalf("expected 1.25x clean-SS pacing (~%.1f B/ms), got %.1f", 1.25*expectedBase, paceClean)
 	}
 
-	// 2. Random wireless drop with empty queue (QMs < 4.5 ms) -> gentle beta=0.94, WMax & SSThresh preserved!
+	// 2. Random wireless drop with empty queue (QMs < 3.8 ms) -> gentle beta=0.98, WMax & SSThresh preserved!
 	ctrl.mu.Lock()
 	ctrl.flows["f1"].ccStates["p1"].Cwnd = 100.0
 	ctrl.flows["f1"].ccStates["p1"].WMax = 100.0
 	ctrl.flows["f1"].ccStates["p1"].SSThresh = 200.0
 	ctrl.mu.Unlock()
 	cwndAfterRand, _ := ctrl.OnDataLoss("f1", p, 220, 200, true, 40)
-	if math.Abs(cwndAfterRand-94.0) > 0.5 {
-		t.Fatalf("expected delay-confirmed random loss cwnd ~94.0, got %.2f", cwndAfterRand)
+	if math.Abs(cwndAfterRand-98.0) > 0.5 {
+		t.Fatalf("expected delay-confirmed random loss cwnd ~98.0, got %.2f", cwndAfterRand)
 	}
 	ctrl.mu.Lock()
 	ssAfterRand := ctrl.flows["f1"].ccStates["p1"].SSThresh
@@ -257,6 +257,98 @@ func TestDelayConfirmedLossAndBackboneSpliceV2(t *testing.T) {
 	}
 	if !foundGemB {
 		t.Fatalf("expected Backbone-Anchored Splice Priority 1 to probe fully-proven disjoint gemB immediately, got %d probes", len(tr.Probes))
+	}
+}
+
+func TestHardenedStratifiedFilterRwndSatAndShallowBurstGuard(t *testing.T) {
+	now := time.Now()
+
+	// 1. Hierarchical 2,000-path stratified pre-filter MUST preserve a buried alternate-ingress gem at index 1999!
+	gStrat := graph.NewHostInterfaceGraph("host-strat", 31)
+	cfg := DefaultConfig()
+	cfg.CandidateCap = 512
+	ctrl := NewController(gStrat, cfg)
+	cands2000 := make([]*graph.PathDescriptor, 0, 2000)
+	for i := 0; i < 1999; i++ {
+		mid := fmt.Sprintf("M%d", i)
+		cands2000 = append(cands2000, graph.NewPathDescriptor(
+			fmt.Sprintf("p-%d", i),
+			[]graph.DirEdge{{From: "S#1", To: "A0#1"}, {From: "A0#2", To: mid + "#1"}, {From: mid + "#2", To: "D#1"}},
+			[]string{"A0", mid}, 1400, now.Add(time.Minute), 20, 0, nil,
+		))
+	}
+	buriedGem := graph.NewPathDescriptor(
+		"buried-gem",
+		[]graph.DirEdge{{From: "S#4", To: "A3#1"}, {From: "A3#2", To: "D#4"}},
+		[]string{"A3"}, 1400, now.Add(time.Minute), 30, 0, nil,
+	)
+	cands2000 = append(cands2000, buriedGem)
+	ctrl.mu.Lock()
+	filtered := ctrl.stratifyCandidatesLocked(cands2000)
+	ctrl.mu.Unlock()
+	if len(filtered) != 512 {
+		t.Fatalf("expected stratified cap=512, got %d", len(filtered))
+	}
+	foundBuried := false
+	for _, p := range filtered {
+		if p.ID == "buried-gem" {
+			foundBuried = true
+			break
+		}
+	}
+	if !foundBuried {
+		t.Fatalf("expected hierarchical ingress-first stratification to preserve buried-gem at index 1999")
+	}
+
+	// 2. Unified Physical Receive-Window Saturation Gate (homogeneous high-BDP paths at tight rwnd=256 vs wide rwnd=1024):
+	// Two equal-RTT 118ms, 55 Mbps paths (BDP=580 pkts EACH!):
+	//   - At rwnd=256: BDP_fast(580) > 0.85*256(217) -> MUST block redundant 2nd path (K=1)!
+	//   - At rwnd=1024: BDP_fast(580) <= 0.85*1024(870) -> MUST admit BOTH paths (K=2)!
+	gSat := graph.NewHostInterfaceGraph("host-sat", 32)
+	cfgSat := DefaultConfig()
+	cfgSat.KMax = 3
+	cfgSat.Intent = IntentBulk
+	ctrlSat := NewController(gSat, cfgSat)
+	g1 := graph.NewPathDescriptor("gem1", []graph.DirEdge{{From: "S#3", To: "A2#1"}, {From: "A2#2", To: "D#3"}}, []string{"A2"}, 1400, now.Add(time.Minute), 59, 0, nil)
+	g2 := graph.NewPathDescriptor("gem2", []graph.DirEdge{{From: "S#4", To: "A3#1"}, {From: "A3#2", To: "D#4"}}, []string{"A3"}, 1400, now.Add(time.Minute), 59, 0, nil)
+	for i := 0; i < 10; i++ {
+		gSat.ObservePathFeedback(graph.Feedback{Desc: g1, NowMs: 100 + float64(i)*10, HasRTT: true, RTTMs: 118, HasRelOWD: true, RelOWDMs: 59, PairBWMbps: 55.0})
+		gSat.ObservePathFeedback(graph.Feedback{Desc: g2, NowMs: 100 + float64(i)*10, HasRTT: true, RTTMs: 118, HasRelOWD: true, RelOWDMs: 59, PairBWMbps: 55.0})
+	}
+	resTightSat := ctrlSat.Tick(FlowContext{FlowID: "sat-tight", TransportMode: "cc", RemainingPackets: 4000, RwndPackets: 256}, []*graph.PathDescriptor{g1, g2}, now, 250)
+	if len(resTightSat.Admitted) != 1 {
+		t.Fatalf("expected unified rwnd saturation gate to hold K=1 at rwnd=256 when 1 path BDP=580, got K=%d", len(resTightSat.Admitted))
+	}
+	resWideSat := ctrlSat.Tick(FlowContext{FlowID: "sat-wide", TransportMode: "cc", RemainingPackets: 4000, RwndPackets: 1024}, []*graph.PathDescriptor{g1, g2}, now, 250)
+	if len(resWideSat.Admitted) != 2 {
+		t.Fatalf("expected unified rwnd saturation gate to admit K=2 at rwnd=1024 (580<=870), got K=%d", len(resWideSat.Admitted))
+	}
+
+	// 3. Retroactive Shallow-Buffer Burst Upgrade:
+	// 3 drops in the same recovery epoch at QMs=1.4ms MUST retroactively upgrade beta from 0.94 -> 0.70!
+	gSh := graph.NewHostInterfaceGraph("host-sh", 33)
+	ctrlSh := NewController(gSh, cfgSat)
+	for i := 0; i < 16; i++ {
+		q := 0.0
+		if i >= 10 {
+			q = 1.4
+		}
+		gSh.ObservePathFeedback(graph.Feedback{Desc: g1, NowMs: 100 + float64(i)*2, HasRTT: true, RTTMs: 40 + q, HasRelOWD: true, RelOWDMs: 20 + q, PacketSize: 1400, HasTxTime: true, TxTimeMs: 70 + float64(i)*2})
+	}
+	_ = ctrlSh.Tick(FlowContext{FlowID: "sh", TransportMode: "cc", RemainingPackets: 4000}, []*graph.PathDescriptor{g1}, now, 150)
+	ctrlSh.mu.Lock()
+	ctrlSh.flows["sh"].ccStates["gem1"].Cwnd = 100.0
+	ctrlSh.flows["sh"].ccStates["gem1"].WMax = 100.0
+	ctrlSh.flows["sh"].ccStates["gem1"].SSThresh = 200.0
+	ctrlSh.mu.Unlock()
+	c1, _ := ctrlSh.OnDataLoss("sh", g1, 160, 140, true, 40)
+	if math.Abs(c1-98.0) > 0.5 {
+		t.Fatalf("expected drop #1 at q=1.4ms to tentatively apply 0.98 (~98.0), got %.2f", c1)
+	}
+	_, _ = ctrlSh.OnDataLoss("sh", g1, 162, 142, true, 40)
+	c3, _ := ctrlSh.OnDataLoss("sh", g1, 164, 144, true, 40)
+	if math.Abs(c3-70.0) > 1.0 {
+		t.Fatalf("expected drop #3 in same epoch at q>=1.0ms to retroactively upgrade to RFC 8312 0.70 (~70.0), got %.2f", c3)
 	}
 }
 

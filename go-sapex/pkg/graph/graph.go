@@ -162,13 +162,16 @@ type PathStats struct {
 	RTTVarMs       float64
 	HasMinRelOWD   bool
 	MinRelOWDMs    float64
-	QMs            float64
-	RevQMs         float64
-	LossEWMA       float64
-	ECNEWMA        float64
-	LastAckECN     bool
-	BWMbps         float64
-	BWMeasured     bool
+	QMs             float64
+	RecentMaxQMs    float64
+	RevQMs          float64
+	LossEWMA        float64
+	ECNEWMA         float64
+	LastAckECN      bool
+	BWMbps          float64
+	PeakBWMbps      float64
+	CollapseSinceMs float64
+	BWMeasured      bool
 	Obs            float64
 	LastTsMs       float64
 	LastAckMs      float64
@@ -285,8 +288,10 @@ type HostInterfaceGraph struct {
 	BWObsLog        []BWObsEntry
 	EdgeUpperBW     map[DirEdge]EdgeUpperBound
 	EdgeNarrowProb  map[DirEdge]float64
-	HostBestBWMbps  float64
-	HasProvenHiEdge bool
+	HostBestBWMbps     float64
+	HasProvenHiEdge    bool
+	HasUniversalBridge bool
+	RegimeShiftUntilMs float64
 
 	SBLEdges      map[UndirEdge]float64
 	LatentPairs   map[PairKey]*LatentEntry
@@ -314,8 +319,9 @@ type HostInterfaceGraph struct {
 // NewHostInterfaceGraph creates a new host-wide shared interface belief graph.
 func NewHostInterfaceGraph(hostID string, seed int64) *HostInterfaceGraph {
 	return &HostInterfaceGraph{
-		HostID:            hostID,
-		RNG:               rand.New(rand.NewSource(seed)),
+		HostID:             hostID,
+		RNG:                rand.New(rand.NewSource(seed)),
+		RegimeShiftUntilMs: -1e9,
 		EdgeBeliefs:       make(map[DirEdge]*EdgeBelief, 128),
 		EdgeToID:          make(map[DirEdge]int, 128),
 		EdgeDirArr:        make([]DirEdge, 0, 128),
@@ -410,14 +416,27 @@ func (g *HostInterfaceGraph) PrepareEdgeTickCacheLocked(nowMs float64) {
 	if len(g.EdgeTick) < len(g.EdgeArr) {
 		g.EdgeTick = make([]EdgeTickCache, len(g.EdgeArr))
 	}
-	hostBest := 0.0
+	// Robust host capacity reference: use capped 2nd-highest verified BW (or max if <=1 path)
+	// so a single compressed dispersion outlier (e.g. 110 Mbps kernel softirq coalescing)
+	// NEVER pushes hiThresh above real 55 Mbps fiber corridors or falsely bans valid edges!
+	best1, best2 := 0.0, 0.0
 	for _, ps := range g.PathStats {
-		if ps.BWMeasured && ps.BWMbps > hostBest {
-			hostBest = ps.BWMbps
+		if ps.BWMeasured {
+			if ps.BWMbps > best1 {
+				best2 = best1
+				best1 = ps.BWMbps
+			} else if ps.BWMbps > best2 {
+				best2 = ps.BWMbps
+			}
 		}
 	}
-	g.HostBestBWMbps = hostBest
-	hiThresh := math.Max(25.0, 0.55*hostBest)
+	robustBest := math.Min(best1, 70.0)
+	if best2 >= 25.0 {
+		robustBest = math.Min(best2, 100.0)
+	}
+	g.HostBestBWMbps = robustBest
+	hiThresh := math.Max(24.0, math.Min(35.0, 0.50*robustBest))
+	elimThresh := math.Min(20.0, 0.40*math.Max(25.0, robustBest))
 	hasHi := false
 
 	for i, ee := range g.EdgeArr {
@@ -441,12 +460,12 @@ func (g *HostInterfaceGraph) PrepareEdgeTickCacheLocked(nowMs float64) {
 		tc.NarrowProb = ee.NarrowProb
 		tc.RecentlyProbed = ee.LastProbeMs > -1e8 && (nowMs-ee.LastProbeMs) < 350.0
 		tc.EdgeNov = 30.0 / (float64(ee.ProbeCnt) + 1.0)
-		if hostBest >= 25.0 {
+		if robustBest >= 24.0 {
 			if ee.BWLowerMbps >= hiThresh {
 				tc.IsProvenHi = true
 				hasHi = true
 			}
-			if ee.UpperBWMbps > 0 && (nowMs-ee.UpperBWTsMs) <= 12000.0 && ee.UpperBWMbps < hiThresh {
+			if ee.UpperBWMbps > 0 && (nowMs-ee.UpperBWTsMs) <= 12000.0 && ee.UpperBWMbps < elimThresh {
 				tc.IsProvenNarrow = true
 			}
 		}
@@ -562,8 +581,9 @@ func (g *HostInterfaceGraph) EnsurePathLocked(pid string, priorD0 float64) *Path
 			MinRTTMs:    2.0 * d0,
 			SRTTMs:      2.0 * d0,
 			RTTVarMs:    0.25 * d0,
-			BWMbps:      40.0,
-			LastTsMs:    -1e9,
+			BWMbps:          40.0,
+			CollapseSinceMs: -1e9,
+			LastTsMs:        -1e9,
 			LastAckMs:   -1e9,
 			LastLossMs:  -1e9,
 			LastProbeMs: -1e9,
@@ -712,13 +732,26 @@ func (g *HostInterfaceGraph) RunBottleneckEliminationLocked(nowMs float64) {
 		g.BWObsLog = append(g.BWObsLog[:0], g.BWObsLog[drop:]...)
 	}
 
-	hostBest := 25.0
+	best1, best2 := 25.0, 0.0
 	for _, ps := range g.PathStats {
-		if ps.BWMeasured && ps.BWMbps > hostBest {
-			hostBest = ps.BWMbps
+		if ps.BWMeasured {
+			if ps.BWMbps > best1 {
+				best2 = best1
+				best1 = ps.BWMbps
+			} else if ps.BWMbps > best2 {
+				best2 = ps.BWMbps
+			}
 		}
 	}
-	hiThresh := math.Max(22.0, 0.50*hostBest)
+	hostBest := best1
+	if best2 > 25.0 {
+		hostBest = best2
+	}
+	if hostBest > 100.0 {
+		hostBest = 100.0
+	}
+	hiThresh := math.Max(22.0, math.Min(35.0, 0.50*hostBest))
+	elimThresh := math.Min(20.0, 0.40*hostBest)
 
 	for e, ub := range g.EdgeUpperBW {
 		if (nowMs - ub.TsMs) > 12000.0 {
@@ -732,7 +765,7 @@ func (g *HostInterfaceGraph) RunBottleneckEliminationLocked(nowMs float64) {
 	suspects := make([]DirEdge, 0, 16)
 	for pass := 0; pass < 2; pass++ {
 		for _, obs := range g.BWObsLog {
-			if obs.PBW >= hiThresh {
+			if obs.PBW >= elimThresh {
 				continue
 			}
 			suspects = suspects[:0]
@@ -889,6 +922,11 @@ func (g *HostInterfaceGraph) ObservePathFeedbackLocked(fb Feedback) {
 		qSample = math.Max(0.0, ent.SRTTMs-ent.MinRTTMs)
 		ent.QMs = 0.75*(ent.QMs*decay) + 0.25*qSample
 	}
+	qPeakDec := 1.0
+	if dt > 0 {
+		qPeakDec = math.Exp(-dt / 60.0)
+	}
+	ent.RecentMaxQMs = math.Max(ent.RecentMaxQMs*qPeakDec, qSample)
 
 	// Dovrolis (2001) uncompressed packet-pair filter:
 	// Reject compressed pairs (qSample >= 4.0 ms) so downstream queuing never falsely
@@ -961,6 +999,59 @@ func (g *HostInterfaceGraph) ObservePathFeedbackLocked(fb Feedback) {
 					// never let competing cross-traffic (e.g. CUBIC/BBR on a shared bridge)
 					// poison a Dovrolis-verified 55 Mbps corridor down to its fair-share rate!
 					ent.BWMbps = 0.85*ent.BWMbps + 0.15*instMbps
+				}
+				if ent.BWMeasured {
+					if ent.BWMbps > ent.PeakBWMbps {
+						ent.PeakBWMbps = ent.BWMbps
+					}
+					// Active Trunk Collapse Detection (mid-flow regime shift):
+					// Only trigger when disjoint non-bridge corridors exist (!g.HasUniversalBridge) AND a
+					// previously >=25 Mbps trunk collapses below min(11 Mbps, 0.32*Peak) for >=350 ms!
+					if !g.HasUniversalBridge && ent.PeakBWMbps >= 25.0 && instMbps < math.Min(11.0, 0.32*ent.PeakBWMbps) && (ent.QMs > 18.0 || ent.LossEWMA > 0.025) {
+						if ent.CollapseSinceMs < -1e8 {
+							ent.CollapseSinceMs = fb.NowMs
+						}
+						if (fb.NowMs - ent.CollapseSinceMs) >= 350.0 {
+							ent.BWMbps = 0.85*ent.BWMbps + 0.15*instMbps
+							if fb.NowMs > g.RegimeShiftUntilMs-1000.0 {
+								g.RegimeShiftUntilMs = fb.NowMs + 3500.0
+								for ek, ub := range g.EdgeUpperBW {
+									if (fb.NowMs - ub.TsMs) > 1200.0 {
+										delete(g.EdgeUpperBW, ek)
+										if eeU, ok := g.EdgeBeliefs[ek]; ok {
+											eeU.UpperBWMbps = 0.0
+											eeU.UpperBWTsMs = 0.0
+											eeU.NarrowProb = 0.0
+										}
+									}
+								}
+								// Reset stale IO water-level counts & edge probe counts so Phase-1
+								// fresh sweep explores previously-narrow corridors (e.g. 110->140) immediately!
+								for k := range g.IOProbeCnt {
+									g.IOProbeCnt[k] = 0
+								}
+								for i := range g.IOArr {
+									g.IOArr[i] = 0
+								}
+								for _, eeR := range g.EdgeArr {
+									if eeR.ProbeCnt > 0 {
+										eeR.ProbeCnt = 0
+									}
+									eeR.NarrowHits = 0.0
+								}
+								dropB := 0
+								for dropB < len(g.BWObsLog) && (fb.NowMs-g.BWObsLog[dropB].TsMs) > 1200.0 {
+									dropB++
+								}
+								if dropB > 0 {
+									g.BWObsLog = append(g.BWObsLog[:0], g.BWObsLog[dropB:]...)
+								}
+								g.EdgeNarrowProb = make(map[DirEdge]float64, 32)
+							}
+						}
+					} else if instMbps >= 0.45*ent.PeakBWMbps {
+						ent.CollapseSinceMs = -1e9
+					}
 				}
 				if ent.BWMeasured && ent.BWMbps >= 25.0 {
 					nf := math.Max(1.0, float64(nEdges))
@@ -1066,10 +1157,10 @@ func (g *HostInterfaceGraph) ObservePathFeedbackLocked(fb Feedback) {
 		}
 		g.BWObsLog = append(g.BWObsLog, BWObsEntry{TsMs: fb.NowMs, DirEdges: desc.DirEdges, PBW: pbw})
 		g.RunBottleneckEliminationLocked(fb.NowMs)
-	} else if !fb.IsShadow && ent.BWMeasured && ent.Obs >= 30.0 && ent.BWMbps < 16.0 && (ent.QMs > 20.0 || ent.LossEWMA > 0.02) {
+	} else if !fb.IsShadow && ent.BWMeasured && ent.Obs >= 20.0 && ent.BWMbps < math.Max(16.0, 0.42*ent.PeakBWMbps) && (ent.QMs > 18.0 || ent.LossEWMA > 0.025) {
 		for _, pr := range pre {
-			if pr.ee.BWLowerMbps > 20.0 {
-				pr.ee.BWLowerMbps = 0.90*pr.ee.BWLowerMbps + 0.10*ent.BWMbps
+			if pr.ee.BWLowerMbps > 18.0 {
+				pr.ee.BWLowerMbps = 0.85*pr.ee.BWLowerMbps + 0.15*ent.BWMbps
 			}
 		}
 	}

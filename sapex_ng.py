@@ -197,6 +197,8 @@ class HostInterfaceGraph:
         self.bw_obs_log = deque(maxlen=96)  # (ts_ms, dir_edges, pbw_mbps)
         self.edge_upper_bw = {}             # dir_edge -> (ub_mbps, ts_ms)
         self.edge_narrow_prob = {}          # dir_edge -> float in [0, 1]
+        self.has_universal_bridge = False
+        self.regime_shift_until_ms = -1e9   # re-arms rapid probing on mid-flow trunk collapse
 
     def _edge_entry(self, edge):
         ent = self.edge_beliefs.get(edge)
@@ -214,6 +216,7 @@ class HostInterfaceGraph:
                 "obs": 0.0,
                 "last_ts": -1e9,
                 "last_acked_ms": -1e9,
+                "last_probe_ms": -1e9,
             }
             self.edge_beliefs[edge] = ent
         return ent
@@ -230,10 +233,13 @@ class HostInterfaceGraph:
                 "min_rel_owd_ms": None,
                 "rel_owd_ms": d0,
                 "q_ms": 0.0,
+                "recent_max_q_ms": 0.0,
                 "rev_q_ms": 0.0,
                 "loss_ewma": 0.0,
                 "ecn_ewma": 0.0,
                 "bw_mbps": 40.0,
+                "peak_bw_mbps": 0.0,
+                "collapse_since_ms": -1e9,
                 "bw_measured": False,
                 "obs": 0,
                 "last_ack_ms": -1e9,
@@ -323,11 +329,12 @@ class HostInterfaceGraph:
         """
         while self.bw_obs_log and (now_ms - self.bw_obs_log[0][0]) > 15000.0:
             self.bw_obs_log.popleft()
-        host_best_bw = max(
-            (ps["bw_mbps"] for ps in self.path_stats.values() if ps["bw_measured"]),
-            default=25.0,
-        )
-        hi_thresh = max(22.0, 0.50 * host_best_bw)
+        bws = sorted((ps["bw_mbps"] for ps in self.path_stats.values() if ps["bw_measured"]), reverse=True)
+        best1 = bws[0] if bws else 25.0
+        best2 = bws[1] if len(bws) >= 2 else 0.0
+        robust_best = min(100.0, best2 if best2 >= 25.0 else min(best1, 70.0))
+        hi_thresh = max(22.0, min(35.0, 0.50 * robust_best))
+        elim_thresh = min(20.0, 0.40 * max(25.0, robust_best))
 
         for e, (ub, ts) in list(self.edge_upper_bw.items()):
             if (now_ms - ts) > 12000.0:
@@ -340,7 +347,7 @@ class HostInterfaceGraph:
         new_narrow = {}
         for _ in range(2):
             for _, edges, pbw in self.bw_obs_log:
-                if pbw >= hi_thresh:
+                if pbw >= elim_thresh:
                     continue
                 suspects = []
                 explained = False
@@ -448,14 +455,20 @@ class HostInterfaceGraph:
             else:
                 ent["rel_owd_ms"] = 0.75 * ent["rel_owd_ms"] + 0.25 * ro
             q_sample = max(0.0, ro - ent["min_rel_owd_ms"])
+            ent["last_q_sample_ms"] = q_sample
             ent["q_ms"] = 0.75 * (ent["q_ms"] * decay) + 0.25 * q_sample
+            q_peak_dec = math.exp(-dt / 60.0) if dt > 0.0 else 1.0
+            ent["recent_max_q_ms"] = max(ent.get("recent_max_q_ms", 0.0) * q_peak_dec, q_sample)
             # Clock-skew-free reverse-path queuing (valid while using symmetric return on this path!)
             if rtt_ms is not None and now_ms >= self.rev_bad_until.get(p_tuple, 0.0):
                 rev_q_sample = max(0.0, (float(rtt_ms) - ent["min_rtt_ms"]) - q_sample)
                 ent["rev_q_ms"] = 0.70 * (ent["rev_q_ms"] * decay) + 0.30 * rev_q_sample
         else:
             q_sample = max(0.0, ent["srtt_ms"] - ent["min_rtt_ms"])
+            ent["last_q_sample_ms"] = q_sample
             ent["q_ms"] = 0.75 * (ent["q_ms"] * decay) + 0.25 * q_sample
+            q_peak_dec = math.exp(-dt / 60.0) if dt > 0.0 else 1.0
+            ent["recent_max_q_ms"] = max(ent.get("recent_max_q_ms", 0.0) * q_peak_dec, q_sample)
 
         # Packet-pair dispersion bandwidth measurement (Dovrolis 2001):
         # Reject compressed packet pairs (q_sample >= 4.0 ms) so queuing at a downstream
@@ -588,15 +601,33 @@ class HostInterfaceGraph:
             elif (
                 not is_shadow
                 and ent["bw_measured"]
-                and ent["obs"] >= 30
-                and ent["bw_mbps"] < 16.0
-                and (ent["q_ms"] > 20.0 or ent["loss_ewma"] > 0.02)
+                and ent["obs"] >= 20
+                and ent["bw_mbps"] < max(16.0, 0.42 * ent.get("peak_bw_mbps", 0.0))
+                and (ent["q_ms"] > 15.0 or ent["loss_ewma"] > 0.02)
             ):
-                # Only decay bw_lower_mbps when active data delivery genuinely collapses under congestion
+                # Active Trunk Collapse Detection (mid-flow regime shift):
+                # Decay stale edge lower bounds, expire old narrow-edge proofs (>1.5s), and
+                # re-arm rapid shadow probing so newly uncorked disjoint corridors are discovered!
+                if ent.get("collapse_since_ms", -1e9) < -1e8:
+                    ent["collapse_since_ms"] = now_ms
                 for e in edges:
                     ee = self._edge_entry(e)
-                    if ee["bw_lower_mbps"] > 20.0:
-                        ee["bw_lower_mbps"] = 0.90 * ee["bw_lower_mbps"] + 0.10 * ent["bw_mbps"]
+                    if ee["bw_lower_mbps"] > 18.0:
+                        ee["bw_lower_mbps"] = 0.85 * ee["bw_lower_mbps"] + 0.15 * ent["bw_mbps"]
+                if (not self.has_universal_bridge) and ent.get("peak_bw_mbps", 0.0) >= 25.0 and (now_ms - ent["collapse_since_ms"]) >= 300.0:
+                    if now_ms > self.regime_shift_until_ms - 1000.0:
+                        self.regime_shift_until_ms = now_ms + 3000.0
+                        for ek, (_, ts_ub) in list(self.edge_upper_bw.items()):
+                            if (now_ms - ts_ub) > 1500.0:
+                                del self.edge_upper_bw[ek]
+                        self.edge_narrow_prob.clear()
+                        while self.bw_obs_log and (now_ms - self.bw_obs_log[0][0]) > 1500.0:
+                            self.bw_obs_log.popleft()
+            elif not is_shadow and ent["bw_measured"]:
+                if ent["bw_mbps"] > ent.get("peak_bw_mbps", 0.0):
+                    ent["peak_bw_mbps"] = ent["bw_mbps"]
+                if ent["bw_mbps"] >= 0.55 * ent.get("peak_bw_mbps", 0.0):
+                    ent["collapse_since_ms"] = -1e9
 
         # Update transit-AS beliefs lightly
         for a in transit_ases:
@@ -852,7 +883,59 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
         raw = self.path_store.get((src_as, dst_as), [])
         if not raw:
             return []
-        return [tuple(p) for p in raw[: self.candidate_cap]]
+        if len(raw) <= self.candidate_cap:
+            return [tuple(p) for p in raw]
+        # Two-level hierarchical (ingress -> egress) round-robin pre-filter so a high-fanout
+        # ingress NEVER starves buried alternate-ingress corridors beyond candidate_cap!
+        cache_key = (src_as, dst_as, len(raw), tuple(raw[0]), tuple(raw[-1]))
+        if not hasattr(self, "_cand_strat_cache"):
+            self._cand_strat_cache = {}
+        cached = self._cand_strat_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        by_in = {}
+        for p in raw:
+            pt = tuple(p)
+            de = get_path_topo(pt)[0]
+            e_in = de[0] if de else None
+            e_out = de[-1] if de else None
+            by_in.setdefault(e_in, {}).setdefault(e_out, []).append(pt)
+        # Flatten each ingress into an egress-round-robin stream sorted by hop count
+        in_streams = {}
+        for e_in, out_map in by_in.items():
+            for e_out in out_map:
+                out_map[e_out].sort(key=len)
+            okeys = sorted(out_map.keys())
+            stream = []
+            oi = 0
+            while True:
+                added = False
+                for ok in okeys:
+                    arr = out_map[ok]
+                    if oi < len(arr):
+                        stream.append(arr[oi])
+                        added = True
+                if not added:
+                    break
+                oi += 1
+            in_streams[e_in] = stream
+        ikeys = sorted(in_streams.keys())
+        out = []
+        idx = 0
+        while len(out) < self.candidate_cap:
+            added = False
+            for ik in ikeys:
+                arr = in_streams[ik]
+                if idx < len(arr):
+                    out.append(arr[idx])
+                    added = True
+                    if len(out) >= self.candidate_cap:
+                        break
+            if not added:
+                break
+            idx += 1
+        self._cand_strat_cache[cache_key] = out
+        return out
 
     def _static_prior_ms(self, p_tuple):
         meta = self.path_meta.get(p_tuple)
@@ -995,19 +1078,21 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                 e_bridge &= set(get_path_topo(p)[1])
                 if not e_bridge:
                     break
+            graph.has_universal_bridge = bool(e_bridge)
             best_meas_bw = max(
                 (graph.path_stats[x[3]]["bw_mbps"] for x in verified_cands if graph.path_stats[x[3]]["bw_measured"]),
                 default=0.0,
             )
+            bw_ref = min(best_meas_bw, 100.0)
             hi_disj = []
             if best_meas_bw >= 25.0:
                 hi_cands = [
                     x for x in verified_cands
-                    if graph.path_stats[x[3]]["bw_measured"] and graph.path_stats[x[3]]["bw_mbps"] >= 0.45 * best_meas_bw
+                    if graph.path_stats[x[3]]["bw_measured"] and graph.path_stats[x[3]]["bw_mbps"] >= 0.45 * bw_ref
                 ]
                 hi_cands.sort(
                     key=lambda x: x[0] - (
-                        65.0 if (x[3] in prev_ws_set and x[3] not in draining and graph.path_stats[x[3]]["loss_ewma"] < 0.02) else 0.0
+                        85.0 if (x[3] in prev_ws_set and x[3] not in draining and graph.path_stats[x[3]]["loss_ewma"] < 0.06) else 0.0
                     )
                 )
                 used_e = set()
@@ -1179,11 +1264,12 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
             return "interactive"
         return "bulk"
 
-    def _path_passes_bdp_rwnd_gate(self, p_backup, p_fast, graph, app_instance):
+    def _path_passes_bdp_rwnd_gate(self, p_backup, p_fast, graph, app_instance, anchor=None):
         """
         Ironclad Do-No-Harm Invariant I1:
         Never open a slower CC path q whose cross-path skew BDP would exhaust W_rx
-        and cause HoL stalls worse than Single-Path!
+        and cause HoL stalls worse than Single-Path, nor add a redundant backup when
+        the verified anchor alone already saturates > 0.85 * W_rx!
         """
         if not self.enable_bdp_rwnd_gate or app_instance is None:
             return True
@@ -1199,23 +1285,39 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
         sf_b = app_instance._subflows.get(p_backup) if hasattr(app_instance, "_subflows") else None
 
         # ZERO-HoL GUARD: Never admit an UNVERIFIED backup into a finite-W_rx CC data plane!
-        # It is probed out-of-band with a 64B shadow probe first (zero HoL impact), then
-        # admitted in 1 RTT iff its measured min_rtt passes the exact BDP HoL law!
         if pe_b is None or not pe_b["verified"]:
             return False
+
+        pkt_bytes = getattr(app_instance, "packet_size_bytes", 1500)
+        fkey = self._get_flow_key(app_instance.source.isd_as, app_instance.destination.isd_as, app_instance)
+        fstate = self._flow_state.get(fkey)
+
+        # Direct Anchor Receive-Window Saturation Guard:
+        if anchor is not None and anchor != p_backup:
+            pe_a = graph.path_stats.get(anchor)
+            sf_a = app_instance._subflows.get(anchor) if hasattr(app_instance, "_subflows") else None
+            ce_a = fstate["cc_state"].get(anchor) if fstate is not None else None
+            bw_a = 0.0
+            if ce_a is not None:
+                bw_a = max(bw_a, ce_a.get("bw_max_b_ms", 0.0))
+            if sf_a is not None and sf_a.total_acked >= 8:
+                bw_a = max(bw_a, sf_a.delivery_rate_bytes_per_ms)
+            if pe_a is not None and pe_a["bw_measured"]:
+                bw_a = max(bw_a, pe_a["bw_mbps"] * 125.0)
+            tau_a = sf_a.min_rtt_ms if (sf_a is not None and sf_a.total_acked > 0) else (pe_a["min_rtt_ms"] if (pe_a and pe_a["verified"]) else 2.0 * self._static_prior_ms(anchor))
+            tau_b0 = sf_b.min_rtt_ms if (sf_b is not None and sf_b.total_acked > 0) else pe_b["min_rtt_ms"]
+            anchor_uncong = pe_a is None or (pe_a["q_ms"] < 15.0 and pe_a["loss_ewma"] < 0.015)
+            anchor_sat_win = ce_a is not None and ce_a["cwnd"] >= 0.70 * float(rwnd)
+            if bw_a > 500.0 and (bw_a / max(pkt_bytes, 1)) * tau_a > 1.20 * float(rwnd) and (anchor_uncong or anchor_sat_win):
+                bw_b0 = (pe_b["bw_mbps"] * 125.0) if pe_b["bw_measured"] else 0.0
+                if not (tau_b0 < 0.85 * tau_a and bw_b0 >= 0.70 * bw_a):
+                    return False
 
         tau_f = sf_f.min_rtt_ms if (sf_f is not None and sf_f.total_acked > 0) else (pe_f["min_rtt_ms"] if (pe_f and pe_f["verified"]) else 2.0 * self._static_prior_ms(p_fast))
         tau_b = sf_b.min_rtt_ms if (sf_b is not None and sf_b.total_acked > 0) else pe_b["min_rtt_ms"]
 
         skew_ms = max(0.0, tau_b - tau_f)
-        if skew_ms <= 5.0:
-            return True  # Near-equal RTT trunks never create skew HoL stalls!
-
-        pkt_bytes = getattr(app_instance, "packet_size_bytes", 1500)
         bw_fast_b_ms = 0.0
-        # Use running peak bottleneck rate (bw_max) so transient post-loss dips never trick the W_rx gate!
-        fkey = self._get_flow_key(app_instance.source.isd_as, app_instance.destination.isd_as, app_instance)
-        fstate = self._flow_state.get(fkey)
         ce_f = fstate["cc_state"].get(p_fast) if fstate is not None else None
         if ce_f is not None:
             bw_fast_b_ms = max(bw_fast_b_ms, ce_f.get("bw_max_b_ms", 0.0))
@@ -1228,23 +1330,35 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
             and (sf_f is None or sf_f.total_acked < 80)
             and (pe_f is None or not pe_f["bw_measured"])
         )
+        true_r_fast_pkts_ms = (bw_fast_b_ms / max(pkt_bytes, 1)) if bw_fast_b_ms > 500.0 else 0.0
         if bw_fast_b_ms > 500.0 and not still_in_ss:
-            r_fast_pkts_ms = max(0.5, bw_fast_b_ms / max(pkt_bytes, 1))
+            r_fast_pkts_ms = max(0.5, true_r_fast_pkts_ms)
         else:
             # Conservative floor (36 Mbps = 3.0 pkts/ms) while fast path is still in Slow Start!
-            r_fast_pkts_ms = max(3.0, bw_fast_b_ms / max(pkt_bytes, 1))
+            r_fast_pkts_ms = max(3.0, true_r_fast_pkts_ms)
         # Also include active fast-path window rate (cwnd / srtt) so smoothed delivery-rate lag
         # during post-SS transitions never underestimates the fast trunk's true rate!
         if sf_f is not None and sf_f.total_acked >= 16:
             win_rate_pkts_ms = min(sf_f.cwnd, float(rwnd)) / max(sf_f.srtt_ms, 5.0)
             r_fast_pkts_ms = max(r_fast_pkts_ms, 0.85 * win_rate_pkts_ms)
+            true_r_fast_pkts_ms = max(true_r_fast_pkts_ms, 0.85 * win_rate_pkts_ms)
 
-        # Exact HoL receive-window law: while a packet travels on slow backup q (for tau_q ms),
-        # the fast path generates r_fast * tau_q packets ahead of rcv_nxt.
-        # If r_fast * tau_q > 0.80 * W_rx (with significant skew > 25 ms), opening q MUST cause HoL stalls!
+        # Unified Physical Receive-Window Bound:
+        #   1) Hetero-RTT skew (> 25 ms): r_fast * tau_b <= 0.80 * W_rx (prevents HoL collapse)
+        #   2) Receive-Window Saturation (any skew): if verified p_fast alone ALREADY exceeds
+        #      0.85 * W_rx (BDP_fast > 0.85 * W_rx) with low loss and tau_b >= 0.90 * tau_f,
+        #      adding a redundant backup CANNOT beat W_rx/tau_f and only injects HoL stalls!
         if skew_ms > 25.0:
-            hol_pkts = r_fast_pkts_ms * tau_b
-            return hol_pkts <= 0.80 * float(rwnd)
+            return (r_fast_pkts_ms * tau_b) <= 0.80 * float(rwnd)
+        fast_uncong = pe_f is None or (pe_f["q_ms"] < 15.0 and pe_f["loss_ewma"] < 0.015)
+        fast_sat_win = ce_f is not None and ce_f["cwnd"] >= 0.70 * float(rwnd)
+        if (
+            true_r_fast_pkts_ms > 0.0
+            and tau_b >= 0.90 * tau_f
+            and (fast_uncong or fast_sat_win)
+            and (true_r_fast_pkts_ms * max(tau_f, tau_b)) > 1.20 * float(rwnd)
+        ):
+            return False
         return True
 
     # ------------------------------------------------------------------
@@ -1392,6 +1506,15 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                 pe_a = graph.path_stats.get(anchor_p) if anchor_p is not None else None
                 anchor_clean = (pe_a is None) or (pe_a["q_ms"] < 6.0 and pe_a["loss_ewma"] < 0.005)
                 careful_ok = (n_cands > 12) or (anchor_clean and (rwnd_p is None or rwnd_p >= 1024))
+                # Overlap-safe Careful Resume: never blast IW>10 onto an edge that ALREADY carries
+                # active in-flight packets from another subflow (prevents self-induced FIFO burst loss!)
+                if careful_ok and app_instance is not None and hasattr(app_instance, "_subflows"):
+                    cand_e = get_path_topo(p_tuple)[1]
+                    for other_p, other_sf in app_instance._subflows.items():
+                        if other_p != p_tuple and getattr(other_sf, "in_flight", 0) > 4:
+                            if cand_e & get_path_topo(other_p)[1]:
+                                careful_ok = False
+                                break
                 if (
                     careful_ok
                     and pe is not None
@@ -1428,6 +1551,11 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                 "bw_max_win": deque(),
                 "bw_max_b_ms": init_rate,
                 "last_loss_red_ms": -1e9,
+                "last_rand_loss_bw_bms": 0.0,
+                "last_rand_loss_ms": -1e9,
+                "consec_rand_loss_rounds": 0,
+                "rand_epoch_active": False,
+                "rand_epoch_drops": 0,
                 "capped": False,
             }
             fstate["cc_state"][p_tuple] = ent
@@ -1516,9 +1644,14 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
             ce["last_loss_red_ms"] = now_ms
         elif ce["cwnd"] < ce["ssthresh"]:
             # Continuous instantaneous forward-queue HyStart++ exit (does NOT reset across rounds!):
-            # As soon as 4 consecutive ACKs see queuing >= max(4 ms, 0.08 * min_rtt), the
+            # As soon as 4 consecutive ACKs see queuing >= max(5.5 ms, 0.10 * min_rtt), the
             # bottleneck pipe is provably at >= 1x BDP -> exit cleanly into CUBIC CA with ~0 drops!
-            q_inst = max(0.0, sf.latest_rtt_ms - sf.min_rtt_ms)
+            # Guard against multipath reverse-path ACK switches: if calibrated forward OWD is
+            # strictly zero (< 0.05 ms instantaneous AND < 0.05 ms EWMA), do not count reverse RTT jumps.
+            pe_ack = graph.path_stats.get(p_tuple)
+            has_owd = bool(pe_ack is not None and pe_ack.get("min_rel_owd_ms") is not None)
+            fwd_strictly_empty = bool(has_owd and pe_ack.get("last_q_sample_ms", sf.fwd_queue_ms) < 0.05 and sf.fwd_queue_ms < 0.05)
+            q_inst = 0.0 if fwd_strictly_empty else max(0.0, sf.latest_rtt_ms - sf.min_rtt_ms)
             q_eff = max(q_inst, sf.fwd_queue_ms)
             if q_eff >= max(5.5, 0.10 * min_rtt):
                 ce["consec_q_acks"] = ce.get("consec_q_acks", 0) + 1
@@ -1526,7 +1659,7 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                 ce["consec_q_acks"] = 0
 
             exited_ss = False
-            if ce["cwnd"] >= 32.0:
+            if ce["cwnd"] >= 32.0 and not fwd_strictly_empty:
                 rtt_thresh = max(4.0, min(14.0, 0.125 * ce["last_round_min_rtt"])) if ce["last_round_min_rtt"] < 1e8 else 8.0
                 delay_jump = (
                     ce["rtt_sample_cnt"] >= 8
@@ -1596,10 +1729,15 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
         rtt_ms = max(5.0, sf.srtt_ms)
         if (now_ms - ce["last_loss_red_ms"]) >= rtt_ms:
             q_eff = max(sf.fwd_queue_ms, max(0.0, sf.latest_rtt_ms - sf.min_rtt_ms))
-            is_random_non_cong = (q_eff < 3.5) and (sf.total_acked >= 12)
+            is_random_non_cong = (q_eff < 1.8) and (sf.total_acked >= 12)
             if is_random_non_cong:
-                beta = 0.94
+                beta = 0.98
                 ce["w_max"] = max(ce["w_max"], ce["cwnd"])
+                if ce["cwnd"] >= ce["ssthresh"]:
+                    ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
+                    ce["cwnd"] = ce["ssthresh"]
+                else:
+                    ce["cwnd"] = max(4.0, ce["cwnd"] * beta)
             else:
                 beta = 0.70
                 ce["w_max_saved"] = max(ce["w_max_saved"], ce["cwnd"])
@@ -1607,10 +1745,10 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                     ce["w_max"] = ce["cwnd"] * (1.0 + beta) / 2.0
                 else:
                     ce["w_max"] = ce["cwnd"]
-            ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
-            ce["cwnd"] = ce["ssthresh"]
+                ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
+                ce["cwnd"] = ce["ssthresh"]
+                ce["cubic_epoch_ms"] = None
             ce["in_css"] = False
-            ce["cubic_epoch_ms"] = None
             ce["last_loss_red_ms"] = now_ms
             ce["rate_b_ms"] = max(15.0, 1.02 * (ce["cwnd"] * sf.packet_size_bytes) / rtt_ms)
             sf.cwnd = ce["cwnd"]
@@ -1906,32 +2044,42 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
         # unknown-edge splices grafted onto E_hi until >= 2 disjoint high-BW trunks are active!
         intent = self._effective_intent(app_instance)
         if intent == "bulk" and len(healthy) > 20:
-            host_best_bw = max(
-                (ps["bw_mbps"] for ps in graph.path_stats.values() if ps["bw_measured"]),
-                default=0.0,
-            )
-            hi_thresh = max(25.0, 0.55 * host_best_bw)
+            bws = sorted((ps["bw_mbps"] for ps in graph.path_stats.values() if ps["bw_measured"]), reverse=True)
+            best1 = bws[0] if bws else 0.0
+            best2 = bws[1] if len(bws) >= 2 else 0.0
+            robust_best = min(100.0, best2 if best2 >= 25.0 else min(best1, 70.0))
+            hi_thresh = max(24.0, min(35.0, 0.50 * robust_best))
+            elim_thresh = min(20.0, 0.40 * max(25.0, robust_best))
             e_hi = set()
             e_nar = set()
-            if host_best_bw >= 25.0:
+            if robust_best >= 24.0:
                 for e, ee in graph.edge_beliefs.items():
                     if ee["bw_lower_mbps"] >= hi_thresh:
                         e_hi.add(e)
                 for e, (ub, ts) in graph.edge_upper_bw.items():
-                    if (now_ms - ts) <= 12000.0 and ub < hi_thresh:
+                    if (now_ms - ts) <= 12000.0 and ub < elim_thresh:
                         e_nar.add(e)
 
             if e_hi:
-                hi_active = 0
+                # Count MUTUALLY non-bridge-edge-disjoint high-BW trunks in active_set
+                e_bridge_p2 = set(get_path_topo(healthy[0])[1])
+                for hp in healthy[1:]:
+                    e_bridge_p2 &= get_path_topo(hp)[1]
+                    if not e_bridge_p2:
+                        break
+                hi_disj = 0
                 hi_active_edges = set()
                 for ap in active_set:
                     pe_a = graph.path_stats.get(ap)
                     if pe_a is not None and pe_a["bw_measured"] and pe_a["bw_mbps"] >= hi_thresh:
-                        hi_active += 1
-                        hi_active_edges.update(get_path_topo(ap)[1])
+                        ae_nonb = get_path_topo(ap)[1] - e_bridge_p2
+                        if not (ae_nonb & hi_active_edges):
+                            hi_disj += 1
+                            hi_active_edges.update(ae_nonb)
 
-                need_more = (hi_active < min(self.k_max, 2))
-                eff_interval = 60.0 if (need_more and graph.shadow_probes_sent < 95) else self.shadow_probe_interval_ms
+                in_regime_shift = now_ms < graph.regime_shift_until_ms
+                need_more = (hi_disj < min(self.k_max, 2)) or in_regime_shift
+                eff_interval = 60.0 if (need_more and (graph.shadow_probes_sent < 95 or in_regime_shift)) else self.shadow_probe_interval_ms
                 if (now_ms - graph.last_shadow_probe_ms) < eff_interval:
                     return
 
@@ -1943,9 +2091,9 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                 pair_sz = 512
                 use_pair = True
                 probe_bytes_each = 2 * pair_sz
-                budget_frac = 0.015
+                budget_frac = 0.018 if in_regime_shift else 0.015
                 cold_allowance = 56
-                if graph.shadow_probes_sent >= cold_allowance:
+                if graph.shadow_probes_sent >= cold_allowance and not in_regime_shift:
                     total_data_bytes = max(1, getattr(app_instance, "packets_sent", 0) * getattr(app_instance, "packet_size_bytes", 1500))
                     if getattr(app_instance, "shadow_probe_bytes_sent", 0) + probe_bytes_each > budget_frac * total_data_bytes:
                         use_pair = False
@@ -1953,7 +2101,7 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                         if getattr(app_instance, "shadow_probe_bytes_sent", 0) + probe_bytes_each > budget_frac * total_data_bytes:
                             return
 
-                burst = 5 if (need_more and graph.shadow_probes_sent < 85) else 1
+                burst = 5 if (need_more and (graph.shadow_probes_sent < 85 or in_regime_shift)) else 1
                 sent_any = False
                 tested_unk_tick = set()
                 for _ in range(burst):
@@ -1961,7 +2109,7 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                     best_sc = -1e18
                     for p in explore_pool:
                         pe = graph.path_stats.get(p)
-                        if pe is not None and (now_ms - pe["last_probe_ms"]) < 2500.0:
+                        if pe is not None and (now_ms - pe["last_probe_ms"]) < (1200.0 if in_regime_shift else 2500.0):
                             continue
                         dir_e, undir_e, _ = get_path_topo(p)
                         if not dir_e or any(e in e_nar for e in dir_e):
@@ -1969,26 +2117,41 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
 
                         unk = [e for e in dir_e if e not in e_hi]
                         n_unk = len(unk)
-                        is_disj = not bool(undir_e & hi_active_edges)
+                        is_disj = not bool((undir_e - e_bridge_p2) & hi_active_edges)
 
                         if n_unk == 0 and is_disj:
                             unver_b = 800.0 if (pe is None or not pe["bw_measured"]) else 100.0
                             sc = 20000.0 + unver_b - 0.2 * scored_map[p][0]
                         elif n_unk > 0 and need_more:
-                            fresh = [e for e in unk if e not in tested_unk_tick]
+                            fresh = [
+                                e for e in unk
+                                if e not in tested_unk_tick
+                                and (e not in graph.edge_beliefs or (now_ms - graph.edge_beliefs[e].get("last_probe_ms", -1e9)) >= 250.0)
+                            ]
                             if not fresh:
                                 continue
                             disj_unk = sum(1 for e in fresh if undirected_edge(e) not in hi_active_edges)
                             if disj_unk == 0:
                                 continue
+                            # Prioritize unprobed disjoint ingress/egress edges so the 2nd disjoint
+                            # corridor is anchored immediately instead of probing overlapping clones!
+                            disj_unk_ends = 0
+                            for end_e in (dir_e[0], dir_e[-1]):
+                                if end_e in fresh and undirected_edge(end_e) not in hi_active_edges:
+                                    ee_end = graph.edge_beliefs.get(end_e)
+                                    if ee_end is None or ee_end["probe_cnt"] == 0:
+                                        disj_unk_ends += 1
                             nar_risk = sum(graph.edge_narrow_prob.get(e, 0.0) for e in unk)
                             avg_pcnt = sum((graph.edge_beliefs[e]["probe_cnt"] if e in graph.edge_beliefs else 0) for e in fresh) / len(fresh)
+                            disj_end_w = 750.0 if in_regime_shift else 60.0
+                            disj_b = (300.0 if in_regime_shift else 120.0) if is_disj else 0.0
                             sc = (
                                 3000.0 / (n_unk + 0.35)
                                 + 350.0 * disj_unk
+                                + disj_end_w * disj_unk_ends
                                 - 650.0 * nar_risk
                                 - 220.0 * avg_pcnt
-                                + (120.0 if is_disj else 0.0)
+                                + disj_b
                             )
                         else:
                             sc = -500.0
@@ -2006,6 +2169,9 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                         graph.shadow_probes_sent += 1
                         graph.active_shadow_nonces[nonce] = {"path": best_p, "kind": "explore"}
                         for e in get_path_topo(best_p)[0]:
+                            ee_p = graph._edge_entry(e)
+                            ee_p["last_probe_ms"] = now_ms
+                            ee_p["probe_cnt"] += 1
                             if e not in e_hi:
                                 tested_unk_tick.add(e)
                         sent_any = True
@@ -2015,7 +2181,8 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
 
         # Phase 1 (before any high-BW edge is proven, or smaller pools / non-Bulk):
         # Fast stratified (ingress, egress) + unseen-edge exploration sweep.
-        eff_interval = min(self.shadow_probe_interval_ms, 80.0) if (len(healthy) > 20 and graph.shadow_probes_sent < 65) else self.shadow_probe_interval_ms
+        in_regime_shift = now_ms < graph.regime_shift_until_ms
+        eff_interval = min(self.shadow_probe_interval_ms, 80.0) if ((len(healthy) > 20 and graph.shadow_probes_sent < 65) or in_regime_shift) else self.shadow_probe_interval_ms
         if (now_ms - graph.last_shadow_probe_ms) < eff_interval:
             return
 
@@ -2478,7 +2645,7 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
             )
             if anchor_congested:
                 for p in ws[1:]:
-                    if self._path_passes_bdp_rwnd_gate(p, p_fast, graph, app_instance):
+                    if self._path_passes_bdp_rwnd_gate(p, p_fast, graph, app_instance, anchor=anchor):
                         admitted.append(p)
                         break
         else:
@@ -2510,7 +2677,7 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                             graph.shadow_probes_sent += 1
                             graph.active_shadow_nonces[nonce] = {"path": p, "kind": "explore"}
                     continue
-                if not self._path_passes_bdp_rwnd_gate(p, p_fast, graph, app_instance):
+                if not self._path_passes_bdp_rwnd_gate(p, p_fast, graph, app_instance, anchor=anchor):
                     continue
                 if (
                     intent == "bulk"
@@ -2684,8 +2851,11 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
         pt = tuple(path)
         pe_before = graph.path_stats.get(pt)
         q_before = pe_before["q_ms"] if pe_before is not None else 0.0
+        recent_max_q_before = pe_before.get("recent_max_q_ms", q_before) if pe_before is not None else 0.0
         ecn_before = pe_before["ecn_ewma"] if pe_before is not None else 0.0
+        loss_before = pe_before["loss_ewma"] if pe_before is not None else 0.0
         obs_before = pe_before["obs"] if pe_before is not None else 0
+        last_ack_before = pe_before["last_ack_ms"] if pe_before is not None else -1e9
         graph.observe_path_feedback(
             pt,
             now_ms,
@@ -2698,13 +2868,25 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
             w_q=self.w_q,
         )
         # RFC 9002 Section 7.3.2: at most ONE multiplicative backoff per congestion recovery epoch!
-        # Delay-Confirmed Loss Disambiguation: only when forward queue is genuinely empty
-        # (q_before < 3.5 ms, ecn_before < 0.02, obs >= 12) and the path is uncoupled (n_c == 1)
-        # treat the drop as non-congestion wireless/bit loss (gentle beta=0.94, preserve w_max).
+        # Shallow-Buffer-Safe Delay-Confirmed Loss Disambiguation:
+        # Classify as non-congestion wireless/bit loss ONLY when:
+        #  (1) forward queue is genuinely empty (q_before < 1.8 ms, recent_max_q < 2.2 ms, ecn < 0.02, obs >= 12),
+        #  (2) loss fraction is below a tail-drop wall (loss_before < 0.045),
+        #  (3) path is uncoupled (n_c == 1) and live ACKs are arriving (not a silent cut), AND
+        #  (4) Retroactive Shallow-Burst Upgrade: if a tentative wireless epoch receives >=3 drops
+        #      within the same RTT while q_before >= 1.0 ms (ultra-shallow wired tail-drop burst!),
+        #      immediately upgrade that epoch from 0.94 to full RFC 8312 beta=0.70!
         if is_loss and self.cc_adapter == "unified":
             pe = graph.path_stats.get(pt)
             srtt_ms = max(5.0, pe["srtt_ms"]) if pe else 40.0
-            is_random_non_cong = (q_before < 3.5) and (ecn_before < 0.02) and (obs_before >= 12)
+            live_acks = (now_ms - last_ack_before) < max(150.0, 2.5 * srtt_ms)
+            base_empty_pipe = (
+                (q_before < 1.8)
+                and (recent_max_q_before < 2.2)
+                and (ecn_before < 0.02)
+                and (obs_before >= 12)
+                and live_acks
+            )
             for (h_id, _), fstate in self._flow_state.items():
                 if h_id == host_id and pt in fstate["cc_state"]:
                     ce = fstate["cc_state"][pt]
@@ -2722,15 +2904,19 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                                 pk_c = frozenset((pt, q_p))
                                 if pk_c in graph.latent_pairs and now_ms < graph.latent_pairs[pk_c]["expiry_ms"]:
                                     n_c += 1
-                        if is_random_non_cong and n_c == 1:
-                            beta = 0.94
+                        if base_empty_pipe and n_c == 1:
+                            beta = 0.98
                             ce["w_max"] = max(ce["w_max"], ce["cwnd"])
                             if ce["cwnd"] >= ce["ssthresh"]:
                                 ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
                                 ce["cwnd"] = ce["ssthresh"]
                             else:
-                                # Preserve Slow Start when pipe is provably empty (q_before < 3.5 ms)!
+                                # Preserve Slow Start while pipe is genuinely empty (<1.8ms)!
                                 ce["cwnd"] = max(4.0, ce["cwnd"] * beta)
+                            # Do NOT reset cubic_epoch_ms on isolated empty-pipe bit-error drops
+                            # so CUBIC avoids a downward spiral and probes up until real queue appears!
+                            ce["rand_epoch_active"] = True
+                            ce["rand_epoch_drops"] = 1
                         else:
                             beta = 0.56 if n_c > 1 else 0.70
                             ce["w_max_saved"] = max(ce["w_max_saved"], ce["cwnd"])
@@ -2740,10 +2926,23 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                                 ce["w_max"] = ce["cwnd"]
                             ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
                             ce["cwnd"] = ce["ssthresh"]
+                            ce["rand_epoch_active"] = False
+                            ce["rand_epoch_drops"] = 0
+                            ce["cubic_epoch_ms"] = None
                         ce["in_css"] = False
-                        ce["cubic_epoch_ms"] = None
                         ce["last_loss_red_ms"] = now_ms
                         ce["rate_b_ms"] = max(15.0, 1.02 * (ce["cwnd"] * packet_size) / srtt_ms)
+                    elif ce.get("rand_epoch_active", False) and (now_ms - ce["last_loss_red_ms"]) < srtt_ms:
+                        # Retroactive Shallow-Burst Upgrade within the same recovery epoch!
+                        ce["rand_epoch_drops"] = ce.get("rand_epoch_drops", 1) + 1
+                        if (ce["rand_epoch_drops"] >= 3 and q_before >= 1.0) or (ce["rand_epoch_drops"] >= 6 and q_before >= 0.5):
+                            # Upgrade tentative 0.98 trim to full RFC 8312 0.70 backoff!
+                            ce["cwnd"] = max(4.0, ce["cwnd"] * (0.70 / 0.98))
+                            ce["ssthresh"] = ce["cwnd"]
+                            ce["w_max"] = max(ce["w_max"], ce["cwnd"])
+                            ce["rand_epoch_active"] = False
+                            ce["cubic_epoch_ms"] = None
+                            ce["rate_b_ms"] = max(15.0, 1.02 * (ce["cwnd"] * packet_size) / srtt_ms)
 
     def on_causal_ack_hook(self, host_id, p_tuple, now_ms, app_instance=None):
         if app_instance is None or self.cc_adapter != "unified":
