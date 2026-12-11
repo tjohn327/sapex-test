@@ -1,6 +1,7 @@
 # application.py
 from collections import deque
 import random
+import simpy
 from packet import Packet
 from transport import ArrivalHorizonScheduler, SubflowCC, WeightedPathScheduler
 
@@ -28,6 +29,7 @@ class Application:
         cbr_ack_every=2,
         reverse_path_policy="symmetric",
         deadline_ms=None,
+        datagram_order="default",
     ):
         self.env = env
         self.app_id = app_id
@@ -79,9 +81,12 @@ class Application:
         self.cbr_ack_every = max(1, int(flow_config.get("cbr_ack_every", cbr_ack_every)))
         self.reverse_path_policy = str(flow_config.get("reverse_path_policy", reverse_path_policy))
         self.deadline_ms = flow_config.get("deadline_ms", deadline_ms)
+        self.datagram_order = str(flow_config.get("datagram_order", datagram_order))
 
         # Multipath & closed-loop CC state
         cbr_burst = int(getattr(path_selector, "cbr_burst_packets", 200))
+        if self.transport_mode == "cbr" and self.datagram_order == "equalized":
+            cbr_burst = max(cbr_burst, 160)
         self._scheduler = WeightedPathScheduler(
             burst_packets=cbr_burst if self.transport_mode == "cbr" else 1
         )
@@ -413,11 +418,80 @@ class Application:
         self.source.send_packet(pkt)
         return nonce
 
+    def _cbr_path_delay_est(self, pt):
+        """Return causal (d0_ms, q_ms) for propagation-equalized datagram holdback."""
+        if hasattr(self.path_selector, "host_graphs"):
+            g = self.path_selector.host_graphs.get(self.source.node_id)
+            if g is not None:
+                pe = g.path_stats.get(pt)
+                if pe is not None and pe.get("verified"):
+                    return float(pe["d0_ms"]), float(pe["q_ms"])
+        return self._base_one_way_ms(list(pt)), 0.0
+
+    def _emit_cbr_wire_packet(self, seq_num, chosen_path, orig_creation_time):
+        """Transmit one CBR packet onto the wire with honest wire (tx_time_ms) & app (creation_time) clocks."""
+        if self.finished:
+            return
+        now = self.env.now
+        _cpt = tuple(chosen_path)
+        pn = self._next_path_seq(_cpt) if self.strict_causal else None
+        expiry_ms = self._get_path_expiry_ms(_cpt)
+        packet = Packet(
+            self.source.node_id,
+            self.destination.node_id,
+            chosen_path,
+            size=self.packet_size_bytes,
+            flow_name=self.flow_name,
+            loss_callback=self.notify_loss,
+            seq_num=seq_num,
+            path_seq=pn,
+            tx_time_ms=now,
+            deadline_ms=self.deadline_ms,
+            reply_path_hint=self._get_reply_path_hint(chosen_path),
+            path_expiry_ms=expiry_ms,
+        )
+        # Preserve original application creation_time so latency/deadline metrics stay 100% honest,
+        # while tx_time_ms reflects actual wire departure so OWD/RTT telemetry stays 100% causal.
+        packet.creation_time = orig_creation_time
+        if self.strict_causal:
+            self._in_flight.setdefault(_cpt, {})[pn] = {
+                "tx_ms": now,
+                "stream_seq": seq_num,
+                "size": self.packet_size_bytes,
+                "is_audit": False,
+                "nonce": None,
+            }
+        if expiry_ms is not None and now > expiry_ms:
+            self.expiry_drops += 1
+            self.notify_loss(packet)
+        else:
+            self.source.send_packet(packet)
+        self.packets_sent += 1
+        self._sent_by_path[_cpt] = self._sent_by_path.get(_cpt, 0) + 1
+        if self.metrics_collector:
+            self.metrics_collector.record_packet_sent(
+                self.flow_name, orig_creation_time, chosen_path, self.packet_size_bytes
+            )
+
+    def _cbr_equalizer_pacer(self, pt, q_store):
+        """Per-path FIFO delay line preventing intra-path overtaking and burst compression."""
+        while True:
+            item = yield q_store.get()
+            if item is None:
+                break
+            rel_t, seq_num, orig_t = item
+            wait = max(0.0, rel_t - self.env.now)
+            if wait > 0.0:
+                yield self.env.timeout(wait)
+            self._emit_cbr_wire_packet(seq_num, list(pt), orig_t)
+
     def _run_cbr(self, num_packets):
         """Open-loop CBR sender supporting both single-path, weighted multipath, and modulated pacing."""
         last_retry_ms = -1e9
         rate_mbps = float(self.flow_config.get("rate_mbps", 12.0))
         base_inter_ms = max(0.05, (self.packet_size_bytes * 8.0) / (rate_mbps * 1000.0))
+        eq_queues = {}
+        frozen_hold = {}
         for i in range(num_packets):
             if self.env.now >= self._stop_send_ms:
                 break
@@ -462,6 +536,26 @@ class Application:
                 chosen_path = list(self.current_path)
 
             _cpt = tuple(chosen_path)
+            if self.datagram_order == "equalized" and eff_weights and len(eff_weights) > 1:
+                tot_w = max(1e-9, sum(eff_weights.values()))
+                ests = {pt: self._cbr_path_delay_est(pt) for pt in eff_weights}
+                active_d0 = [ests[pt][0] for pt, w in eff_weights.items() if (w / tot_w) >= 0.03]
+                max_d0 = max(active_d0) if active_d0 else ests[_cpt][0]
+                d0_p, q_p = ests.get(_cpt, self._cbr_path_delay_est(_cpt))
+                raw_h = max(0.0, min(60.0, max_d0 - d0_p))
+                if _cpt not in frozen_hold:
+                    frozen_hold[_cpt] = raw_h
+                elif abs(raw_h - frozen_hold[_cpt]) > 0.5:
+                    frozen_hold[_cpt] = 0.98 * frozen_hold[_cpt] + 0.02 * raw_h
+                hold_ms = max(0.0, frozen_hold[_cpt] - min(frozen_hold[_cpt], 0.5 * q_p))
+                if _cpt not in eq_queues:
+                    st = simpy.Store(self.env)
+                    eq_queues[_cpt] = st
+                    self.env.process(self._cbr_equalizer_pacer(_cpt, st))
+                eq_queues[_cpt].put((now + hold_ms, i, now))
+                yield self.env.timeout(base_inter_ms / total_rate_mod)
+                continue
+
             pn = self._next_path_seq(_cpt) if self.strict_causal else None
             expiry_ms = self._get_path_expiry_ms(_cpt)
             packet = Packet(
@@ -499,6 +593,10 @@ class Application:
                     self.flow_name, now, chosen_path, self.packet_size_bytes
                 )
             yield self.env.timeout(base_inter_ms / total_rate_mod)
+        if eq_queues:
+            for st in eq_queues.values():
+                st.put(None)
+            yield self.env.timeout(100.0)
 
     def _pull_unassigned_seq(self, offset, num_packets):
         """Pull the *offset*-th unassigned sequence number for lookahead TX-deskew."""

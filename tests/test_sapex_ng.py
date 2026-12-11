@@ -11,9 +11,14 @@ Verifies every architectural pillar:
 """
 
 import math
+import os
 import random
 import pytest
+import simpy
 
+from topology import Topology
+from application import Application
+from metrics import MetricsCollector
 from sapex_ng import (
     HostInterfaceGraph,
     SAPEXNGAlgorithm,
@@ -22,6 +27,12 @@ from sapex_ng import (
     sylvester_hadamard,
 )
 from experiments.redteam_ng.scorecard import (
+    _make_skew_topo,
+    _skew_paths,
+    _write_temp_topo,
+    _inject_paths,
+    _flow_m,
+    _quiet_run,
     run_i1_do_no_harm,
     run_i4_zero_trust_and_expiry,
     run_i5_rev_drops_and_bbr,
@@ -126,6 +137,121 @@ def test_hadamard_orthogonality_and_zero_mean():
             assert sum(H[i]) == 0
             for j in range(i + 1, order):
                 assert sum(a * b for a, b in zip(H[i], H[j])) == 0
+
+
+def test_diagonal_kalman_and_unit_propagation_bottleneck_elimination():
+    g = HostInterfaceGraph("host-elim", rng=random.Random(5))
+    # p_hi proves edges (101->112) and (112->122) and (122->201) are >= 55 Mbps
+    p_hi = ("1-ff00:0:101-br-1", "1-ff00:0:112-br-1", "1-ff00:0:122-br-1", "1-ff00:0:201-br-1")
+    # p_mix shares (101->112) and (122->201) with p_hi, adding ONE unknown edge (112->120) + (120->122)
+    # Better: 1 single unknown hop (122->130) while (101->112) and (112->122) are proven high-BW!
+    p_mix = ("1-ff00:0:101-br-1", "1-ff00:0:112-br-1", "1-ff00:0:122-br-1", "1-ff00:0:130-br-1")
+    e_bad = ("1-ff00:0:122-br-1", "1-ff00:0:130-br-1")
+    e_hi_1 = ("1-ff00:0:101-br-1", "1-ff00:0:112-br-1")
+    e_hi_2 = ("1-ff00:0:112-br-1", "1-ff00:0:122-br-1")
+
+    # Warm p_hi heavily so e_hi_1 and e_hi_2 have high obs count and low variance
+    for t in range(100, 300, 10):
+        g.observe_path_feedback(
+            p_hi, now_ms=float(t), rtt_ms=30.0, rel_owd_ms=15.0,
+            packet_size=64, is_shadow=True, pair_bw_mbps=55.0
+        )
+    d0_hi1_before = g.edge_beliefs[e_hi_1]["d0_ms"]
+
+    # Now observe p_mix with higher propagation delay (45ms one-way) and 10 Mbps bottleneck
+    g.observe_path_feedback(
+        p_mix, now_ms=320.0, rtt_ms=90.0, rel_owd_ms=45.0,
+        packet_size=64, is_shadow=True, pair_bw_mbps=10.0
+    )
+
+    # 1. Diagonal-Kalman: unobserved edge e_bad absorbs the vast majority of the delay innovation!
+    assert abs(g.edge_beliefs[e_hi_1]["d0_ms"] - d0_hi1_before) < 2.0
+    assert g.edge_beliefs[e_bad]["d0_ms"] > 20.0
+
+    # 2. Exact Unit-Propagation: e_bad is the unique unexplained edge on p_mix -> deterministically eliminated!
+    assert e_bad in g.edge_upper_bw
+    assert g.edge_upper_bw[e_bad][0] == pytest.approx(10.0)
+    assert g.edge_narrow_prob.get(e_bad, 0.0) >= 0.95
+    assert g.edge_narrow_prob.get(e_hi_1, 0.0) == 0.0
+    assert g.edge_narrow_prob.get(e_hi_2, 0.0) == 0.0
+
+
+def test_delay_confirmed_loss_disambiguation_and_composite_sbd():
+    algo = SAPEXNGAlgorithm(seed=13)
+    g = algo.get_host_graph("h1")
+    p = ("1-ff00:0:101-br-1", "1-ff00:0:111-br-1", "1-ff00:0:120-br-1")
+
+    # Seed 20 clean ACKs (q_ms == 0, ecn == 0) + one ECN-marked ACK test later
+    for i in range(20):
+        g.observe_path_feedback(
+            p, now_ms=100.0 + i * 5.0, rtt_ms=40.0, rel_owd_ms=20.0, tx_time_ms=80.0 + i * 5.0
+        )
+    fstate = algo._get_flow_state(("h1", "f1"))
+    fstate["weights"] = {p: 1.0}
+    fstate["cc_state"][p] = {
+        "cwnd": 100.0, "ssthresh": 200.0, "w_max": 100.0, "w_max_saved": 100.0,
+        "cubic_k": 0.0, "cubic_origin": 100.0, "cubic_epoch_ms": None, "w_tcp": 100.0,
+        "in_css": False, "css_rounds": 0, "css_baseline_min_rtt": float("inf"),
+        "round_start_ms": -1e9, "curr_round_min_rtt": float("inf"), "last_round_min_rtt": float("inf"),
+        "rtt_sample_cnt": 0, "consec_q_acks": 0, "rate_b_ms": 5000.0,
+        "bw_max_win": [], "bw_max_b_ms": 5000.0, "last_loss_red_ms": -1e9, "capped": False,
+    }
+
+    # Case 1: Random wireless drop with empty queue (q_ms < 3.5 ms) -> gentle beta=0.94, w_max preserved!
+    algo.update_path_feedback(list(p), 40.0, is_loss=True, host="h1", tx_time_ms=190.0)
+    ce = fstate["cc_state"][p]
+    assert ce["cwnd"] == pytest.approx(94.0, abs=0.5)
+    assert ce["w_max"] == pytest.approx(100.0, abs=0.5)
+    # Composite SBD must have appended the 35.0 loss impulse to lockin_samples!
+    assert g.lockin_samples[p][-1][1] == pytest.approx(35.0)
+
+    # Case 2: ECN-marked ACK appends q + 18.0 to lockin_samples
+    g.observe_path_feedback(
+        p, now_ms=300.0, rtt_ms=42.0, rel_owd_ms=22.0, ecn_marked=True, tx_time_ms=260.0
+    )
+    assert g.lockin_samples[p][-1][1] == pytest.approx(20.0, abs=0.1)
+
+    # Case 3: Genuine congested FIFO drop (q_ms >= 15 ms) -> exact RFC 8312 beta=0.70!
+    for i in range(15):
+        g.observe_path_feedback(
+            p, now_ms=350.0 + i * 5.0, rtt_ms=70.0, rel_owd_ms=45.0, tx_time_ms=320.0 + i * 5.0
+        )
+    ce["cwnd"] = 100.0
+    ce["w_max"] = 100.0
+    ce["last_loss_red_ms"] = -1e9
+    algo.update_path_feedback(list(p), 70.0, is_loss=True, host="h1", tx_time_ms=410.0)
+    assert ce["cwnd"] == pytest.approx(70.0, abs=0.5)
+
+
+def test_equalized_cbr_reorder_depth_reduction():
+    tp = _write_temp_topo(_make_skew_topo(bw_fast=40, bw_slow=40, d_fast=20, d_mid=45, d_slow=60))
+    paths = _skew_paths()[:2]
+
+    def _run_mode(order_mode):
+        random.seed(52)
+        env = simpy.Environment()
+        topo = Topology(env, tp)
+        lk = topo.get_node("1-ff00:0:110-br-1").ports["1-ff00:0:112-br-1"]
+        lk.aqm_mode = "codel"
+        lk.ecn_threshold_fraction = 0.0
+        algo = SAPEXNGAlgorithm(topo, seed=52)
+        _inject_paths(algo, "1-ff00:0:110", "1-ff00:0:120", paths)
+        mc = MetricsCollector()
+        app = Application(
+            env, "cbr", topo.get_host("1-ff00:0:110,10.0.1.1"), topo.get_host("1-ff00:0:120,10.0.2.1"),
+            algo, {"name": "cbr", "num_packets": 2500, "start_time_ms": 0, "rate_mbps": 55.0, "transport_mode": "cbr"},
+            {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+            reverse_path_policy="cleanest", datagram_order=order_mode,
+        )
+        env.process(app.run())
+        _quiet_run(env, until=8000)
+        return _flow_m(mc, "cbr")
+
+    m_def = _run_mode("default")
+    m_eq = _run_mode("equalized")
+    os.remove(tp)
+    assert m_eq["loss_rate_percent"] <= 0.2
+    assert m_eq["reorder_depth_p95"] <= 0.5 * m_def["reorder_depth_p95"]
 
 
 def test_redteam_invariants_i1_i4_i5():

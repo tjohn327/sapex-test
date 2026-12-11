@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -83,6 +84,70 @@ func TestGraphBisectionLocalizesExactDeadEdge(t *testing.T) {
 		t.Fatalf("dead path's unique hop B#1->C#1 must be quarantined")
 	}
 	g.Unlock()
+}
+
+func TestDiagonalKalmanEliminationAndCompositeLockIn(t *testing.T) {
+	g := NewHostInterfaceGraph("host-v2", 5)
+	pHi := makeTestPath("hi", "101#1", "112#1", "122#1", "201#1")
+	pMix := makeTestPath("mix", "101#1", "112#1", "122#1", "130#1")
+	eHi1 := DirEdge{From: "101#1", To: "112#1"}
+	eBad := DirEdge{From: "122#1", To: "130#1"}
+
+	// Warm pHi heavily so its edges have low variance and proven 55 Mbps lower bound
+	for i := 0; i < 20; i++ {
+		g.ObservePathFeedback(Feedback{
+			Desc: pHi, NowMs: 100 + float64(i)*10, HasRTT: true, RTTMs: 30, HasRelOWD: true, RelOWDMs: 15,
+			PacketSize: 64, IsShadow: true, PairBWMbps: 55.0,
+		})
+	}
+	g.RLock()
+	d0HiBefore := g.EdgeBeliefs[eHi1].D0Ms
+	g.RUnlock()
+
+	// Observe pMix with 45ms OWD and 10 Mbps bottleneck (unique unexplained edge is eBad!)
+	g.ObservePathFeedback(Feedback{
+		Desc: pMix, NowMs: 320, HasRTT: true, RTTMs: 90, HasRelOWD: true, RelOWDMs: 45,
+		PacketSize: 64, IsShadow: true, PairBWMbps: 10.0,
+	})
+
+	g.RLock()
+	// 1. Diagonal-Kalman keeps well-observed edge crisp and pushes innovation onto unobserved edge
+	if math.Abs(g.EdgeBeliefs[eHi1].D0Ms-d0HiBefore) > 2.0 {
+		t.Fatalf("Diagonal-Kalman perturbed high-confidence edge too much: %.2f -> %.2f", d0HiBefore, g.EdgeBeliefs[eHi1].D0Ms)
+	}
+	if g.EdgeBeliefs[eBad].D0Ms <= 20.0 {
+		t.Fatalf("Diagonal-Kalman failed to absorb delay onto unobserved edge: %.2f", g.EdgeBeliefs[eBad].D0Ms)
+	}
+	// 2. Unit-propagation deterministically eliminates eBad
+	ub, ok := g.EdgeUpperBW[eBad]
+	if !ok || math.Abs(ub.UBMbps-10.0) > 0.1 {
+		t.Fatalf("expected eBad upper bound 10.0 Mbps, got ok=%v ub=%+v", ok, ub)
+	}
+	if g.EdgeBeliefs[eBad].NarrowProb < 0.95 || g.EdgeBeliefs[eHi1].NarrowProb != 0.0 {
+		t.Fatalf("unexpected narrow probs: bad=%.2f hi=%.2f", g.EdgeBeliefs[eBad].NarrowProb, g.EdgeBeliefs[eHi1].NarrowProb)
+	}
+	g.RUnlock()
+
+	// 3. Composite Delay + ECN + Loss Lock-In samples
+	g.ObservePathFeedback(Feedback{
+		Desc: pHi, NowMs: 400, HasRTT: true, RTTMs: 32, HasRelOWD: true, RelOWDMs: 17,
+		ECNMarked: true, PacketSize: 1400, HasTxTime: true, TxTimeMs: 370,
+	})
+	g.ObservePathFeedback(Feedback{
+		Desc: pHi, NowMs: 450, IsLoss: true, PacketSize: 1400, HasTxTime: true, TxTimeMs: 420,
+	})
+	g.RLock()
+	samples := g.PathStats["hi"].LockInSamples
+	if len(samples) < 2 {
+		t.Fatalf("expected >= 2 LockInSamples, got %d", len(samples))
+	}
+	if math.Abs(samples[len(samples)-2].QMs-20.0) > 0.2 {
+		t.Fatalf("expected ECN composite sample ~20.0 (q=2 + 18), got %.2f", samples[len(samples)-2].QMs)
+	}
+	if math.Abs(samples[len(samples)-1].QMs-35.0) > 0.1 {
+		t.Fatalf("expected Loss composite sample 35.0, got %.2f", samples[len(samples)-1].QMs)
+	}
+	g.RUnlock()
 }
 
 func TestHostInterfaceGraphConcurrentRace(t *testing.T) {

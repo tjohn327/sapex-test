@@ -109,7 +109,7 @@ func NewPathDescriptor(
 	}
 }
 
-// EdgeBelief holds directional Kaczmarz delay, queue, loss, and capacity beliefs for one border edge.
+// EdgeBelief holds directional Diagonal-Kalman delay, queue, loss, and capacity beliefs for one border edge.
 type EdgeBelief struct {
 	D0Ms        float64
 	QMs         float64
@@ -118,11 +118,28 @@ type EdgeBelief struct {
 	ECNEWMA     float64
 	BWMbps      float64
 	BWLowerMbps float64
+	UpperBWMbps float64 // Unit-propagated narrow-bottleneck upper bound (0 = none)
+	UpperBWTsMs float64
+	NarrowProb  float64 // Noisy-OR / unit-propagated narrow-edge probability in [0, 1]
 	NarrowHits  float64
 	ProbeCnt    int
+	LastProbeMs float64
 	Obs         float64
 	LastTsMs    float64
 	LastAckedMs float64
+}
+
+// BWObsEntry records one clean uncompressed packet-pair bandwidth observation for unit-propagation elimination.
+type BWObsEntry struct {
+	TsMs     float64
+	DirEdges []DirEdge
+	PBW      float64
+}
+
+// EdgeUpperBound tracks a TTL-bounded narrow-bottleneck upper bound for a directed edge.
+type EdgeUpperBound struct {
+	UBMbps float64
+	TsMs   float64
 }
 
 // AckWindowSample is one data ACK timestamp and byte count for delivery-rate estimation.
@@ -230,16 +247,21 @@ type InternedPath struct {
 }
 
 // EdgeTickCache holds pre-decayed per-edge values computed ONCE per tick in O(|E|),
-// eliminating redundant math.Exp() calls across 500+ paths sharing ~70 border edges!
+// eliminating redundant math.Exp() and map lookups across 500+ paths sharing ~70 border edges!
 type EdgeTickCache struct {
-	HasObs     bool
-	EffD0      float64
-	EffQ       float64
-	EffZ       float64
-	InvObs     float64
-	EdgeNov    float64
-	HiBWBonus  float64
-	CongPen    float64
+	HasObs         bool
+	EffD0          float64
+	EffQ           float64
+	EffZ           float64
+	InvObs         float64
+	EdgeNov        float64
+	HiBWBonus      float64
+	CongPen        float64
+	IsProvenHi     bool
+	IsProvenNarrow bool
+	RecentlyProbed bool
+	NarrowProb     float64
+	ProbeCnt       int
 }
 
 // HostInterfaceGraph is the shared per-host SCION interface belief graph.
@@ -249,16 +271,22 @@ type HostInterfaceGraph struct {
 	HostID string
 	RNG    *rand.Rand
 
-	EdgeBeliefs map[DirEdge]*EdgeBelief
-	EdgeToID    map[DirEdge]int
-	EdgeArr     []*EdgeBelief
-	EdgeTick    []EdgeTickCache
-	PathStats   map[string]*PathStats
-	PathIntern  map[*PathDescriptor]*InternedPath
-	IOToID      map[IOKey]int
-	IOArr       []int
-	EdgeHealth  map[UndirEdge]*LinkHealth
-	PathHealth  map[string]*LinkHealth
+	EdgeBeliefs     map[DirEdge]*EdgeBelief
+	EdgeToID        map[DirEdge]int
+	EdgeDirArr      []DirEdge
+	EdgeArr         []*EdgeBelief
+	EdgeTick        []EdgeTickCache
+	PathStats       map[string]*PathStats
+	PathIntern      map[*PathDescriptor]*InternedPath
+	IOToID          map[IOKey]int
+	IOArr           []int
+	EdgeHealth      map[UndirEdge]*LinkHealth
+	PathHealth      map[string]*LinkHealth
+	BWObsLog        []BWObsEntry
+	EdgeUpperBW     map[DirEdge]EdgeUpperBound
+	EdgeNarrowProb  map[DirEdge]float64
+	HostBestBWMbps  float64
+	HasProvenHiEdge bool
 
 	SBLEdges      map[UndirEdge]float64
 	LatentPairs   map[PairKey]*LatentEntry
@@ -290,6 +318,7 @@ func NewHostInterfaceGraph(hostID string, seed int64) *HostInterfaceGraph {
 		RNG:               rand.New(rand.NewSource(seed)),
 		EdgeBeliefs:       make(map[DirEdge]*EdgeBelief, 128),
 		EdgeToID:          make(map[DirEdge]int, 128),
+		EdgeDirArr:        make([]DirEdge, 0, 128),
 		EdgeArr:           make([]*EdgeBelief, 0, 128),
 		EdgeTick:          make([]EdgeTickCache, 0, 128),
 		PathStats:         make(map[string]*PathStats, 128),
@@ -298,6 +327,9 @@ func NewHostInterfaceGraph(hostID string, seed int64) *HostInterfaceGraph {
 		IOArr:             make([]int, 0, 64),
 		EdgeHealth:        make(map[UndirEdge]*LinkHealth, 16),
 		PathHealth:        make(map[string]*LinkHealth, 16),
+		BWObsLog:          make([]BWObsEntry, 0, 96),
+		EdgeUpperBW:       make(map[DirEdge]EdgeUpperBound, 64),
+		EdgeNarrowProb:    make(map[DirEdge]float64, 64),
 		SBLEdges:          make(map[UndirEdge]float64, 32),
 		LatentPairs:       make(map[PairKey]*LatentEntry, 32),
 		SBDCache:          make(map[PairKey]*SBDEntry, 64),
@@ -324,11 +356,13 @@ func (g *HostInterfaceGraph) EnsureEdgeLocked(e DirEdge, priorD0 float64) *EdgeB
 	ee := &EdgeBelief{
 		D0Ms:        math.Max(0.5, priorD0),
 		BWMbps:      40.0,
+		LastProbeMs: -1e9,
 		LastTsMs:    -1e9,
 		LastAckedMs: -1e9,
 	}
 	id := len(g.EdgeArr)
 	g.EdgeToID[e] = id
+	g.EdgeDirArr = append(g.EdgeDirArr, e)
 	g.EdgeArr = append(g.EdgeArr, ee)
 	g.EdgeTick = append(g.EdgeTick, EdgeTickCache{})
 	g.EdgeBeliefs[e] = ee
@@ -376,6 +410,16 @@ func (g *HostInterfaceGraph) PrepareEdgeTickCacheLocked(nowMs float64) {
 	if len(g.EdgeTick) < len(g.EdgeArr) {
 		g.EdgeTick = make([]EdgeTickCache, len(g.EdgeArr))
 	}
+	hostBest := 0.0
+	for _, ps := range g.PathStats {
+		if ps.BWMeasured && ps.BWMbps > hostBest {
+			hostBest = ps.BWMbps
+		}
+	}
+	g.HostBestBWMbps = hostBest
+	hiThresh := math.Max(25.0, 0.55*hostBest)
+	hasHi := false
+
 	for i, ee := range g.EdgeArr {
 		var tc EdgeTickCache
 		if ee.Obs >= 0.25 {
@@ -393,7 +437,19 @@ func (g *HostInterfaceGraph) PrepareEdgeTickCacheLocked(nowMs float64) {
 			tc.EffZ = ee.ZMs * edec
 			tc.InvObs = 1.0 / (obsEff + 1.0)
 		}
+		tc.ProbeCnt = ee.ProbeCnt
+		tc.NarrowProb = ee.NarrowProb
+		tc.RecentlyProbed = ee.LastProbeMs > -1e8 && (nowMs-ee.LastProbeMs) < 350.0
 		tc.EdgeNov = 30.0 / (float64(ee.ProbeCnt) + 1.0)
+		if hostBest >= 25.0 {
+			if ee.BWLowerMbps >= hiThresh {
+				tc.IsProvenHi = true
+				hasHi = true
+			}
+			if ee.UpperBWMbps > 0 && (nowMs-ee.UpperBWTsMs) <= 12000.0 && ee.UpperBWMbps < hiThresh {
+				tc.IsProvenNarrow = true
+			}
+		}
 		if ee.BWLowerMbps >= 25.0 {
 			tc.HiBWBonus = 25.0
 		} else if ee.NarrowHits >= 0.85 && ee.BWLowerMbps < 22.0 {
@@ -404,6 +460,7 @@ func (g *HostInterfaceGraph) PrepareEdgeTickCacheLocked(nowMs float64) {
 		}
 		g.EdgeTick[i] = tc
 	}
+	g.HasProvenHiEdge = hasHi
 }
 
 // PredictFastLocked performs O(|E(p)|) zero-allocation graph inference using PrepareEdgeTickCacheLocked!
@@ -635,6 +692,103 @@ func (g *HostInterfaceGraph) ObservePathFeedback(fb Feedback) {
 	g.ObservePathFeedbackLocked(fb)
 }
 
+func appendLockInSample(ent *PathStats, txMs, val float64) {
+	if len(ent.LockInSamples) < 4000 {
+		ent.LockInSamples = append(ent.LockInSamples, LockInSample{TxMs: txMs, QMs: val})
+	} else {
+		ent.LockInSamples[ent.LockInHead] = LockInSample{TxMs: txMs, QMs: val}
+		ent.LockInHead = (ent.LockInHead + 1) % 4000
+	}
+}
+
+// RunBottleneckEliminationLocked runs 2-pass exact Unit-Propagation Bottleneck Elimination
+// plus a Noisy-OR narrow-edge posterior over recent uncompressed packet-pair observations.
+func (g *HostInterfaceGraph) RunBottleneckEliminationLocked(nowMs float64) {
+	drop := 0
+	for drop < len(g.BWObsLog) && (nowMs-g.BWObsLog[drop].TsMs) > 15000.0 {
+		drop++
+	}
+	if drop > 0 {
+		g.BWObsLog = append(g.BWObsLog[:0], g.BWObsLog[drop:]...)
+	}
+
+	hostBest := 25.0
+	for _, ps := range g.PathStats {
+		if ps.BWMeasured && ps.BWMbps > hostBest {
+			hostBest = ps.BWMbps
+		}
+	}
+	hiThresh := math.Max(22.0, 0.50*hostBest)
+
+	for e, ub := range g.EdgeUpperBW {
+		if (nowMs - ub.TsMs) > 12000.0 {
+			delete(g.EdgeUpperBW, e)
+		} else if ee, ok := g.EdgeBeliefs[e]; ok && ee.BWLowerMbps >= 1.35*ub.UBMbps {
+			delete(g.EdgeUpperBW, e)
+		}
+	}
+
+	newNarrow := make(map[DirEdge]float64, len(g.EdgeBeliefs))
+	suspects := make([]DirEdge, 0, 16)
+	for pass := 0; pass < 2; pass++ {
+		for _, obs := range g.BWObsLog {
+			if obs.PBW >= hiThresh {
+				continue
+			}
+			suspects = suspects[:0]
+			explained := false
+			clearThresh := math.Max(22.0, 1.35*obs.PBW)
+			for _, e := range obs.DirEdges {
+				lb := 0.0
+				if ee, ok := g.EdgeBeliefs[e]; ok {
+					lb = ee.BWLowerMbps
+				}
+				if lb >= clearThresh {
+					continue
+				}
+				if ub, ok := g.EdgeUpperBW[e]; ok && ub.UBMbps <= 1.25*obs.PBW {
+					explained = true
+				}
+				suspects = append(suspects, e)
+			}
+			if len(suspects) == 1 {
+				eStar := suspects[0]
+				ubVal := obs.PBW
+				if prev, ok := g.EdgeUpperBW[eStar]; ok && prev.UBMbps < ubVal {
+					ubVal = prev.UBMbps
+				}
+				g.EdgeUpperBW[eStar] = EdgeUpperBound{UBMbps: ubVal, TsMs: nowMs}
+				newNarrow[eStar] = 0.96
+			} else if len(suspects) > 0 && !explained {
+				inc := 1.0 / float64(len(suspects))
+				for _, e := range suspects {
+					pOld, ok := newNarrow[e]
+					if !ok {
+						pOld = 0.08
+					}
+					newNarrow[e] = 1.0 - (1.0-pOld)*(1.0-0.50*inc)
+				}
+			}
+		}
+	}
+
+	for e, ee := range g.EdgeBeliefs {
+		if ee.BWLowerMbps >= hiThresh {
+			newNarrow[e] = 0.0
+			delete(g.EdgeUpperBW, e)
+		}
+		if ub, ok := g.EdgeUpperBW[e]; ok {
+			ee.UpperBWMbps = ub.UBMbps
+			ee.UpperBWTsMs = ub.TsMs
+		} else {
+			ee.UpperBWMbps = 0.0
+			ee.UpperBWTsMs = 0.0
+		}
+		ee.NarrowProb = newNarrow[e]
+	}
+	g.EdgeNarrowProb = newNarrow
+}
+
 // ObservePathFeedbackLocked updates path and edge beliefs (caller holds Lock).
 func (g *HostInterfaceGraph) ObservePathFeedbackLocked(fb Feedback) {
 	desc := fb.Desc
@@ -662,6 +816,14 @@ func (g *HostInterfaceGraph) ObservePathFeedbackLocked(fb Feedback) {
 		ent.LossEWMA = 0.98*(ent.LossEWMA*decay) + 0.02
 		ent.LastLossMs = fb.NowMs
 		ent.LastTsMs = fb.NowMs
+		// Composite Delay+ECN+Loss Lock-In SBD: inject causal loss impulse for CoDel/AQM SNR
+		if !fb.IsShadow {
+			estTx := fb.TxTimeMs
+			if !fb.HasTxTime {
+				estTx = fb.NowMs - math.Max(5.0, ent.SRTTMs)
+			}
+			appendLockInSample(ent, estTx, 35.0)
+		}
 		if nEdges > 0 {
 			nf := float64(nEdges)
 			dScale := math.Max(ent.D0Ms, 20.0)
@@ -749,7 +911,9 @@ func (g *HostInterfaceGraph) ObservePathFeedbackLocked(fb Feedback) {
 		nf := math.Max(1.0, float64(nEdges))
 		for _, e := range desc.DirEdges {
 			ee := g.EnsureEdgeLocked(e, priorD0/nf)
-			ee.ProbeCnt++
+			if !fb.IsShadow {
+				ee.ProbeCnt++
+			}
 			if pbw > ee.BWLowerMbps {
 				ee.BWLowerMbps = pbw
 			}
@@ -763,11 +927,6 @@ func (g *HostInterfaceGraph) ObservePathFeedbackLocked(fb Feedback) {
 			} else {
 				ee.BWMbps = 0.5*ee.BWMbps + 0.5*pbw
 			}
-		}
-	} else if fb.IsShadow {
-		nf := math.Max(1.0, float64(nEdges))
-		for _, e := range desc.DirEdges {
-			g.EnsureEdgeLocked(e, priorD0/nf).ProbeCnt++
 		}
 	}
 
@@ -817,64 +976,102 @@ func (g *HostInterfaceGraph) ObservePathFeedbackLocked(fb Feedback) {
 		}
 	}
 
-	// Lock-In transmit-time binned forward queue sample buffer (bounded 4000 ring)
+	// Lock-In transmit-time binned composite congestion sample (forward queue + ECN impulse)
 	if !fb.IsShadow && fb.HasTxTime {
-		if len(ent.LockInSamples) < 4000 {
-			ent.LockInSamples = append(ent.LockInSamples, LockInSample{TxMs: fb.TxTimeMs, QMs: qSample})
-		} else {
-			ent.LockInSamples[ent.LockInHead] = LockInSample{TxMs: fb.TxTimeMs, QMs: qSample}
-			ent.LockInHead = (ent.LockInHead + 1) % 4000
+		compQ := qSample
+		if fb.ECNMarked {
+			compQ += 18.0
 		}
+		appendLockInSample(ent, fb.TxTimeMs, compQ)
 	}
 
 	ent.Obs = ent.Obs*math.Exp(-dt/30000.0) + 1.0
 	g.RecordEdgeAckLocked(desc, fb.NowMs)
 
-	// Online Kaczmarz update across directional edges in E(p) (O(|E(p)|))
+	// O(|E(p)|) Diagonal-Kalman variance-weighted additive edge update:
+	// well-observed edges stay crisp while unobserved edges absorb path innovations immediately.
 	if nEdges == 0 {
 		return
 	}
 	nf := float64(nEdges)
-	predD0, predQ, predZ := 0.0, 0.0, 0.0
+	type edgePre struct {
+		ee     *EdgeBelief
+		edec   float64
+		obsDec float64
+		pD0    float64
+		pQ     float64
+		pZ     float64
+		varE   float64
+	}
+	var stackPre [16]edgePre
+	pre := stackPre[:0]
+	if nEdges > len(stackPre) {
+		pre = make([]edgePre, 0, nEdges)
+	}
+	predD0, predQ, predZ, vSum := 0.0, 0.0, 0.0, 0.0
 	for _, e := range desc.DirEdges {
 		ee := g.EnsureEdgeLocked(e, priorD0/nf)
 		edt := 0.0
 		if ee.LastTsMs > -1e8 && fb.NowMs > ee.LastTsMs {
 			edt = fb.NowMs - ee.LastTsMs
 		}
-		edec := math.Exp(-edt / 6000.0)
-		predD0 += ee.D0Ms
-		predQ += ee.QMs * edec
-		predZ += ee.ZMs * edec
+		edec := 1.0
+		obsDec := ee.Obs
+		if edt > 0 {
+			edec = math.Exp(-edt / 6000.0)
+			obsDec = ee.Obs * math.Exp(-edt/30000.0)
+		}
+		pD0 := ee.D0Ms
+		pQ := ee.QMs * edec
+		pZ := ee.ZMs * edec
+		varE := 1.0 / (obsDec + 1.0)
+		predD0 += pD0
+		predQ += pQ
+		predZ += pZ
+		vSum += varE
+		pre = append(pre, edgePre{ee: ee, edec: edec, obsDec: obsDec, pD0: pD0, pQ: pQ, pZ: pZ, varE: varE})
 	}
 	dScale := math.Max(ent.D0Ms, 20.0)
 	measZ := dScale * (math.Min(math.Max(0.0, ent.LossEWMA-0.001)/0.02, 6.0) + 0.6*math.Min(ent.ECNEWMA/0.05, 4.0))
-	step := 0.35 / nf
 	errD0 := ent.D0Ms - predD0
 	errQ := ent.QMs - predQ
 	errZ := measZ - predZ
+	vSum = math.Max(1e-9, vSum)
+	kScale := vSum / (vSum + 0.25)
 
-	for _, e := range desc.DirEdges {
-		ee := g.EnsureEdgeLocked(e, priorD0/nf)
-		edt := 0.0
-		if ee.LastTsMs > -1e8 && fb.NowMs > ee.LastTsMs {
-			edt = fb.NowMs - ee.LastTsMs
-		}
-		edec := math.Exp(-edt / 6000.0)
-		ee.D0Ms = math.Max(0.5, ee.D0Ms+step*errD0)
-		ee.QMs = math.Max(0.0, ee.QMs*edec+step*errQ)
-		ee.ZMs = math.Max(0.0, ee.ZMs*edec+step*errZ)
-		ee.LossEWMA = ee.LossEWMA * edec * 0.98
-		ecnStep := -0.04 * ee.ECNEWMA * edec
+	for _, pr := range pre {
+		ee := pr.ee
+		ke := kScale * (pr.varE / vSum)
+		ee.D0Ms = math.Max(0.5, pr.pD0+ke*errD0)
+		ee.QMs = math.Max(0.0, pr.pQ+ke*errQ)
+		ee.ZMs = math.Max(0.0, pr.pZ+ke*errZ)
+		ee.LossEWMA = ee.LossEWMA * pr.edec * 0.98
+		ecnStep := -0.04 * ee.ECNEWMA * pr.edec
 		if fb.ECNMarked {
 			ecnStep = 0.10 / nf
 		}
-		ee.ECNEWMA = math.Max(0.0, math.Min(1.0, ee.ECNEWMA*edec+ecnStep))
+		ee.ECNEWMA = math.Max(0.0, math.Min(1.0, ee.ECNEWMA*pr.edec+ecnStep))
 		if !fb.IsShadow {
 			ee.BWMbps = math.Max(0.95*ee.BWMbps, ent.BWMbps)
 		}
-		ee.Obs = ee.Obs*math.Exp(-edt/30000.0) + 1.0
+		ee.Obs = pr.obsDec + 1.0
 		ee.LastTsMs = fb.NowMs
+	}
+
+	// Exact 2-pass Unit-Propagation Bottleneck Elimination + Genuine Capacity-Collapse Decay
+	if fb.PairBWMbps > 0.5 && qSample < 4.0 && ent.QMs < 4.0 {
+		pbw := math.Min(2000.0, fb.PairBWMbps)
+		if len(g.BWObsLog) >= 96 {
+			g.BWObsLog = append(g.BWObsLog[:0], g.BWObsLog[1:]...)
+		}
+		g.BWObsLog = append(g.BWObsLog, BWObsEntry{TsMs: fb.NowMs, DirEdges: desc.DirEdges, PBW: pbw})
+		g.RunBottleneckEliminationLocked(fb.NowMs)
+	} else if !fb.IsShadow && ent.BWMeasured && ent.Obs >= 30.0 && ent.BWMbps < 16.0 && (ent.QMs > 20.0 || ent.LossEWMA > 0.02) {
+		for _, pr := range pre {
+			if pr.ee.BWLowerMbps > 20.0 {
+				pr.ee.BWLowerMbps = 0.90*pr.ee.BWLowerMbps + 0.10*ent.BWMbps
+			}
+		}
 	}
 }
 

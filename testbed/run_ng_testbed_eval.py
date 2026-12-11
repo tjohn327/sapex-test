@@ -216,6 +216,24 @@ def main():
         f"SRTT={qdata['srtt_pre_ms']:.1f}->{qdata['srtt_post_ms']:.1f}ms Lost={qdata['packets_lost']}"
     )
 
+    # ------------------------------------------------------------------
+    # I6f: Real Kernel 1% Random Wireless Loss (Delay-Confirmed Hybrid CC)
+    # ------------------------------------------------------------------
+    print("\n=== [I6f] Real Linux netem 1% Random Wireless Loss (as101 -> as201, 2 trials) ===")
+    set_profile("wireless_loss")
+    i6f = {}
+    for algo in ("sapex-ng", "olia-mp", "single-path"):
+        runs = [run_client("as101", "10.101.0.1", algo, mode="cc", intent="bulk", pkts=8000, rwnd=1024, k=3, dur=18.0, seed=70 + t) for t in range(2)]
+        i6f[algo] = runs
+        print(
+            f"  {algo:14s}: Gp={sum(r['goodput_mbps'] for r in runs)/2:5.2f}M "
+            f"FCT={sum(r['fct_ms'] for r in runs)/2:6.0f}ms "
+            f"GemShare={sum(r['gem_share_pct'] for r in runs)/2:5.1f}% "
+            f"Loss={sum(r['loss_pct'] for r in runs)/2:4.2f}%"
+        )
+    results["I6f_wireless_loss_1pct"] = i6f
+    set_profile("hidden_gems")
+
     with open(OUT_JSON, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\nSaved complete I6 real SCION testbed results to {OUT_JSON}")

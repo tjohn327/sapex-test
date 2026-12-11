@@ -193,6 +193,11 @@ class HostInterfaceGraph:
         self.return_switch_ms = -1e9
         self.io_probe_cnt = {}         # (first_edge, last_edge) -> probe count
 
+        # Unit-propagation bottleneck elimination state (CPE-B / Bayesian tomography)
+        self.bw_obs_log = deque(maxlen=96)  # (ts_ms, dir_edges, pbw_mbps)
+        self.edge_upper_bw = {}             # dir_edge -> (ub_mbps, ts_ms)
+        self.edge_narrow_prob = {}          # dir_edge -> float in [0, 1]
+
     def _edge_entry(self, edge):
         ent = self.edge_beliefs.get(edge)
         if ent is None:
@@ -309,6 +314,62 @@ class HostInterfaceGraph:
             if hp["canary_acks"] >= 3 or hp["state"] == "SUSPECT":
                 hp["state"] = "HEALTHY"
 
+    def _run_bottleneck_elimination(self, now_ms):
+        """
+        2-pass exact Unit-Propagation Bottleneck Elimination + Noisy-OR narrow-edge posterior.
+        When a clean packet-pair observation measures low bottleneck BW and every edge on the
+        path except ONE already has a proven high capacity lower bound, that single unexplained
+        edge is deterministically eliminated (hard upper bound + 0.96 narrow probability).
+        """
+        while self.bw_obs_log and (now_ms - self.bw_obs_log[0][0]) > 15000.0:
+            self.bw_obs_log.popleft()
+        host_best_bw = max(
+            (ps["bw_mbps"] for ps in self.path_stats.values() if ps["bw_measured"]),
+            default=25.0,
+        )
+        hi_thresh = max(22.0, 0.50 * host_best_bw)
+
+        for e, (ub, ts) in list(self.edge_upper_bw.items()):
+            if (now_ms - ts) > 12000.0:
+                del self.edge_upper_bw[e]
+            else:
+                ee = self.edge_beliefs.get(e)
+                if ee is not None and ee["bw_lower_mbps"] >= 1.35 * ub:
+                    del self.edge_upper_bw[e]
+
+        new_narrow = {}
+        for _ in range(2):
+            for _, edges, pbw in self.bw_obs_log:
+                if pbw >= hi_thresh:
+                    continue
+                suspects = []
+                explained = False
+                for e in edges:
+                    ee = self.edge_beliefs.get(e)
+                    lb = ee["bw_lower_mbps"] if ee is not None else 0.0
+                    if lb >= max(22.0, 1.35 * pbw):
+                        continue
+                    ub_info = self.edge_upper_bw.get(e)
+                    if ub_info is not None and ub_info[0] <= 1.25 * pbw:
+                        explained = True
+                    suspects.append(e)
+                if len(suspects) == 1:
+                    e_star = suspects[0]
+                    prev = self.edge_upper_bw.get(e_star)
+                    self.edge_upper_bw[e_star] = (min(prev[0], pbw) if prev else pbw, now_ms)
+                    new_narrow[e_star] = 0.96
+                elif suspects and not explained:
+                    inc = 1.0 / len(suspects)
+                    for e in suspects:
+                        p_old = new_narrow.get(e, 0.08)
+                        new_narrow[e] = 1.0 - (1.0 - p_old) * (1.0 - 0.50 * inc)
+
+        for e, ee in self.edge_beliefs.items():
+            if ee["bw_lower_mbps"] >= hi_thresh:
+                new_narrow[e] = 0.0
+                self.edge_upper_bw.pop(e, None)
+        self.edge_narrow_prob = new_narrow
+
     def observe_path_feedback(
         self,
         p_tuple,
@@ -324,7 +385,7 @@ class HostInterfaceGraph:
         is_shadow=False,
         pair_bw_mbps=None,
     ):
-        """Update direct path cache + O(|E(p)|) Kaczmarz interface-graph beliefs."""
+        """Update direct path cache + O(|E(p)|) Diagonal-Kalman interface-graph beliefs & elimination."""
         ent = self._path_entry(p_tuple)
         dt = max(0.0, now_ms - ent["last_ts"]) if ent["last_ts"] > -1e8 else 0.0
         decay = math.exp(-dt / 6000.0) if dt > 0.0 else 1.0
@@ -336,7 +397,15 @@ class HostInterfaceGraph:
         if is_loss:
             ent["loss_ewma"] = min(1.0, ent["loss_ewma"] * decay + 0.12 * (1.0 - ent["loss_ewma"] * decay))
             ent["last_loss_ms"] = now_ms
-            # Attribute incremental loss to edges along this path via Kaczmarz step
+            # Composite Delay+ECN+Loss Lock-In SBD: inject causal loss impulse for CoDel/AQM SNR
+            if not is_shadow:
+                buf = self.lockin_samples.get(p_tuple)
+                if buf is None:
+                    buf = deque(maxlen=4000)
+                    self.lockin_samples[p_tuple] = buf
+                est_tx = tx_time_ms if tx_time_ms is not None else (now_ms - ent["srtt_ms"])
+                buf.append((float(est_tx), 35.0))
+            # Attribute incremental loss to edges along this path
             for e in edges:
                 ee = self._edge_entry(e)
                 edt = max(0.0, now_ms - ee["last_ts"]) if ee["last_ts"] > -1e8 else 0.0
@@ -455,51 +524,79 @@ class HostInterfaceGraph:
                             ee["bw_lower_mbps"] = max(ee["bw_lower_mbps"], ent["bw_mbps"])
                             ee["narrow_hits"] = 0.0
 
-        # Record lock-in tomography sample (transmit-time binned forward queuing)
+        # Record composite lock-in tomography sample (forward queuing + ECN congestion impulse)
         if not is_shadow and tx_time_ms is not None:
             buf = self.lockin_samples.get(p_tuple)
             if buf is None:
                 buf = deque(maxlen=4000)
                 self.lockin_samples[p_tuple] = buf
-            buf.append((float(tx_time_ms), float(q_sample)))
+            buf.append((float(tx_time_ms), float(q_sample) + (18.0 if ecn_marked else 0.0)))
 
         # Mark physical edges alive
         self.record_edge_ack(p_tuple, now_ms)
 
-        # Online Kaczmarz update across directional edges in E(p) (O(|E(p)|))
-        pred_d0 = 0.0
-        pred_q = 0.0
-        pred_z = 0.0
-        for e in edges:
-            ee = self._edge_entry(e)
-            edt = max(0.0, now_ms - ee["last_ts"]) if ee["last_ts"] > -1e8 else 0.0
-            edec = math.exp(-edt / 6000.0) if edt > 0.0 else 1.0
-            pred_d0 += ee["d0_ms"]
-            pred_q += ee["q_ms"] * edec
-            pred_z += ee["z_ms"] * edec
+        # O(|E(p)|) Diagonal-Kalman variance-weighted additive edge update:
+        # high-confidence (well-observed) edges stay crisp while unknown/unobserved edges
+        # absorb additive path innovations immediately.
+        if edges:
+            pred_d0 = 0.0
+            pred_q = 0.0
+            pred_z = 0.0
+            pre_state = []
+            v_sum = 0.0
+            for e in edges:
+                ee = self._edge_entry(e)
+                edt = max(0.0, now_ms - ee["last_ts"]) if ee["last_ts"] > -1e8 else 0.0
+                edec = math.exp(-edt / 6000.0) if edt > 0.0 else 1.0
+                obs_dec = ee["obs"] * math.exp(-edt / 30000.0)
+                p_d0 = ee["d0_ms"]
+                p_q = ee["q_ms"] * edec
+                p_z = ee["z_ms"] * edec
+                var_e = 1.0 / (obs_dec + 1.0)
+                pred_d0 += p_d0
+                pred_q += p_q
+                pred_z += p_z
+                v_sum += var_e
+                pre_state.append((ee, edec, obs_dec, p_d0, p_q, p_z, var_e))
 
-        err_d0 = ent["d0_ms"] - pred_d0
-        err_q = ent["q_ms"] - pred_q
-        meas_z = d_scale_ref * (
-            min(max(0.0, ent["loss_ewma"] - 0.001) / 0.02, 6.0)
-            + 0.6 * min(ent["ecn_ewma"] / 0.05, 4.0)
-        )
-        err_z = meas_z - pred_z
-        step = 0.35 / n_edges
+            err_d0 = ent["d0_ms"] - pred_d0
+            err_q = ent["q_ms"] - pred_q
+            meas_z = d_scale_ref * (
+                min(max(0.0, ent["loss_ewma"] - 0.001) / 0.02, 6.0)
+                + 0.6 * min(ent["ecn_ewma"] / 0.05, 4.0)
+            )
+            err_z = meas_z - pred_z
+            v_sum = max(1e-9, v_sum)
+            k_scale = v_sum / (v_sum + 0.25)
 
-        for e in edges:
-            ee = self._edge_entry(e)
-            edt = max(0.0, now_ms - ee["last_ts"]) if ee["last_ts"] > -1e8 else 0.0
-            edec = math.exp(-edt / 6000.0) if edt > 0.0 else 1.0
-            ee["d0_ms"] = max(0.5, ee["d0_ms"] + step * err_d0)
-            ee["q_ms"] = max(0.0, ee["q_ms"] * edec + step * err_q)
-            ee["z_ms"] = max(0.0, ee["z_ms"] * edec + step * err_z)
-            ee["loss_ewma"] = ee["loss_ewma"] * edec * 0.96
-            ee["ecn_ewma"] = max(0.0, min(1.0, ee["ecn_ewma"] * edec + (0.10 / n_edges if ecn_marked else -0.04 * ee["ecn_ewma"] * edec)))
-            if not is_shadow:
-                ee["bw_mbps"] = max(0.95 * ee["bw_mbps"], ent["bw_mbps"])
-            ee["obs"] = ee["obs"] * math.exp(-edt / 30000.0) + 1.0
-            ee["last_ts"] = now_ms
+            for ee, edec, obs_dec, p_d0, p_q, p_z, var_e in pre_state:
+                ke = k_scale * (var_e / v_sum)
+                ee["d0_ms"] = max(0.5, p_d0 + ke * err_d0)
+                ee["q_ms"] = max(0.0, p_q + ke * err_q)
+                ee["z_ms"] = max(0.0, p_z + ke * err_z)
+                ee["loss_ewma"] = ee["loss_ewma"] * edec * 0.96
+                ee["ecn_ewma"] = max(0.0, min(1.0, ee["ecn_ewma"] * edec + (0.10 / n_edges if ecn_marked else -0.04 * ee["ecn_ewma"] * edec)))
+                if not is_shadow:
+                    ee["bw_mbps"] = max(0.95 * ee["bw_mbps"], ent["bw_mbps"])
+                ee["obs"] = obs_dec + 1.0
+                ee["last_ts"] = now_ms
+
+            # Exact 2-pass Unit-Propagation Bottleneck Elimination + Genuine Capacity-Collapse Decay
+            if pair_bw_mbps is not None and pair_bw_mbps > 0.5 and q_sample < 4.0 and ent["q_ms"] < 4.0:
+                self.bw_obs_log.append((now_ms, edges, min(2000.0, float(pair_bw_mbps))))
+                self._run_bottleneck_elimination(now_ms)
+            elif (
+                not is_shadow
+                and ent["bw_measured"]
+                and ent["obs"] >= 30
+                and ent["bw_mbps"] < 16.0
+                and (ent["q_ms"] > 20.0 or ent["loss_ewma"] > 0.02)
+            ):
+                # Only decay bw_lower_mbps when active data delivery genuinely collapses under congestion
+                for e in edges:
+                    ee = self._edge_entry(e)
+                    if ee["bw_lower_mbps"] > 20.0:
+                        ee["bw_lower_mbps"] = 0.90 * ee["bw_lower_mbps"] + 0.10 * ent["bw_mbps"]
 
         # Update transit-AS beliefs lightly
         for a in transit_ases:
@@ -886,25 +983,75 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
 
         verified_cands = [x for x in scored if x[2]]
         intent = self._effective_intent(app_instance)
-        prev_anchor = fstate.get("anchor")
-        # On large multi-AS path pools (>12 candidates), once >= 2 verified high-capacity paths
-        # exist in Bulk mode, never let unmeasured-BW (64B-only) candidates crowd out proven
-        # high-capacity trunks (always keeping prev_anchor if healthy!).
+        prev_ws_set = set(fstate.get("working_set", []))
+        # On large multi-AS path pools (>12 candidates) in Bulk mode:
+        # Require >= 2 MUTUALLY non-bridge edge-disjoint high-BW trunks before narrowing to hi-BW only!
+        # Otherwise anchor on the best hi-BW trunk and fill a disjoint verified backup (never collapse to K=1
+        # while Backbone-Anchored Differential Splice is discovering gem #2!), dropping warm hysteresis ONLY
+        # if a warm trunk's measured capacity genuinely collapsed (< 35% of best_meas_bw) or hit >= 2% loss.
         if intent == "bulk" and len(pool_all) > 12 and verified_cands:
-            hi_bw_cands = []
+            e_bridge = set(get_path_topo(pool_all[0])[1])
+            for p in pool_all[1:]:
+                e_bridge &= set(get_path_topo(p)[1])
+                if not e_bridge:
+                    break
             best_meas_bw = max(
                 (graph.path_stats[x[3]]["bw_mbps"] for x in verified_cands if graph.path_stats[x[3]]["bw_measured"]),
                 default=0.0,
             )
+            hi_disj = []
             if best_meas_bw >= 25.0:
-                for x in verified_cands:
-                    pe_x = graph.path_stats[x[3]]
-                    if (pe_x["bw_measured"] and pe_x["bw_mbps"] >= 0.45 * best_meas_bw) or (x[3] == prev_anchor and pe_x["bw_mbps"] >= 0.45 * best_meas_bw):
-                        hi_bw_cands.append(x)
-                if len(hi_bw_cands) >= 2:
-                    verified_cands = hi_bw_cands
+                hi_cands = [
+                    x for x in verified_cands
+                    if graph.path_stats[x[3]]["bw_measured"] and graph.path_stats[x[3]]["bw_mbps"] >= 0.45 * best_meas_bw
+                ]
+                hi_cands.sort(
+                    key=lambda x: x[0] - (
+                        65.0 if (x[3] in prev_ws_set and x[3] not in draining and graph.path_stats[x[3]]["loss_ewma"] < 0.02) else 0.0
+                    )
+                )
+                used_e = set()
+                for x in hi_cands:
+                    pe_e = set(get_path_topo(x[3])[1]) - e_bridge
+                    if not (pe_e & used_e):
+                        hi_disj.append(x[3])
+                        used_e.update(pe_e)
+                        if len(hi_disj) >= self.k_max:
+                            break
+            if len(hi_disj) >= 2:
+                fstate["anchor"] = hi_disj[0]
+                return hi_disj
 
-        prev_ws_set = set(fstate.get("working_set", []))
+            def _bulk_key(x):
+                pe_x = graph.path_stats[x[3]]
+                healthy_warm = (
+                    x[3] in prev_ws_set
+                    and x[3] not in draining
+                    and pe_x["loss_ewma"] < 0.02
+                    and (best_meas_bw < 25.0 or not pe_x["bw_measured"] or pe_x["bw_mbps"] >= 0.35 * best_meas_bw)
+                )
+                return x[0] - (65.0 if healthy_warm else 0.0)
+
+            verified_cands.sort(key=_bulk_key)
+            selected = []
+            used_e = set()
+            if hi_disj:
+                selected.append(hi_disj[0])
+                used_e.update(set(get_path_topo(hi_disj[0])[1]) - e_bridge)
+            for x in verified_cands:
+                p = x[3]
+                if p in selected:
+                    continue
+                pe_e = set(get_path_topo(p)[1]) - e_bridge
+                if not (pe_e & used_e):
+                    selected.append(p)
+                    used_e.update(pe_e)
+                    if len(selected) >= min(self.k_max, 2):
+                        break
+            if selected:
+                fstate["anchor"] = selected[0]
+                return selected
+
         if verified_cands:
             # Working-set hysteresis: give warm active non-draining low-loss subflows a
             # 65 ms stability advantage so normal in-pipe queuing (~10-15 ms) on a full-cwnd
@@ -1353,11 +1500,16 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
         cwnd_max_eff = min(sf.max_cwnd, max(32.0, 1.25 * rwnd_cap))
         cwnd_limited = (sf.inflight + 4 >= 0.70 * ce["cwnd"]) or (ce["cwnd"] <= 20.0)
 
-        # ECN multiplicative decrease (at most once per RTT)
+        # Prague proportional ECN backoff (RFC 9330, at most once per RTT)
         if ecn_marked and (now_ms - ce["last_loss_red_ms"]) >= rtt_ms:
+            pe = graph.path_stats.get(p_tuple)
+            ecn_f = pe["ecn_ewma"] if pe is not None else 0.15
+            beta_ecn = max(0.76, 1.0 - 0.5 * min(0.48, max(0.06, ecn_f)))
+            if n_coupled > 1:
+                beta_ecn = min(beta_ecn, 0.72)
             ce["w_max_saved"] = max(ce["w_max_saved"], ce["cwnd"])
             ce["w_max"] = ce["cwnd"]
-            ce["ssthresh"] = max(4.0, ce["cwnd"] * 0.80)
+            ce["ssthresh"] = max(4.0, ce["cwnd"] * beta_ecn)
             ce["cwnd"] = ce["ssthresh"]
             ce["in_css"] = False
             ce["cubic_epoch_ms"] = None
@@ -1419,8 +1571,16 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                     delta = max(0.0, (ce["w_tcp"] - ce["cwnd"]) / max(ce["cwnd"], 1.0))
                 ce["cwnd"] = min(cwnd_max_eff, max(4.0, ce["cwnd"] + max(delta, 0.01 / max(ce["cwnd"], 1.0))))
 
-        # Smooth BDP-safe inter-packet pacing (drop gain immediately when queuing appears!)
-        if ce["cwnd"] < ce["ssthresh"] and not ce["in_css"] and sf.fwd_queue_ms < 5.0:
+        # Smooth BDP-safe inter-packet pacing: 1.75x Clean-Queue Slow-Start pacing accelerates
+        # short RPCs and 2nd-gem ramp, dropping immediately to 1.05/1.00 as queuing appears!
+        if (
+            ce["cwnd"] < ce["ssthresh"]
+            and not ce["in_css"]
+            and sf.fwd_queue_ms < 2.5
+            and (sf.latest_rtt_ms - sf.min_rtt_ms) < 3.0
+        ):
+            pace_gain = 1.75
+        elif ce["cwnd"] < ce["ssthresh"] and not ce["in_css"] and sf.fwd_queue_ms < 5.0:
             pace_gain = 1.15
         elif sf.fwd_queue_ms >= 8.0:
             pace_gain = 1.00
@@ -1435,12 +1595,18 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
         ce = self._cc_entry(fstate, p_tuple, sf)
         rtt_ms = max(5.0, sf.srtt_ms)
         if (now_ms - ce["last_loss_red_ms"]) >= rtt_ms:
-            beta = 0.70
-            ce["w_max_saved"] = max(ce["w_max_saved"], ce["cwnd"])
-            if ce["cwnd"] < ce["w_max"]:
-                ce["w_max"] = ce["cwnd"] * (1.0 + beta) / 2.0
+            q_eff = max(sf.fwd_queue_ms, max(0.0, sf.latest_rtt_ms - sf.min_rtt_ms))
+            is_random_non_cong = (q_eff < 3.5) and (sf.total_acked >= 12)
+            if is_random_non_cong:
+                beta = 0.94
+                ce["w_max"] = max(ce["w_max"], ce["cwnd"])
             else:
-                ce["w_max"] = ce["cwnd"]
+                beta = 0.70
+                ce["w_max_saved"] = max(ce["w_max_saved"], ce["cwnd"])
+                if ce["cwnd"] < ce["w_max"]:
+                    ce["w_max"] = ce["cwnd"] * (1.0 + beta) / 2.0
+                else:
+                    ce["w_max"] = ce["cwnd"]
             ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
             ce["cwnd"] = ce["ssthresh"]
             ce["in_css"] = False
@@ -1733,6 +1899,122 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
     def _maybe_send_shadow_probe(self, healthy, draining, active_set, graph, fstate, now_ms, scored_map, app_instance):
         if not self.enable_shadow_probing or app_instance is None:
             return
+
+        # Phase 2 (Backbone-Anchored Differential Splice Probing on large Bulk DAGs > 20 paths):
+        # Once >= 1 proven high-BW edge exists in E_hi, prune unit-propagated narrow edges E_nar,
+        # immediately verify fully-proven E_hi disjoint paths in 1 RTT, and test minimal 1-2 hop
+        # unknown-edge splices grafted onto E_hi until >= 2 disjoint high-BW trunks are active!
+        intent = self._effective_intent(app_instance)
+        if intent == "bulk" and len(healthy) > 20:
+            host_best_bw = max(
+                (ps["bw_mbps"] for ps in graph.path_stats.values() if ps["bw_measured"]),
+                default=0.0,
+            )
+            hi_thresh = max(25.0, 0.55 * host_best_bw)
+            e_hi = set()
+            e_nar = set()
+            if host_best_bw >= 25.0:
+                for e, ee in graph.edge_beliefs.items():
+                    if ee["bw_lower_mbps"] >= hi_thresh:
+                        e_hi.add(e)
+                for e, (ub, ts) in graph.edge_upper_bw.items():
+                    if (now_ms - ts) <= 12000.0 and ub < hi_thresh:
+                        e_nar.add(e)
+
+            if e_hi:
+                hi_active = 0
+                hi_active_edges = set()
+                for ap in active_set:
+                    pe_a = graph.path_stats.get(ap)
+                    if pe_a is not None and pe_a["bw_measured"] and pe_a["bw_mbps"] >= hi_thresh:
+                        hi_active += 1
+                        hi_active_edges.update(get_path_topo(ap)[1])
+
+                need_more = (hi_active < min(self.k_max, 2))
+                eff_interval = 60.0 if (need_more and graph.shadow_probes_sent < 95) else self.shadow_probe_interval_ms
+                if (now_ms - graph.last_shadow_probe_ms) < eff_interval:
+                    return
+
+                active_lookup = set(active_set)
+                explore_pool = [p for p in healthy if p not in draining and p not in active_lookup]
+                if not explore_pool:
+                    return
+
+                pair_sz = 512
+                use_pair = True
+                probe_bytes_each = 2 * pair_sz
+                budget_frac = 0.015
+                cold_allowance = 56
+                if graph.shadow_probes_sent >= cold_allowance:
+                    total_data_bytes = max(1, getattr(app_instance, "packets_sent", 0) * getattr(app_instance, "packet_size_bytes", 1500))
+                    if getattr(app_instance, "shadow_probe_bytes_sent", 0) + probe_bytes_each > budget_frac * total_data_bytes:
+                        use_pair = False
+                        probe_bytes_each = 64
+                        if getattr(app_instance, "shadow_probe_bytes_sent", 0) + probe_bytes_each > budget_frac * total_data_bytes:
+                            return
+
+                burst = 5 if (need_more and graph.shadow_probes_sent < 85) else 1
+                sent_any = False
+                tested_unk_tick = set()
+                for _ in range(burst):
+                    best_p = None
+                    best_sc = -1e18
+                    for p in explore_pool:
+                        pe = graph.path_stats.get(p)
+                        if pe is not None and (now_ms - pe["last_probe_ms"]) < 2500.0:
+                            continue
+                        dir_e, undir_e, _ = get_path_topo(p)
+                        if not dir_e or any(e in e_nar for e in dir_e):
+                            continue
+
+                        unk = [e for e in dir_e if e not in e_hi]
+                        n_unk = len(unk)
+                        is_disj = not bool(undir_e & hi_active_edges)
+
+                        if n_unk == 0 and is_disj:
+                            unver_b = 800.0 if (pe is None or not pe["bw_measured"]) else 100.0
+                            sc = 20000.0 + unver_b - 0.2 * scored_map[p][0]
+                        elif n_unk > 0 and need_more:
+                            fresh = [e for e in unk if e not in tested_unk_tick]
+                            if not fresh:
+                                continue
+                            disj_unk = sum(1 for e in fresh if undirected_edge(e) not in hi_active_edges)
+                            if disj_unk == 0:
+                                continue
+                            nar_risk = sum(graph.edge_narrow_prob.get(e, 0.0) for e in unk)
+                            avg_pcnt = sum((graph.edge_beliefs[e]["probe_cnt"] if e in graph.edge_beliefs else 0) for e in fresh) / len(fresh)
+                            sc = (
+                                3000.0 / (n_unk + 0.35)
+                                + 350.0 * disj_unk
+                                - 650.0 * nar_risk
+                                - 220.0 * avg_pcnt
+                                + (120.0 if is_disj else 0.0)
+                            )
+                        else:
+                            sc = -500.0
+
+                        if sc > best_sc:
+                            best_sc = sc
+                            best_p = p
+
+                    if best_p is None or best_sc < 0.0:
+                        break
+                    pe = graph._path_entry(best_p, prior_d0_ms=self._static_prior_ms(best_p))
+                    pe["last_probe_ms"] = now_ms
+                    nonce = app_instance.send_shadow_probe(list(best_p), packet_pair=use_pair, pair_size=pair_sz)
+                    if nonce is not None:
+                        graph.shadow_probes_sent += 1
+                        graph.active_shadow_nonces[nonce] = {"path": best_p, "kind": "explore"}
+                        for e in get_path_topo(best_p)[0]:
+                            if e not in e_hi:
+                                tested_unk_tick.add(e)
+                        sent_any = True
+                if sent_any:
+                    graph.last_shadow_probe_ms = now_ms
+                return
+
+        # Phase 1 (before any high-BW edge is proven, or smaller pools / non-Bulk):
+        # Fast stratified (ingress, egress) + unseen-edge exploration sweep.
         eff_interval = min(self.shadow_probe_interval_ms, 80.0) if (len(healthy) > 20 and graph.shadow_probes_sent < 65) else self.shadow_probe_interval_ms
         if (now_ms - graph.last_shadow_probe_ms) < eff_interval:
             return
@@ -2344,7 +2626,14 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
             else:
                 sf.cwnd_cap = None
                 sf.cwnd = max(4.0, ce["cwnd"])
-                if ce["cwnd"] < ce["ssthresh"] and not ce.get("in_css", False) and sf.fwd_queue_ms < 5.0:
+                if (
+                    ce["cwnd"] < ce["ssthresh"]
+                    and not ce.get("in_css", False)
+                    and sf.fwd_queue_ms < 2.5
+                    and (sf.latest_rtt_ms - sf.min_rtt_ms) < 3.0
+                ):
+                    pace_gain = 1.75
+                elif ce["cwnd"] < ce["ssthresh"] and not ce.get("in_css", False) and sf.fwd_queue_ms < 5.0:
                     pace_gain = 1.15
                 elif sf.fwd_queue_ms >= 8.0:
                     pace_gain = 1.00
@@ -2393,6 +2682,10 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
         host_id = str(host) if host is not None else "default"
         graph = self.get_host_graph(host_id)
         pt = tuple(path)
+        pe_before = graph.path_stats.get(pt)
+        q_before = pe_before["q_ms"] if pe_before is not None else 0.0
+        ecn_before = pe_before["ecn_ewma"] if pe_before is not None else 0.0
+        obs_before = pe_before["obs"] if pe_before is not None else 0
         graph.observe_path_feedback(
             pt,
             now_ms,
@@ -2405,16 +2698,20 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
             w_q=self.w_q,
         )
         # RFC 9002 Section 7.3.2: at most ONE multiplicative backoff per congestion recovery epoch!
+        # Delay-Confirmed Loss Disambiguation: only when forward queue is genuinely empty
+        # (q_before < 3.5 ms, ecn_before < 0.02, obs >= 12) and the path is uncoupled (n_c == 1)
+        # treat the drop as non-congestion wireless/bit loss (gentle beta=0.94, preserve w_max).
         if is_loss and self.cc_adapter == "unified":
             pe = graph.path_stats.get(pt)
-            rtt_ms = max(5.0, pe["srtt_ms"]) if pe else 40.0
+            srtt_ms = max(5.0, pe["srtt_ms"]) if pe else 40.0
+            is_random_non_cong = (q_before < 3.5) and (ecn_before < 0.02) and (obs_before >= 12)
             for (h_id, _), fstate in self._flow_state.items():
                 if h_id == host_id and pt in fstate["cc_state"]:
                     ce = fstate["cc_state"][pt]
                     sent_after_recovery = (
                         tx_time_ms is None or float(tx_time_ms) > ce["last_loss_red_ms"]
                     )
-                    if sent_after_recovery and (now_ms - ce["last_loss_red_ms"]) >= rtt_ms:
+                    if sent_after_recovery and (now_ms - ce["last_loss_red_ms"]) >= srtt_ms:
                         # Coupled multiplicative decrease only over UNCAPPED shared-bottleneck peers!
                         n_c = 1
                         for q_p in fstate.get("weights", {}):
@@ -2425,18 +2722,28 @@ class SAPEXNGAlgorithm(PathSelectionAlgorithm):
                                 pk_c = frozenset((pt, q_p))
                                 if pk_c in graph.latent_pairs and now_ms < graph.latent_pairs[pk_c]["expiry_ms"]:
                                     n_c += 1
-                        beta = 0.56 if n_c > 1 else 0.70
-                        ce["w_max_saved"] = max(ce["w_max_saved"], ce["cwnd"])
-                        if ce["cwnd"] < ce["w_max"]:
-                            ce["w_max"] = ce["cwnd"] * (1.0 + beta) / 2.0
+                        if is_random_non_cong and n_c == 1:
+                            beta = 0.94
+                            ce["w_max"] = max(ce["w_max"], ce["cwnd"])
+                            if ce["cwnd"] >= ce["ssthresh"]:
+                                ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
+                                ce["cwnd"] = ce["ssthresh"]
+                            else:
+                                # Preserve Slow Start when pipe is provably empty (q_before < 3.5 ms)!
+                                ce["cwnd"] = max(4.0, ce["cwnd"] * beta)
                         else:
-                            ce["w_max"] = ce["cwnd"]
-                        ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
-                        ce["cwnd"] = ce["ssthresh"]
+                            beta = 0.56 if n_c > 1 else 0.70
+                            ce["w_max_saved"] = max(ce["w_max_saved"], ce["cwnd"])
+                            if ce["cwnd"] < ce["w_max"]:
+                                ce["w_max"] = ce["cwnd"] * (1.0 + beta) / 2.0
+                            else:
+                                ce["w_max"] = ce["cwnd"]
+                            ce["ssthresh"] = max(4.0, ce["cwnd"] * beta)
+                            ce["cwnd"] = ce["ssthresh"]
                         ce["in_css"] = False
                         ce["cubic_epoch_ms"] = None
                         ce["last_loss_red_ms"] = now_ms
-                        ce["rate_b_ms"] = max(15.0, 1.02 * (ce["cwnd"] * packet_size) / rtt_ms)
+                        ce["rate_b_ms"] = max(15.0, 1.02 * (ce["cwnd"] * packet_size) / srtt_ms)
 
     def on_causal_ack_hook(self, host_id, p_tuple, now_ms, app_instance=None):
         if app_instance is None or self.cc_adapter != "unified":

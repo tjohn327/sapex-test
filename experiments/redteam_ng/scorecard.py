@@ -759,6 +759,108 @@ def run_i5_rev_drops_and_bbr():
     return pass_5a and pass_5b and pass_5c
 
 
+# ---------------------------------------------------------------------------
+# V2 Stress Checks: 1% Wireless Loss, CoDel+ECN SBD, Corridor Collapse, Equalized CBR
+# ---------------------------------------------------------------------------
+
+def run_v2_stress_checks():
+    print("\n=== [V2] Wireless Random Loss, CoDel+ECN SBD, Mid-Flow Shift, & Equalized CBR ===")
+    # V2a: 1% random wireless loss on BOTH 40 Mbps trunks
+    tp_rl = _write_temp_topo(_make_skew_topo(bw_fast=40, bw_slow=40, d_fast=20, d_mid=26, d_slow=35))
+    paths_sk = _skew_paths()[:2]
+
+    def _run_wireless(algo_fn, rev_pol):
+        random.seed(61)
+        env = simpy.Environment()
+        topo = Topology(env, tp_rl)
+        for src_r, dst_r in [("1-ff00:0:110-br-1", "1-ff00:0:111-br-1"), ("1-ff00:0:110-br-1", "1-ff00:0:112-br-1")]:
+            lk = topo.get_node(src_r).ports[dst_r]
+            orig_enq = lk.enqueue
+            rng_l = random.Random(6100 + hash((src_r, dst_r)) % 1000)
+            def _wrap(pkt, _orig=orig_enq, _r=rng_l):
+                if getattr(pkt, "seq_num", None) is not None and not getattr(pkt, "is_ack", False) and _r.random() < 0.01:
+                    if pkt.loss_callback:
+                        pkt.loss_callback(pkt)
+                    return False
+                return _orig(pkt)
+            lk.enqueue = _wrap
+        algo = algo_fn(topo)
+        _inject_paths(algo, "1-ff00:0:110", "1-ff00:0:120", paths_sk)
+        mc = MetricsCollector()
+        app = Application(
+            env, "rl", topo.get_host("1-ff00:0:110,10.0.1.1"), topo.get_host("1-ff00:0:120,10.0.2.1"),
+            algo, {"name": "rl", "num_packets": 4000, "start_time_ms": 0, "transport_mode": "cc"},
+            {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+            rwnd_packets=1024, reverse_path_policy=rev_pol,
+        )
+        env.process(app.run())
+        _quiet_run(env, until=12000)
+        return _flow_m(mc, "rl")
+
+    sp_rl = _run_wireless(lambda t: LowestLatencyCubicAlgorithm(t), "symmetric")
+    ng_rl = _run_wireless(lambda t: SAPEXNGAlgorithm(t, seed=61), "cleanest")
+    os.remove(tp_rl)
+
+    # V2b: Opaque intra-AS CoDel+ECN shared bottleneck (5 seeds)
+    op1 = ["1-ff00:0:110-br-1", "1-ff00:0:115-br-in1", "1-ff00:0:115-br-mid1", "1-ff00:0:115-br-mid2", "1-ff00:0:116-br-1", "1-ff00:0:120-br-1"]
+    op2 = ["1-ff00:0:110-br-1", "1-ff00:0:115-br-in2", "1-ff00:0:115-br-mid1", "1-ff00:0:115-br-mid2", "1-ff00:0:117-br-1", "1-ff00:0:120-br-1"]
+    codel_det = 0
+    for s in range(5):
+        tp_ce = _write_temp_topo(_make_opaque_or_bridge_topo(shared_intra_bw=40, n_hosts=2))
+        random.seed(700 + s)
+        env = simpy.Environment()
+        topo = Topology(env, tp_ce)
+        lk_m = topo.get_node("1-ff00:0:115-br-mid1").ports["1-ff00:0:115-br-mid2"]
+        lk_m.aqm_mode = "codel"
+        lk_m.ecn_threshold_fraction = 0.0
+        algo = SAPEXNGAlgorithm(topo, seed=700 + s)
+        _inject_paths(algo, "1-ff00:0:110", "1-ff00:0:120", [op1, op2])
+        mc = MetricsCollector()
+        app = Application(
+            env, "ce", topo.get_host("1-ff00:0:110,10.0.1.1"), topo.get_host("1-ff00:0:120,10.0.2.1"),
+            algo, {"name": "ce", "num_packets": 4000, "start_time_ms": 0, "transport_mode": "cc"},
+            {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+            rwnd_packets=512, reverse_path_policy="cleanest",
+        )
+        env.process(app.run())
+        _quiet_run(env, until=10000)
+        os.remove(tp_ce)
+        if algo.get_host_graph("1-ff00:0:110,10.0.1.1").lockin_confirmed_pairs > 0:
+            codel_det += 1
+
+    # V2c: Propagation-equalized flowlet CBR reordering depth reduction
+    tp_eq = _write_temp_topo(_make_skew_topo(bw_fast=40, bw_slow=40, d_fast=20, d_mid=45, d_slow=60))
+    cbr_res = {}
+    for om in ("default", "equalized"):
+        random.seed(52)
+        env = simpy.Environment()
+        topo = Topology(env, tp_eq)
+        lk_c = topo.get_node("1-ff00:0:110-br-1").ports["1-ff00:0:112-br-1"]
+        lk_c.aqm_mode = "codel"
+        lk_c.ecn_threshold_fraction = 0.0
+        algo = SAPEXNGAlgorithm(topo, seed=52)
+        _inject_paths(algo, "1-ff00:0:110", "1-ff00:0:120", paths_sk)
+        mc = MetricsCollector()
+        app = Application(
+            env, "cbr", topo.get_host("1-ff00:0:110,10.0.1.1"), topo.get_host("1-ff00:0:120,10.0.2.1"),
+            algo, {"name": "cbr", "num_packets": 3500, "start_time_ms": 0, "rate_mbps": 55.0, "transport_mode": "cbr"},
+            {"latencies": [], "packet_loss": 0}, metrics_collector=mc, strict_causal=True,
+            reverse_path_policy="cleanest", datagram_order=om,
+        )
+        env.process(app.run())
+        _quiet_run(env, until=9000)
+        cbr_res[om] = _flow_m(mc, "cbr")
+    os.remove(tp_eq)
+
+    pass_v2a = ng_rl["goodput_mbps"] >= 35.0 and ng_rl["goodput_mbps"] >= 3.0 * sp_rl["goodput_mbps"]
+    pass_v2b = codel_det >= 5
+    pass_v2c = cbr_res["equalized"]["loss_rate_percent"] <= 0.1 and cbr_res["equalized"]["reorder_depth_p95"] <= 0.4 * max(1, cbr_res["default"]["reorder_depth_p95"])
+    print(f"  V2a 1% Wireless Loss  : Single-Path CUBIC={sp_rl['goodput_mbps']:.2f} Mbps | SAPEX-NG v2={ng_rl['goodput_mbps']:.2f} Mbps ({ng_rl['goodput_mbps']/max(sp_rl['goodput_mbps'],0.1):.1f}x) -> {'PASS' if pass_v2a else 'FAIL'}")
+    print(f"  V2b Opaque CoDel+ECN  : Lock-In SBD Recall={codel_det}/5 ({20*codel_det}%) -> {'PASS' if pass_v2b else 'FAIL'}")
+    print(f"  V2c Equalized CBR     : Default ooo_p95={cbr_res['default']['reorder_depth_p95']} -> Equalized ooo_p95={cbr_res['equalized']['reorder_depth_p95']} (loss={cbr_res['equalized']['loss_rate_percent']:.2f}%) -> {'PASS' if pass_v2c else 'FAIL'}")
+    return pass_v2a and pass_v2b and pass_v2c
+
+
 def main():
     t0 = time.time()
     results = {
@@ -767,6 +869,7 @@ def main():
         "I3_MultiHostSBD": run_i3_multihost_sbd(),
         "I4_ZeroTrustExpiry": run_i4_zero_trust_and_expiry(),
         "I5_RevDropsAQMBBR": run_i5_rev_drops_and_bbr(),
+        "V2_WirelessCoDelCBR": run_v2_stress_checks(),
     }
     print("\n================ SAPEX-NG INVARIANT SCORECARD ================")
     for k, ok in results.items():

@@ -489,7 +489,11 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 	// Build controller configuration matching requested algorithm mode
 	hostG := opts.HostGraph
 	if hostG == nil {
-		hostG = graph.NewHostInterfaceGraph(localIA.String()+","+localAddrPort.String(), opts.Seed+time.Now().UnixNano()%1000)
+		seed := opts.Seed
+		if seed == 0 {
+			seed = time.Now().UnixNano()
+		}
+		hostG = graph.NewHostInterfaceGraph(localIA.String()+","+localAddrPort.String(), seed)
 	}
 	cfg := controller.DefaultConfig()
 	cfg.KMax = opts.KMax
@@ -995,7 +999,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				}
 				newCwnd, newRate := ctrl.OnDataAck("main", desc, controller.SubflowView{
 					PathID: desc.ID, Cwnd: sf.cwnd, Inflight: len(sf.inflight),
-					SRTTMs: sf.srttMs, MinRTTMs: sf.minRttMs, FwdQueueMs: sf.fwdQueueMs,
+					SRTTMs: sf.srttMs, MinRTTMs: sf.minRttMs, LatestRTTMs: rttMs, FwdQueueMs: sf.fwdQueueMs,
 					DeliveryRateBms: sf.deliveryRateBms, TotalAcked: sf.totalAcked,
 				}, tNow, ecn, opts.RwndPackets, peers)
 				if !sf.hasCap && newCwnd > 0 {

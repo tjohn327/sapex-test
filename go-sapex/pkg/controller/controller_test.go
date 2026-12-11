@@ -151,6 +151,115 @@ func TestBDPGateAndPluggableOLIAAdapter(t *testing.T) {
 	}
 }
 
+func TestDelayConfirmedLossAndBackboneSpliceV2(t *testing.T) {
+	now := time.Now()
+	g := graph.NewHostInterfaceGraph("host-cc-v2", 17)
+	cfg := DefaultConfig()
+	cfg.KMax = 3
+	cfg.Intent = IntentBulk
+	ctrl := NewController(g, cfg)
+
+	p := graph.NewPathDescriptor("p1", []graph.DirEdge{
+		{From: "S#1", To: "M1#1"}, {From: "M1#1", To: "D#1"},
+	}, []string{"M1"}, 1472, now.Add(time.Minute), 20, 0, nil)
+
+	// Warm 20 clean ACKs (QMs == 0, ECNEWMA == 0)
+	for i := 0; i < 20; i++ {
+		tMs := 100.0 + float64(i)*5.0
+		g.ObservePathFeedback(graph.Feedback{
+			Desc: p, NowMs: tMs, HasRTT: true, RTTMs: 40, HasRelOWD: true, RelOWDMs: 20,
+			PacketSize: 1400, HasTxTime: true, TxTimeMs: tMs - 30.0,
+		})
+	}
+	// Trigger initial Tick & seed cwnd=100
+	_ = ctrl.Tick(FlowContext{FlowID: "f1", TransportMode: "cc", RemainingPackets: 5000}, []*graph.PathDescriptor{p}, now, 200)
+	ctrl.mu.Lock()
+	ctrl.flows["f1"].ccStates["p1"].Cwnd = 100.0
+	ctrl.flows["f1"].ccStates["p1"].WMax = 100.0
+	ctrl.flows["f1"].ccStates["p1"].SSThresh = 200.0
+	ctrl.mu.Unlock()
+
+	// 1. Clean-queue slow-start pacing should apply 1.25x 1-BDP-safe gain
+	_, paceClean := ctrl.OnDataAck("f1", p, SubflowView{
+		PathID: "p1", Cwnd: 100, Inflight: 90, SRTTMs: 40, MinRTTMs: 40, LatestRTTMs: 40.5, FwdQueueMs: 0.5,
+	}, 210, false, 1024, nil)
+	expectedBase := (101.0 * 1400.0) / 40.0
+	if paceClean < 1.20*expectedBase {
+		t.Fatalf("expected 1.25x clean-SS pacing (~%.1f B/ms), got %.1f", 1.25*expectedBase, paceClean)
+	}
+
+	// 2. Random wireless drop with empty queue (QMs < 4.5 ms) -> gentle beta=0.94, WMax & SSThresh preserved!
+	ctrl.mu.Lock()
+	ctrl.flows["f1"].ccStates["p1"].Cwnd = 100.0
+	ctrl.flows["f1"].ccStates["p1"].WMax = 100.0
+	ctrl.flows["f1"].ccStates["p1"].SSThresh = 200.0
+	ctrl.mu.Unlock()
+	cwndAfterRand, _ := ctrl.OnDataLoss("f1", p, 220, 200, true, 40)
+	if math.Abs(cwndAfterRand-94.0) > 0.5 {
+		t.Fatalf("expected delay-confirmed random loss cwnd ~94.0, got %.2f", cwndAfterRand)
+	}
+	ctrl.mu.Lock()
+	ssAfterRand := ctrl.flows["f1"].ccStates["p1"].SSThresh
+	ctrl.mu.Unlock()
+	if math.Abs(ssAfterRand-200.0) > 0.5 {
+		t.Fatalf("expected clean-pipe Slow Start SSThresh=200.0 preserved on random wireless loss, got %.2f", ssAfterRand)
+	}
+
+	// 3. Genuine congested FIFO drop (QMs >= 15 ms) -> standard RFC 8312 beta=0.70 and SSThresh collapsed!
+	for i := 0; i < 15; i++ {
+		tMs := 260.0 + float64(i)*5.0
+		g.ObservePathFeedback(graph.Feedback{
+			Desc: p, NowMs: tMs, HasRTT: true, RTTMs: 70, HasRelOWD: true, RelOWDMs: 45,
+			PacketSize: 1400, HasTxTime: true, TxTimeMs: tMs - 50.0,
+		})
+	}
+	ctrl.mu.Lock()
+	ctrl.flows["f1"].ccStates["p1"].Cwnd = 100.0
+	ctrl.flows["f1"].ccStates["p1"].WMax = 100.0
+	ctrl.flows["f1"].ccStates["p1"].SSThresh = 200.0
+	ctrl.flows["f1"].ccStates["p1"].LastLossRedMs = -1e9
+	ctrl.mu.Unlock()
+	cwndAfterCong, _ := ctrl.OnDataLoss("f1", p, 350, 320, true, 70)
+	if math.Abs(cwndAfterCong-70.0) > 0.5 {
+		t.Fatalf("expected congested FIFO loss cwnd ~70.0, got %.2f", cwndAfterCong)
+	}
+	ctrl.mu.Lock()
+	ssAfterCong := ctrl.flows["f1"].ccStates["p1"].SSThresh
+	ctrl.mu.Unlock()
+	if math.Abs(ssAfterCong-70.0) > 0.5 {
+		t.Fatalf("expected congested FIFO loss SSThresh ~70.0, got %.2f", ssAfterCong)
+	}
+
+	// 4. Backbone-Anchored Differential Splice on 500-path DAG:
+	// Once gem A (a=2,b=3,c=3,d=3) is active and gem B's edges are proven E_hi, Priority 1 MUST probe gem B!
+	cands := build500SCIONPaths(now)
+	g5 := graph.NewHostInterfaceGraph("host-splice", 42)
+	ctrl5 := NewController(g5, cfg)
+	// Find gem A (a=2,b=3,c=3,d=3) and completely disjoint gem B (a=3,b=4,c=4,d=4)
+	gemA := cands[2*125+3*25+3*5+3]
+	gemB := cands[3*125+4*25+4*5+4]
+	g5.ObservePathFeedback(graph.Feedback{Desc: gemA, NowMs: 100, HasRTT: true, RTTMs: 60, HasRelOWD: true, RelOWDMs: 30, PairBWMbps: 55.0})
+	// Prove all edges of gemB individually via spliced high-BW observations, without measuring gemB itself!
+	g5.Lock()
+	for _, de := range gemB.DirEdges {
+		ee := g5.EnsureEdgeLocked(de, 10.0)
+		ee.BWLowerMbps = 55.0
+		ee.Obs = 5.0
+	}
+	g5.Unlock()
+	tr := ctrl5.Tick(FlowContext{FlowID: "sp", TransportMode: "cc", RemainingPackets: 9000, RwndPackets: 1024}, cands, now, 300)
+	foundGemB := false
+	for _, pr := range tr.Probes {
+		if pr.Desc.ID == gemB.ID {
+			foundGemB = true
+			break
+		}
+	}
+	if !foundGemB {
+		t.Fatalf("expected Backbone-Anchored Splice Priority 1 to probe fully-proven disjoint gemB immediately, got %d probes", len(tr.Probes))
+	}
+}
+
 // TestTick500PathsLatencyUnder100us directly enforces Invariant I2 (<100 us mean control tick at 500 SCION paths!).
 func TestTick500PathsLatencyUnder100us(t *testing.T) {
 	now := time.Now()

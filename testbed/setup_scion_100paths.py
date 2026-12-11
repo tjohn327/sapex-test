@@ -145,15 +145,16 @@ def teardown(workdir):
         run(f"sudo ip link del v{b}_{a} 2>/dev/null || true", check=False)
 
 
-def apply_tc(ns, dev, delay_ms, rate_mbps, aqm="tbf", ecn=False):
+def apply_tc(ns, dev, delay_ms, rate_mbps, aqm="tbf", ecn=False, loss_pct=0.0):
     run(f"sudo ip netns exec {ns} tc qdisc del dev {dev} root 2>/dev/null || true", check=False)
     # Exact physical packet-by-packet link serialization via netem rate (zero 32KB token-bucket burst artifact!).
     # netem limit accounts for both in-flight propagation pipe + 1-BDP FIFO buffer.
     pkt_limit = max(96, int(rate_mbps * 1_000_000 / 8.0 * (3.0 * max(delay_ms, 10) / 1000.0) / 1200.0))
+    loss_str = f" loss {loss_pct:.2f}%" if loss_pct > 0.0 else ""
     if aqm == "fq_codel":
         run(
             f"sudo ip netns exec {ns} tc qdisc add dev {dev} root handle 1: netem "
-            f"delay {delay_ms}ms rate {rate_mbps}mbit limit {pkt_limit * 2}"
+            f"delay {delay_ms}ms rate {rate_mbps}mbit{loss_str} limit {pkt_limit * 2}"
         )
         ecn_str = "ecn" if ecn else "noecn"
         run(
@@ -163,7 +164,7 @@ def apply_tc(ns, dev, delay_ms, rate_mbps, aqm="tbf", ecn=False):
     else:
         run(
             f"sudo ip netns exec {ns} tc qdisc add dev {dev} root handle 1: netem "
-            f"delay {delay_ms}ms rate {rate_mbps}mbit limit {pkt_limit}"
+            f"delay {delay_ms}ms rate {rate_mbps}mbit{loss_str} limit {pkt_limit}"
         )
 
 
@@ -196,6 +197,12 @@ def configure_profile(profile):
         apply_tc("as133", "v133_123", 11, 55, aqm="fq_codel", ecn=False)
         apply_tc("as122", "v122_132", 11, 55, aqm="tbf", ecn=False)
         apply_tc("as132", "v132_122", 11, 55, aqm="tbf", ecn=False)
+    elif profile == "wireless_loss":
+        # Hidden gems base topology + 1% random wireless bit loss on all as101 uplinks!
+        for a, _, _, b, _, _, _, d, r, aqm in LINKS:
+            lp = 1.0 if a == "101" else 0.0
+            apply_tc(f"as{a}", f"v{a}_{b}", d, r, aqm=aqm, loss_pct=lp)
+            apply_tc(f"as{b}", f"v{b}_{a}", d, r, aqm=aqm, loss_pct=0.0)
     print(f"Applied tc profile '{profile}'.")
 
 
