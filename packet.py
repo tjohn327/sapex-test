@@ -40,6 +40,12 @@ class Packet:
         is_audit=False,
         audit_nonce=None,
         deadline_ms=None,
+        is_shadow_probe=False,
+        probe_pair_id=None,
+        probe_pair_idx=0,
+        ack_pair_disp_ms=None,
+        reply_path_hint=None,
+        path_expiry_ms=None,
     ):
         self.source = source
         self.destination = destination
@@ -68,6 +74,12 @@ class Packet:
         self.is_audit = is_audit
         self.audit_nonce = audit_nonce
         self.deadline_ms = deadline_ms
+        self.is_shadow_probe = is_shadow_probe
+        self.probe_pair_id = probe_pair_id
+        self.probe_pair_idx = probe_pair_idx
+        self.ack_pair_disp_ms = ack_pair_disp_ms
+        self.reply_path_hint = reply_path_hint
+        self.path_expiry_ms = path_expiry_ms
 
     def clone(self):
         return copy.deepcopy(self)

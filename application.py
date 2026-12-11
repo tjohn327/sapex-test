@@ -107,7 +107,13 @@ class Application:
         self._rx_pending_acks = {}       # receiver: path_tuple -> list of un-reported path_seqs
         self._rx_delivered_set = set()   # receiver: stream seqs received
         self._rx_rcv_nxt = 0             # receiver: contiguous in-order stream seq frontier
+        self._rx_path_last_seen_ms = {}  # receiver: path_tuple -> last seen timestamp
+        self._rx_path_owd_ewma = {}      # receiver: path_tuple -> relative OWD EWMA
+        self._rx_probe_pair_first_ms = {}  # receiver: probe_pair_id -> first packet rx_ms
         self._audit_counter = 0
+        self.shadow_probe_bytes_sent = 0
+        self.shadow_probe_count = 0
+        self.expiry_drops = 0
         # Lookahead sequence allocation state for 'deskew'
         self._head_seq = 0
         self._sent_ahead = set()
@@ -296,6 +302,83 @@ class Application:
         self._path_next_pn[path_tuple] = pn + 1
         return pn
 
+    def send_shadow_probe(self, path_list, nonce=None, packet_pair=False, pair_size=1200):
+        """
+        Send an out-of-band shadow probe (QUIC PATH_CHALLENGE equivalent).
+        When packet_pair=True, sends two back-to-back *pair_size* B packets so the receiver
+        can echo exact causal bottleneck serialization dispersion (delta_rx) in ONE RTT.
+        """
+        if self.finished or not path_list:
+            return None
+        p_tuple = tuple(path_list)
+        self._audit_counter += 1
+        if nonce is None:
+            nonce = f"shadow:{self.flow_name}:{self._audit_counter}"
+        now = self.env.now
+        hint = self._get_reply_path_hint(path_list)
+        expiry_ms = self._get_path_expiry_ms(p_tuple)
+
+        if packet_pair:
+            pair_id = nonce
+            sizes = (pair_size, pair_size)
+        else:
+            pair_id = None
+            sizes = (64,)
+
+        for idx, sz in enumerate(sizes):
+            pn = self._next_path_seq(p_tuple)
+            pkt = Packet(
+                self.source.node_id,
+                self.destination.node_id,
+                list(path_list),
+                size=sz,
+                flow_name=self.flow_name,
+                loss_callback=None,
+                seq_num=None,
+                path_seq=pn,
+                tx_time_ms=now,
+                is_audit=True,
+                is_shadow_probe=True,
+                probe_pair_id=pair_id,
+                probe_pair_idx=idx,
+                audit_nonce=nonce,
+                reply_path_hint=hint,
+                path_expiry_ms=expiry_ms,
+            )
+            pkt.creation_time = now
+            # Track final packet of probe in-flight for causal RTT / timeout accounting
+            if idx == len(sizes) - 1:
+                self._in_flight.setdefault(p_tuple, {})[pn] = {
+                    "tx_ms": now,
+                    "stream_seq": None,
+                    "size": sz,
+                    "is_audit": True,
+                    "is_shadow_probe": True,
+                    "pair_size": pair_size if packet_pair else 0,
+                    "nonce": nonce,
+                }
+            self.shadow_probe_bytes_sent += sz
+            self.shadow_probe_count += 1
+            if expiry_ms is not None and now > expiry_ms:
+                self.expiry_drops += 1
+                continue
+            self.source.send_packet(pkt)
+        return nonce
+
+    def _get_path_expiry_ms(self, path_tuple):
+        if hasattr(self.path_selector, "get_path_expiry_ms"):
+            return self.path_selector.get_path_expiry_ms(path_tuple)
+        return None
+
+    def _get_reply_path_hint(self, forward_path):
+        if self.reverse_path_policy != "cleanest":
+            return None
+        if hasattr(self.path_selector, "choose_clean_return_path"):
+            return self.path_selector.choose_clean_return_path(
+                self.source.node_id, self.destination.isd_as, forward_path, app_instance=self
+            )
+        return None
+
     def send_audit_packet(self, path_list, nonce=None):
         """Send a small authenticated continuity-audit probe packet on *path_list*."""
         if self.finished or not path_list:
@@ -380,6 +463,7 @@ class Application:
 
             _cpt = tuple(chosen_path)
             pn = self._next_path_seq(_cpt) if self.strict_causal else None
+            expiry_ms = self._get_path_expiry_ms(_cpt)
             packet = Packet(
                 self.source.node_id,
                 self.destination.node_id,
@@ -391,6 +475,8 @@ class Application:
                 path_seq=pn,
                 tx_time_ms=now,
                 deadline_ms=self.deadline_ms,
+                reply_path_hint=self._get_reply_path_hint(chosen_path),
+                path_expiry_ms=expiry_ms,
             )
             packet.creation_time = now
             if self.strict_causal:
@@ -401,7 +487,11 @@ class Application:
                     "is_audit": False,
                     "nonce": None,
                 }
-            self.source.send_packet(packet)
+            if expiry_ms is not None and now > expiry_ms:
+                self.expiry_drops += 1
+                self.notify_loss(packet)
+            else:
+                self.source.send_packet(packet)
             self.packets_sent += 1
             self._sent_by_path[_cpt] = self._sent_by_path.get(_cpt, 0) + 1
             if self.metrics_collector:
@@ -531,6 +621,11 @@ class Application:
                 if seq in self._delivered_seqs:
                     continue
                 is_retx = True
+                # Route retransmissions over the lowest-horizon ready subflow for fast recovery
+                if len(ready) > 1 and getattr(self.path_selector, "fast_retx_routing", False):
+                    chosen_tuple = min(
+                        ready, key=lambda p: self._cc_scheduler.arrival_horizon_ms(self._subflows[p], now)
+                    )
             else:
                 seq = self._pull_unassigned_seq(lookahead_offset, num_packets)
                 if seq is None:
@@ -544,6 +639,7 @@ class Application:
             sf.on_send(now)
 
             pn = self._next_path_seq(chosen_tuple) if self.strict_causal else None
+            expiry_ms = self._get_path_expiry_ms(chosen_tuple)
             packet = Packet(
                 self.source.node_id,
                 self.destination.node_id,
@@ -556,6 +652,8 @@ class Application:
                 path_seq=pn,
                 tx_time_ms=now,
                 deadline_ms=self.deadline_ms,
+                reply_path_hint=self._get_reply_path_hint(chosen_path),
+                path_expiry_ms=expiry_ms,
             )
             packet.creation_time = now
             if self.strict_causal:
@@ -566,7 +664,11 @@ class Application:
                     "is_audit": False,
                     "nonce": None,
                 }
-            self.source.send_packet(packet)
+            if expiry_ms is not None and now > expiry_ms:
+                self.expiry_drops += 1
+                self.notify_loss(packet)
+            else:
+                self.source.send_packet(packet)
             self.packets_sent += 1
             self._sent_by_path[chosen_tuple] = self._sent_by_path.get(chosen_tuple, 0) + 1
             if self.metrics_collector:
@@ -701,8 +803,20 @@ class Application:
         self._recheck_overflow_caps()
         self._signal_cc_wakeup()
 
-    def _choose_reverse_path(self, forward_path):
+    def _choose_reverse_path(self, forward_path, reply_path_hint=None):
         """Choose reverse path for real wire ACK packets."""
+        if self.reverse_path_policy == "cleanest":
+            if reply_path_hint:
+                return list(reversed(reply_path_hint))
+            # Strictly causal receiver-side cleanest path among paths seen within 2s
+            now = self.env.now
+            fresh = [
+                p for p, ts in self._rx_path_last_seen_ms.items()
+                if (now - ts) <= 2000.0
+            ]
+            if fresh:
+                best = min(fresh, key=lambda p: self._rx_path_owd_ewma.get(p, 1e9))
+                return list(reversed(best))
         if self.reverse_path_policy == "shortest" and hasattr(self.path_selector, "path_store"):
             cands = self.path_selector.path_store.get(
                 (self.source.isd_as, self.destination.isd_as), []
@@ -762,6 +876,12 @@ class Application:
     def _declare_causal_loss(self, p_tuple, pn, meta, now_ms, is_timeout=False):
         """Process a strictly causal per-path packet loss (from PN gap or PTO timeout)."""
         sf = self._subflows.get(p_tuple)
+        if meta.get("is_shadow_probe"):
+            if is_timeout and hasattr(self.path_selector, "on_shadow_probe_timeout"):
+                self.path_selector.on_shadow_probe_timeout(
+                    self.source.node_id, p_tuple, meta.get("nonce"), now_ms
+                )
+            return
         if meta.get("is_audit"):
             if is_timeout and hasattr(self.path_selector, "on_audit_timeout"):
                 self.path_selector.on_audit_timeout(
@@ -831,7 +951,26 @@ class Application:
                     highest_acked = apn
                 if meta is not None and meta.get("stream_seq") is not None:
                     self._delivered_seqs.add(meta["stream_seq"])
-                if meta is not None and meta.get("is_audit"):
+                if meta is not None and meta.get("is_shadow_probe"):
+                    if hasattr(self.path_selector, "on_shadow_probe_ack"):
+                        pair_bw_mbps = None
+                        disp = getattr(ack, "ack_pair_disp_ms", None)
+                        psz = meta.get("pair_size", 0)
+                        if disp is not None and disp > 1e-4 and psz > 0:
+                            pair_bw_mbps = (psz * 8.0) / (disp * 1000.0)
+                        promote = self.path_selector.on_shadow_probe_ack(
+                            self.source.node_id,
+                            p_tuple,
+                            meta.get("nonce"),
+                            now,
+                            rtt_ms,
+                            rel_owd_ms=rel_owd_ms,
+                            ecn_marked=bool(ack.ack_ecn_ce),
+                            pair_bw_mbps=pair_bw_mbps,
+                        )
+                        if promote:
+                            self._refresh_selection()
+                elif meta is not None and meta.get("is_audit"):
                     if hasattr(self.path_selector, "on_audit_ack"):
                         self.path_selector.on_audit_ack(
                             self.source.node_id, p_tuple, meta.get("nonce"), now, rtt_ms
@@ -954,10 +1093,27 @@ class Application:
 
             now = self.env.now
             p_tuple = tuple(packet.path)
+            rel_owd_rx = now - packet.tx_time_ms
+            self._rx_path_last_seen_ms[p_tuple] = now
+            prev_owd = self._rx_path_owd_ewma.get(p_tuple)
+            self._rx_path_owd_ewma[p_tuple] = (
+                rel_owd_rx if prev_owd is None else (0.8 * prev_owd + 0.2 * rel_owd_rx)
+            )
 
-            # Continuity audit packet: immediately echo reverse ACK without affecting data metrics
+            # Continuity audit / shadow probe packet: echo reverse ACK without affecting data metrics
             if getattr(packet, "is_audit", False):
-                rev_path = self._choose_reverse_path(packet.path)
+                pair_id = getattr(packet, "probe_pair_id", None)
+                pair_disp_ms = None
+                if pair_id is not None:
+                    if getattr(packet, "probe_pair_idx", 0) == 0:
+                        self._rx_probe_pair_first_ms[pair_id] = now
+                        continue
+                    t_first = self._rx_probe_pair_first_ms.pop(pair_id, None)
+                    if t_first is not None and now > t_first:
+                        pair_disp_ms = now - t_first
+                rev_path = self._choose_reverse_path(
+                    packet.path, reply_path_hint=getattr(packet, "reply_path_hint", None)
+                )
                 ack_pkt = Packet(
                     source=self.destination.node_id,
                     destination=self.source.node_id,
@@ -970,8 +1126,11 @@ class Application:
                     ack_path=p_tuple,
                     ack_path_seq=packet.path_seq,
                     ack_highest_path_seq=packet.path_seq,
+                    ack_ecn_ce=bool(getattr(packet, "ecn_marked", False)),
                     ack_rcv_nxt=self._rx_rcv_nxt,
                     is_audit=True,
+                    is_shadow_probe=bool(getattr(packet, "is_shadow_probe", False)),
+                    ack_pair_disp_ms=pair_disp_ms,
                     audit_nonce=packet.audit_nonce,
                 )
                 self.destination.send_packet(ack_pkt)
@@ -1013,7 +1172,9 @@ class Application:
                     or len(pend) >= self.cbr_ack_every
                 )
                 if should_ack:
-                    rev_path = self._choose_reverse_path(packet.path)
+                    rev_path = self._choose_reverse_path(
+                        packet.path, reply_path_hint=getattr(packet, "reply_path_hint", None)
+                    )
                     ack_pkt = Packet(
                         source=self.destination.node_id,
                         destination=self.source.node_id,
