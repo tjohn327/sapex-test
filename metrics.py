@@ -10,9 +10,12 @@ Tracks:
     - Per-path utilization
 """
 
+import re
 import time as wall_time
 from collections import defaultdict
 from collections.abc import Iterable
+
+_SCION_AS_RE = re.compile(r"^(\d+-[0-9a-fA-F:_]+)-")
 
 
 class MetricsCollector:
@@ -27,6 +30,8 @@ class MetricsCollector:
         self.timeseries_bin_ms = float(timeseries_bin_ms)
         self.ts_bytes_received = defaultdict(int)
         self.ts_packets_lost = defaultdict(int)
+        self.flow_ts_bytes = defaultdict(lambda: defaultdict(int))
+        self.flow_ts_latencies = defaultdict(lambda: defaultdict(list))
         self.ts_packets_sent = defaultdict(int)
         # --- Per-flow tracking ---
         # flow_name -> list of latencies (ms)
@@ -163,15 +168,6 @@ class MetricsCollector:
         self.total_packets_received += 1
         self.total_bytes_received += packet_size
         self.all_latencies.append(latency)
-        if self.enable_timeseries:
-            b = int(sim_time // self.timeseries_bin_ms)
-            self.ts_bytes_received[b] += packet_size
-
-        if deadline_ms is not None:
-            self.flow_deadline_total[flow_name] += 1
-            if latency > deadline_ms:
-                self.flow_deadline_misses[flow_name] += 1
-
         if seq_num is not None:
             is_first_arrival = seq_num not in self.flow_unique_seqs_delivered[flow_name]
             self.flow_unique_seqs_delivered[flow_name].add(seq_num)
@@ -183,7 +179,22 @@ class MetricsCollector:
             ):
                 start = self.flow_start_time.get(flow_name, sim_time)
                 self.flow_completion_time[flow_name] = max(0.0, sim_time - start)
+        else:
+            is_first_arrival = True
 
+        if self.enable_timeseries:
+            b = int(sim_time // self.timeseries_bin_ms)
+            if is_first_arrival:
+                self.ts_bytes_received[b] += packet_size
+                self.flow_ts_bytes[flow_name][b] += packet_size
+            self.flow_ts_latencies[flow_name][b].append(latency)
+
+        if deadline_ms is not None and is_first_arrival:
+            self.flow_deadline_total[flow_name] += 1
+            if latency > deadline_ms:
+                self.flow_deadline_misses[flow_name] += 1
+
+        if seq_num is not None:
             prev_max = self.flow_max_seq.get(flow_name)
             if prev_max is None or seq_num > prev_max:
                 self.flow_max_seq[flow_name] = seq_num
@@ -245,6 +256,32 @@ class MetricsCollector:
             history.append((sim_time, path_tuple))
 
     # ---- Aggregation methods (called after simulation) ----
+
+    def get_window_goodput_mbps(self, flow_name, t_start_ms, t_end_ms):
+        """Steady-state goodput (Mbps) strictly over [t_start_ms, t_end_ms) using timeseries bins."""
+        if not self.enable_timeseries or t_end_ms <= t_start_ms:
+            return 0.0
+        b0 = int(t_start_ms // self.timeseries_bin_ms)
+        b1 = int(t_end_ms // self.timeseries_bin_ms)
+        bins = self.flow_ts_bytes.get(flow_name, {})
+        tot_b = sum(v for b, v in bins.items() if b0 <= b < b1)
+        dur_ms = max(1.0, (b1 - b0) * self.timeseries_bin_ms)
+        return (tot_b * 8.0) / (dur_ms * 1000.0)
+
+    def get_window_latency_p95_ms(self, flow_name, t_start_ms, t_end_ms):
+        if not self.enable_timeseries or t_end_ms <= t_start_ms:
+            return 0.0
+        b0 = int(t_start_ms // self.timeseries_bin_ms)
+        b1 = int(t_end_ms // self.timeseries_bin_ms)
+        bins = self.flow_ts_latencies.get(flow_name, {})
+        vals = []
+        for b, arr in bins.items():
+            if b0 <= b < b1:
+                vals.extend(arr)
+        if not vals:
+            return 0.0
+        vals.sort()
+        return float(vals[min(len(vals) - 1, int(0.95 * len(vals)))])
 
     def get_flow_stats(self, flow_name):
         """Get comprehensive statistics for a single flow."""
@@ -608,13 +645,22 @@ class MetricsCollector:
         variance = sum((x - mean) ** 2 for x in values) / (len(values) - 1)
         return variance ** 0.5
 
+    def record_deadline_miss(self, flow_name):
+        """Honest accounting for expired/abandoned partial-reliability frames."""
+        self.flow_deadline_total[flow_name] += 1
+        self.flow_deadline_misses[flow_name] += 1
+
     @staticmethod
     def _extract_as(node_id):
-        if '-br' in node_id:
-            return node_id.split('-br')[0]
-        if ',' in node_id:
-            return node_id.split(',')[0]
-        return node_id
+        s = str(node_id)
+        if ',' in s:
+            return s.split(',')[0]
+        m = _SCION_AS_RE.match(s)
+        if m:
+            return m.group(1)
+        if '-br' in s:
+            return s.split('-br')[0]
+        return s
 
     @staticmethod
     def _is_path_like(value):

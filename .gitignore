@@ -1,5 +1,7 @@
 venv/
 __pycache__/
+*.pyc
+.pytest_cache/
 .claude/
 results/
 plots/
@@ -8,3 +10,4 @@ plots/
 .venv/
 paper/
 experiments/paper_eval/figures/
+go-sapex/bin/

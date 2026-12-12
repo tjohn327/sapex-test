@@ -1,7 +1,10 @@
 # components.py
 import random
+import re
 import simpy
 from collections import deque
+
+_SCION_AS_RE = re.compile(r"^(\d+-[0-9a-fA-F:_]+)-")
 
 class Link:
     """One direction of a link: FIFO drop-tail queue, serialisation at line rate,
@@ -223,14 +226,13 @@ class Router(Node):
 
     def extract_as_from_router_id(self, router_id):
         """Extract AS ID from router ID. E.g., '71-20965-br-fra-1' -> '71-20965'"""
-        # Format: ISD-AS-router_name
-        # Example: "71-20965-br-fra-1" -> "71-20965"
-        # The AS part is everything before the last occurrence of a router name pattern
-        # We can identify AS by looking for the pattern before "-br"
-        if '-br' in router_id:
-            as_id = router_id.split('-br')[0]
-            return as_id
-        return router_id
+        s = str(router_id)
+        m = _SCION_AS_RE.match(s)
+        if m:
+            return m.group(1)
+        if '-br' in s:
+            return s.split('-br')[0]
+        return s
 
     def set_beaconing_process(self, beaconing_process):
         """Set the beaconing process for path registration"""

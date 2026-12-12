@@ -1,5 +1,5 @@
 // Command sapex-ng is the standalone real SCION multipath client/server binary
-// powered by the go-sapex library (SCION UDP/snet + sciond).
+// powered by the go-sapex v3.2 library (P1+ MP-BBRv3-Q+ / External-OLIA + SCION snet + sciond + quic-go).
 package main
 
 import (
@@ -7,37 +7,44 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
-	"github.com/tjohn327/go-sapex/pkg/mpquic"
-	"github.com/tjohn327/go-sapex/pkg/snetshim"
 	"github.com/quic-go/quic-go"
 	"github.com/scionproto/scion/pkg/daemon"
 	"github.com/scionproto/scion/pkg/snet"
 	"github.com/tjohn327/go-sapex/pkg/controller"
-	"github.com/tjohn327/go-sapex/pkg/graph"
-	"io"
-	"net"
-	"time"
+	"github.com/tjohn327/go-sapex/pkg/mpquic"
+	"github.com/tjohn327/go-sapex/pkg/snetshim"
+	"github.com/tjohn327/go-sapex/pkg/v3core"
 )
 
 func main() {
-	server := flag.Bool("server", false, "Run as cooperative SAPEX-NG SCION receiver")
+	server := flag.Bool("server", false, "Run as cooperative SAPEX-NG v3.2 SCION receiver")
 	mpquicServer := flag.Bool("mpquic-server", false, "Run as real SCION quic-go TLS 1.3 echo server")
 	mpquicClient := flag.Bool("mpquic-client", false, "Run real SCION quic-go client with live AddPath->Probe->Switch migration")
 	local := flag.String("local", "127.0.0.1:0", "Local UDP listen address (ip:port)")
 	remote := flag.String("remote", "", "Remote SCION UDP address (ISD-AS,ip:port)")
 	sciond := flag.String("sciond", "127.0.0.1:30255", "SCION daemon gRPC address")
-	algo := flag.String("algo", "sapex-ng", "Algorithm: sapex-ng | sapex-ng-olia | sapex-v3 | olia-mp | umcc-mp | single-path | static-ecmp")
+	algo := flag.String("algo", "sapex-ng", "Algorithm: sapex-ng | sapex-ng-olia | mpquic-olia | mpquic-olia-firstk | static-ecmp | single-path")
 	mode := flag.String("mode", "cc", "Transport mode: cc | cbr")
-	intent := flag.String("intent", "auto", "Intent profile: auto | interactive | bulk | datagram")
+	class := flag.String("class", "auto", "Traffic class (C1-C5): auto | interactive | media | bulk | scavenger | cbr")
+	intent := flag.String("intent", "", "Legacy alias for -class")
+	coex := flag.String("coex", "auto", "Internal coexistence ablation profile: auto | cubic-strict | bbr-competitive")
+	l4s := flag.Bool("l4s", false, "Enable negotiated L4S ECT(1) with RFC 9331 Classic-Queue fallback")
+	allowRxTS := flag.Bool("allow-rxts", true, "Use cooperative receiver timestamps when present (false = RTT-only fallback)")
+	allowECN := flag.Bool("allow-ecn", true, "Enable IP ECN marking and CE-mark reaction (false = Not-ECT)")
+	allowPeerCoop := flag.Bool("allow-peer-coop", true, "Enable cooperative packet-pair dispersion & clean return-path hints")
+	deadlineMs := flag.Int("deadline-ms", 0, "Relative frame deadline in ms (>0 enables C2 partial-reliability CumFwdTSN)")
 	scmp := flag.String("scmp", "off", "SCMP policy: off (zero-trust default) | advisory")
 	pkts := flag.Int("pkts", 6000, "Total packets to transfer (0 = duration-limited)")
 	pktSize := flag.Int("size", 1200, "Payload size in bytes")
 	rwnd := flag.Int("rwnd", 1024, "Receive window in packets (0 = unbounded)")
-	kMax := flag.Int("k", 3, "Maximum active multipath working set size K_max")
+	kMax := flag.Int("k", 4, "Maximum active multipath working set size K_max")
 	cbrRate := flag.Float64("rate", 48.0, "Offered rate in Mbps for cbr mode")
 	dur := flag.Float64("dur", 15.0, "Maximum run duration in seconds")
 	spoofAt := flag.Float64("spoof-at", 0.0, "Inject forged SCMP flood at T seconds (>0)")
@@ -67,7 +74,7 @@ func main() {
 	}
 
 	if *server {
-		fmt.Fprintf(os.Stderr, "SAPEX-NG SCION server listening on %s (sciond=%s)\n", *local, *sciond)
+		fmt.Fprintf(os.Stderr, "SAPEX-NG v3.2 SCION server listening on %s (sciond=%s)\n", *local, *sciond)
 		if err := snetshim.RunServer(ctx, *local, *sciond); err != nil {
 			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 			os.Exit(1)
@@ -80,22 +87,32 @@ func main() {
 		os.Exit(2)
 	}
 
+	tc := *class
+	if *intent != "" && tc == "auto" {
+		tc = *intent
+	}
 	rep, err := snetshim.RunTransfer(ctx, snetshim.TransferOptions{
-		LocalAddr:   *local,
-		RemoteAddr:  *remote,
-		SciondAddr:  *sciond,
-		Algo:        *algo,
-		Mode:        *mode,
-		Intent:      *intent,
-		ScmpPolicy:  *scmp,
-		NumPackets:  *pkts,
-		PacketSize:  *pktSize,
-		RwndPackets: *rwnd,
-		KMax:        *kMax,
-		CBRMbps:     *cbrRate,
-		DurationSec: *dur,
-		SpoofAtSec:  *spoofAt,
-		Seed:        *seed,
+		LocalAddr:    *local,
+		RemoteAddr:   *remote,
+		SciondAddr:   *sciond,
+		Algo:         *algo,
+		Mode:         *mode,
+		TrafficClass: tc,
+		CoexProfile:   *coex,
+		L4SCapable:    *l4s,
+		AllowRxTS:     allowRxTS,
+		AllowECN:      allowECN,
+		AllowPeerCoop: allowPeerCoop,
+		DeadlineMs:    *deadlineMs,
+		ScmpPolicy:   *scmp,
+		NumPackets:   *pkts,
+		PacketSize:   *pktSize,
+		RwndPackets:  *rwnd,
+		KMax:         *kMax,
+		CBRMbps:      *cbrRate,
+		DurationSec:  *dur,
+		SpoofAtSec:   *spoofAt,
+		Seed:         *seed,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "client error: %v\n", err)
@@ -131,7 +148,7 @@ func runSCIONQUICServer(ctx context.Context, localAddr, sciondAddr string) error
 		return err
 	}
 	defer ln.Close()
-	fmt.Fprintf(os.Stderr, "SAPEX-NG SCION quic-go server listening on %s,%s\n", localIA, localAddr)
+	fmt.Fprintf(os.Stderr, "SAPEX-NG v3.2 SCION quic-go server listening on %s,%s\n", localIA, localAddr)
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
@@ -174,10 +191,17 @@ func runSCIONQUICClient(ctx context.Context, localAddr, remoteStr, sciondAddr st
 		return fmt.Errorf("no SCION paths to %s: %v", remote.IA, err)
 	}
 	descs := snetshim.ExtractDescriptors(spaths)
-	hostG := graph.NewHostInterfaceGraph(localIA.String(), 42)
-	ctrl := controller.NewController(hostG, controller.DefaultConfig())
-	tickRes := ctrl.Tick(controller.FlowContext{FlowID: "q1", TransportMode: "cc"}, descs, time.Now(), 0)
-	p1 := tickRes.WorkingSet[0]
+	if len(descs) == 0 {
+		return fmt.Errorf("no usable SCION path descriptors")
+	}
+	v3 := controller.NewV3Controller(controller.DefaultV3Config(), time.Now())
+	defer v3.Close()
+	v3.SetCandidates(descs)
+	tickRes := v3.Tick(0, false, false, 0, 1024, 1400, 0, 1000, 0, map[string]v3core.SubflowRuntime{})
+	p1 := descs[0]
+	if len(tickRes.WorkingSet) > 0 {
+		p1 = tickRes.WorkingSet[0]
+	}
 	p2 := p1
 	if len(tickRes.WorkingSet) > 1 {
 		p2 = tickRes.WorkingSet[1]
@@ -190,7 +214,11 @@ func runSCIONQUICClient(ctx context.Context, localAddr, remoteStr, sciondAddr st
 		return err
 	}
 	defer pc1.Close()
-	pc2, err := mpquic.NewSCIONPacketConn(ctx, localAddr, sd, remote, p2.UserData.(snet.Path))
+	pc2LocalAddr := localAddr
+	if host, port, err := net.SplitHostPort(localAddr); err == nil && port != "0" {
+		pc2LocalAddr = net.JoinHostPort(host, "0")
+	}
+	pc2, err := mpquic.NewSCIONPacketConn(ctx, pc2LocalAddr, sd, remote, p2.UserData.(snet.Path))
 	if err != nil {
 		return err
 	}
@@ -206,7 +234,7 @@ func runSCIONQUICClient(ctx context.Context, localAddr, remoteStr, sciondAddr st
 	defer tr2.Close()
 
 	t0 := time.Now()
-	sess, err := mpquic.Dial(ctx, "q1", tr1, &net.UDPAddr{IP: remote.Host.IP, Port: remote.Host.Port}, cliTLS, &quic.Config{}, ctrl, descs)
+	sess, err := mpquic.DialV3(ctx, "q1", tr1, &net.UDPAddr{IP: remote.Host.IP, Port: remote.Host.Port}, cliTLS, &quic.Config{}, v3, nil)
 	if err != nil {
 		return err
 	}
@@ -216,7 +244,6 @@ func runSCIONQUICClient(ctx context.Context, localAddr, remoteStr, sciondAddr st
 		return err
 	}
 
-	// Send 128 KB before migration, migrate live across SCION border routers via AddPath->Probe->Switch, then send 128 KB more!
 	payload := make([]byte, 128*1024)
 	for i := range payload {
 		payload[i] = byte(i % 251)
@@ -255,16 +282,16 @@ func runSCIONQUICClient(ctx context.Context, localAddr, remoteStr, sciondAddr st
 	_ = str.Close()
 
 	out := map[string]any{
-		"num_paths":        len(descs),
-		"path1":            p1.ID,
-		"path2":            p2.ID,
-		"migrations":       sess.Migrations(),
-		"migration_ms":     migMs,
-		"total_ms":         float64(time.Since(t0).Microseconds()) / 1000.0,
-		"bytes_echoed":     2 * len(payload),
-		"srtt_pre_ms":      float64(s1.SmoothedRTT.Microseconds()) / 1000.0,
-		"srtt_post_ms":     float64(s2.SmoothedRTT.Microseconds()) / 1000.0,
-		"packets_lost":     s2.PacketsLost,
+		"num_paths":    len(descs),
+		"path1":        p1.ID,
+		"path2":        p2.ID,
+		"migrations":   sess.Migrations(),
+		"migration_ms": migMs,
+		"total_ms":     float64(time.Since(t0).Microseconds()) / 1000.0,
+		"bytes_echoed": 2 * len(payload),
+		"srtt_pre_ms":  float64(s1.SmoothedRTT.Microseconds()) / 1000.0,
+		"srtt_post_ms": float64(s2.SmoothedRTT.Microseconds()) / 1000.0,
+		"packets_lost": s2.PacketsLost,
 	}
 	b, _ := json.Marshal(out)
 	fmt.Println(string(b))

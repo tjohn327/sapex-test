@@ -19,6 +19,7 @@ Architecture mirrors the standalone Go library (`go-sapex/`) 1-to-1:
 from collections import deque
 import math
 import random
+import re
 import time
 
 from path_selection import PathSelectionAlgorithm
@@ -28,8 +29,14 @@ from path_selection import PathSelectionAlgorithm
 # Helpers: SCION topology abstraction & Walsh-Hadamard matrix
 # ---------------------------------------------------------------------------
 
+_SCION_AS_RE = re.compile(r"^(\d+-[0-9a-fA-F:_]+)-")
+
+
 def extract_as_id(router_id):
     s = str(router_id)
+    m = _SCION_AS_RE.match(s)
+    if m:
+        return m.group(1)
     if "-br" in s:
         return s.split("-br")[0]
     return s

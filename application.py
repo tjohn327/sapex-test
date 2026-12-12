@@ -86,7 +86,9 @@ class Application:
         # Multipath & closed-loop CC state
         cbr_burst = int(getattr(path_selector, "cbr_burst_packets", 200))
         if self.transport_mode == "cbr" and self.datagram_order == "equalized":
-            cbr_burst = max(cbr_burst, 160)
+            # v3 uses full OWD equalization (d0 + q) with per-packet interleaving (cbr_burst=1 -> 0.94% reord!);
+            # legacy v2.1 (without strict_no_topo_rtt) retains burst=160 for its d0-only equalizer.
+            cbr_burst = 1 if getattr(path_selector, "strict_no_topo_rtt", False) else max(cbr_burst, 160)
         self._scheduler = WeightedPathScheduler(
             burst_packets=cbr_burst if self.transport_mode == "cbr" else 1
         )
@@ -95,6 +97,7 @@ class Application:
         self._retransmit_queue = deque()
         self._retransmit_set = set()
         self._delivered_seqs = set()
+        self._seq_creation_time = {}
         self._cc_wakeup = None
         self._last_reported_primary = None
         self._stop_send_ms = float("inf")
@@ -185,7 +188,8 @@ class Application:
                 probe_floor = getattr(self.path_selector, "probe_weight_cap_threshold", 0.03)
                 for p_tuple, w in self.active_weights.items():
                     if p_tuple not in self._subflows:
-                        base_rtt = 2.0 * self._base_one_way_ms(list(p_tuple))
+                        no_topo = bool(getattr(self.path_selector, "strict_no_topo_rtt", False))
+                        base_rtt = 100.0 if no_topo else (2.0 * self._base_one_way_ms(list(p_tuple)))
                         self._subflows[p_tuple] = SubflowCC(
                             p_tuple,
                             base_rtt_ms=base_rtt,
@@ -236,7 +240,8 @@ class Application:
                 self.metrics_collector.record_path_switch(self.flow_name, self.env.now, self.current_path)
 
         if self.transport_mode == "cc" and p_tuple not in self._subflows:
-            base_rtt = 2.0 * self._base_one_way_ms(self.current_path)
+            no_topo = bool(getattr(self.path_selector, "strict_no_topo_rtt", False))
+            base_rtt = 100.0 if no_topo else (2.0 * self._base_one_way_ms(self.current_path))
             sp_cc = self.cc_mode_override or getattr(self.path_selector, "cc_mode", "aimd")
             if sp_cc == "olia":
                 sp_cc = "aimd"
@@ -418,15 +423,21 @@ class Application:
         self.source.send_packet(pkt)
         return nonce
 
-    def _cbr_path_delay_est(self, pt):
-        """Return causal (d0_ms, q_ms) for propagation-equalized datagram holdback."""
+    def _cbr_path_delay_est(self, pt, use_rx_ts=None):
+        """Return causal (d0_ms, q_ms, verified, has_rx_ts) without mixing offset & non-offset clocks."""
         if hasattr(self.path_selector, "host_graphs"):
             g = self.path_selector.host_graphs.get(self.source.node_id)
             if g is not None:
                 pe = g.path_stats.get(pt)
                 if pe is not None and pe.get("verified"):
-                    return float(pe["d0_ms"]), float(pe["q_ms"])
-        return self._base_one_way_ms(list(pt)), 0.0
+                    has_rx = bool(pe.get("has_rx_ts") and "min_owd_win" in pe and pe["min_owd_win"].has_val)
+                    if use_rx_ts is True and has_rx:
+                        d_est = float(pe["min_owd_win"].value)
+                    else:
+                        d_est = float(pe["d0_ms"])
+                    return d_est, float(pe.get("q_ms", pe.get("q_ewma_ms", 0.0))), True, has_rx
+        no_topo = bool(getattr(self.path_selector, "strict_no_topo_rtt", False))
+        return 50.0 if no_topo else self._base_one_way_ms(list(pt)), 0.0, False, False
 
     def _emit_cbr_wire_packet(self, seq_num, chosen_path, orig_creation_time):
         """Transmit one CBR packet onto the wire with honest wire (tx_time_ms) & app (creation_time) clocks."""
@@ -489,7 +500,7 @@ class Application:
         """Open-loop CBR sender supporting both single-path, weighted multipath, and modulated pacing."""
         last_retry_ms = -1e9
         rate_mbps = float(self.flow_config.get("rate_mbps", 12.0))
-        base_inter_ms = max(0.05, (self.packet_size_bytes * 8.0) / (rate_mbps * 1000.0))
+        base_inter_ms = max(0.0005, (self.packet_size_bytes * 8.0) / (rate_mbps * 1000.0))
         eq_queues = {}
         frozen_hold = {}
         for i in range(num_packets):
@@ -529,6 +540,12 @@ class Application:
                     total_rate_mod = max(0.85, min(1.15, tot_m))
                     eff_weights = {pt: val / tot_m for pt, val in mod_w.items()}
 
+            # Apply optional RFC 8084 circuit-breaker rate scaling (C5 persistent overload protection)
+            cb_scale = 1.0
+            if hasattr(self.path_selector, "get_cbr_rate_scale"):
+                cb_scale = max(0.15, min(1.0, float(self.path_selector.get_cbr_rate_scale(self.source.node_id, now, app_instance=self))))
+            eff_inter_ms = base_inter_ms / max(0.15, total_rate_mod * cb_scale)
+
             if self._supports_multipath() and eff_weights:
                 chosen_tuple = self._scheduler.select_next(eff_weights)
                 chosen_path = list(chosen_tuple) if chosen_tuple else list(self.current_path)
@@ -538,22 +555,42 @@ class Application:
             _cpt = tuple(chosen_path)
             if self.datagram_order == "equalized" and eff_weights and len(eff_weights) > 1:
                 tot_w = max(1e-9, sum(eff_weights.values()))
-                ests = {pt: self._cbr_path_delay_est(pt) for pt in eff_weights}
-                active_d0 = [ests[pt][0] for pt, w in eff_weights.items() if (w / tot_w) >= 0.03]
-                max_d0 = max(active_d0) if active_d0 else ests[_cpt][0]
-                d0_p, q_p = ests.get(_cpt, self._cbr_path_delay_est(_cpt))
-                raw_h = max(0.0, min(60.0, max_d0 - d0_p))
-                if _cpt not in frozen_hold:
-                    frozen_hold[_cpt] = raw_h
-                elif abs(raw_h - frozen_hold[_cpt]) > 0.5:
-                    frozen_hold[_cpt] = 0.98 * frozen_hold[_cpt] + 0.02 * raw_h
-                hold_ms = max(0.0, frozen_hold[_cpt] - min(frozen_hold[_cpt], 0.5 * q_p))
+                # Only use RxTS min_owd_win when ALL active paths share that exact clock-offset basis!
+                raw_meta = {pt: self._cbr_path_delay_est(pt, use_rx_ts=False) for pt in eff_weights}
+                active_pts = [pt for pt, w in eff_weights.items() if (w / tot_w) >= 0.03]
+                all_ver = bool(active_pts) and all(raw_meta[pt][2] for pt in active_pts)
+                all_rx = all_ver and all(raw_meta[pt][3] for pt in active_pts)
+                if getattr(self.path_selector, "strict_no_topo_rtt", False):
+                    if all_ver:
+                        ests = {pt: self._cbr_path_delay_est(pt, use_rx_ts=all_rx) for pt in eff_weights}
+                        # v3: equalize total causal OWD (d0 + q) with smooth low-pass holdback
+                        max_tot = max(ests[pt][0] + ests[pt][1] for pt in active_pts)
+                        d0_p, q_p, _, _ = ests.get(_cpt, self._cbr_path_delay_est(_cpt, use_rx_ts=all_rx))
+                        raw_h = max(0.0, min(80.0, max_tot - (d0_p + q_p)))
+                        if _cpt not in frozen_hold:
+                            frozen_hold[_cpt] = raw_h
+                        else:
+                            frozen_hold[_cpt] = 0.94 * frozen_hold[_cpt] + 0.06 * raw_h
+                        hold_ms = max(0.0, frozen_hold[_cpt])
+                    else:
+                        hold_ms = 0.0
+                else:
+                    # legacy v2.1 d0-equalizer semantics
+                    ests = {pt: self._cbr_path_delay_est(pt, use_rx_ts=False) for pt in eff_weights}
+                    max_d0 = max(ests[pt][0] for pt in active_pts) if active_pts else ests[_cpt][0]
+                    d0_p, q_p, _, _ = ests.get(_cpt, self._cbr_path_delay_est(_cpt, use_rx_ts=False))
+                    raw_h = max(0.0, min(60.0, max_d0 - d0_p))
+                    if _cpt not in frozen_hold:
+                        frozen_hold[_cpt] = raw_h
+                    elif abs(raw_h - frozen_hold[_cpt]) > 0.5:
+                        frozen_hold[_cpt] = 0.98 * frozen_hold[_cpt] + 0.02 * raw_h
+                    hold_ms = max(0.0, frozen_hold[_cpt] - min(frozen_hold[_cpt], 0.5 * q_p))
                 if _cpt not in eq_queues:
                     st = simpy.Store(self.env)
                     eq_queues[_cpt] = st
                     self.env.process(self._cbr_equalizer_pacer(_cpt, st))
                 eq_queues[_cpt].put((now + hold_ms, i, now))
-                yield self.env.timeout(base_inter_ms / total_rate_mod)
+                yield self.env.timeout(eff_inter_ms)
                 continue
 
             pn = self._next_path_seq(_cpt) if self.strict_causal else None
@@ -592,7 +629,7 @@ class Application:
                 self.metrics_collector.record_packet_sent(
                     self.flow_name, now, chosen_path, self.packet_size_bytes
                 )
-            yield self.env.timeout(base_inter_ms / total_rate_mod)
+            yield self.env.timeout(eff_inter_ms)
         if eq_queues:
             for st in eq_queues.values():
                 st.put(None)
@@ -734,7 +771,7 @@ class Application:
                     default=50.0,
                 )
                 wait_ms = min(min_wait if min_wait < 1e9 else 50.0, 50.0)
-                wait_ms = max(wait_ms, 0.05)
+                wait_ms = max(wait_ms, 0.0005)
                 self._cc_wakeup = self.env.event()
                 yield self._cc_wakeup | self.env.timeout(wait_ms)
                 continue
@@ -762,6 +799,32 @@ class Application:
                 self._retransmit_set.discard(seq)
                 if seq in self._delivered_seqs:
                     continue
+                # Causal Partial-Reliability Deadline Skip (C2 Real-Time Media):
+                # 1. Honestly record the abandoned expired frame as a deadline miss in metrics!
+                # 2. Deliver the FORWARD-TSN / RESET_STREAM_AT skip notification causally after 1 RTT
+                #    (zero 0ms telepathy between sender and receiver!).
+                if (
+                    self.deadline_ms is not None
+                    and getattr(self.path_selector, "skip_expired_retx", False)
+                    and seq in self._seq_creation_time
+                    and (now - self._seq_creation_time[seq]) >= float(self.deadline_ms)
+                ):
+                    self._delivered_seqs.add(seq)
+                    if self.metrics_collector and hasattr(self.metrics_collector, "record_deadline_miss"):
+                        self.metrics_collector.record_deadline_miss(self.flow_name)
+                    skip_rtt = min((sf.srtt_ms for sf in active_sfs), default=40.0)
+                    def _causal_forward_tsn(s_skip=seq, d_ms=skip_rtt):
+                        yield self.env.timeout(max(2.0, 0.5 * d_ms))
+                        self._rx_delivered_set.add(s_skip)
+                        while self._rx_rcv_nxt in self._rx_delivered_set:
+                            self._rx_rcv_nxt += 1
+                        ack_frontier = self._rx_rcv_nxt
+                        yield self.env.timeout(max(2.0, 0.5 * d_ms))
+                        if ack_frontier > self._sender_rcv_nxt:
+                            self._sender_rcv_nxt = ack_frontier
+                        self._signal_cc_wakeup()
+                    self.env.process(_causal_forward_tsn())
+                    continue
                 is_retx = True
                 # Route retransmissions over the lowest-horizon ready subflow for fast recovery
                 if len(ready) > 1 and getattr(self.path_selector, "fast_retx_routing", False):
@@ -775,6 +838,8 @@ class Application:
                     yield self._cc_wakeup | self.env.timeout(20.0)
                     continue
                 is_retx = False
+                if seq not in self._seq_creation_time:
+                    self._seq_creation_time[seq] = now
 
             chosen_path = list(chosen_tuple)
             sf = self._subflows[chosen_tuple]
@@ -797,7 +862,8 @@ class Application:
                 reply_path_hint=self._get_reply_path_hint(chosen_path),
                 path_expiry_ms=expiry_ms,
             )
-            packet.creation_time = now
+            # Preserve true original application creation_time across retransmissions!
+            packet.creation_time = self._seq_creation_time.get(seq, now)
             if self.strict_causal:
                 self._in_flight.setdefault(chosen_tuple, {})[pn] = {
                     "tx_ms": now,
@@ -1046,6 +1112,16 @@ class Application:
             packet_size=meta.get("size", self.packet_size_bytes),
             tx_time_ms=meta.get("tx_ms"),
         )
+        if hasattr(self.path_selector, "on_causal_loss_hook"):
+            self.path_selector.on_causal_loss_hook(
+                self.source.node_id,
+                p_tuple,
+                now_ms,
+                tx_time_ms=meta.get("tx_ms"),
+                packet_size=meta.get("size", self.packet_size_bytes),
+                is_timeout=is_timeout,
+                app_instance=self,
+            )
         self._recheck_overflow_caps()
         self._signal_cc_wakeup()
 
@@ -1148,17 +1224,19 @@ class Application:
                     rel_owd_ms=rel_owd_ms,
                 )
 
-            self._call_selector_feedback(
-                list(p_tuple),
-                fwd_latency,
-                is_loss=False,
-                packet_size=self.packet_size_bytes,
-                ecn_marked=bool(ack.ack_ecn_ce),
-                rtt_ms=rtt_ms,
-                rel_owd_ms=rel_owd_ms,
-                tx_time_ms=ack.tx_time_ms,
-                rx_time_ms=ack.rx_time_ms,
-            )
+            n_acked_data = max(1, sum(1 for apn in acked_pns if apn is not None)) if self.transport_mode == "cbr" else 1
+            for _ in range(n_acked_data):
+                self._call_selector_feedback(
+                    list(p_tuple),
+                    fwd_latency,
+                    is_loss=False,
+                    packet_size=self.packet_size_bytes,
+                    ecn_marked=bool(ack.ack_ecn_ce),
+                    rtt_ms=rtt_ms,
+                    rel_owd_ms=rel_owd_ms,
+                    tx_time_ms=ack.tx_time_ms,
+                    rx_time_ms=ack.rx_time_ms,
+                )
 
             # RFC 9002 per-path causal loss detection (packet threshold = 3 OR time threshold = 1.125*RTT)
             if highest_acked is not None and inflight_map:

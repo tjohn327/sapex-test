@@ -1,0 +1,481 @@
+{
+  "bbrv3_q": {
+    "S1": {
+      "clean_mbps": 50.0,
+      "p95_ms": 42.9,
+      "drops": 0,
+      "probe_B": 0,
+      "tick_us": 3.54,
+      "wire1_mbps": 48.27
+    },
+    "S2_cubic": {
+      "deep_fifo": {
+        "share_pct": 53.6,
+        "std_pct": 10.2,
+        "cand_mbps": 26.6,
+        "peer_mbps": 23.1,
+        "q_drops": 409
+      },
+      "shallow15": {
+        "share_pct": 70.0,
+        "std_pct": 2.5,
+        "cand_mbps": 32.6,
+        "peer_mbps": 14.0,
+        "q_drops": 273
+      },
+      "codel_ecn": {
+        "share_pct": 60.8,
+        "std_pct": 3.9,
+        "cand_mbps": 29.3,
+        "peer_mbps": 18.9,
+        "q_drops": 14
+      }
+    },
+    "S3_bbr": {
+      "deep_fifo": {
+        "share_pct": 37.1,
+        "std_pct": 2.8,
+        "cand_mbps": 18.5,
+        "peer_mbps": 31.4
+      },
+      "codel_drop": {
+        "share_pct": 16.1,
+        "std_pct": 1.4,
+        "cand_mbps": 8.0,
+        "peer_mbps": 41.6
+      }
+    },
+    "S4_wireless": {
+      "iid3": 70.3,
+      "ge": 73.4,
+      "leo_loss": 59.3,
+      "cap_swing": {
+        "rec": 77.2,
+        "dip_p95": 284.0
+      }
+    },
+    "S5_rtt_only": {
+      "clean": 79.4,
+      "iid1": 71.1,
+      "rev_cong": 39.6,
+      "vs_cubic": 53.9
+    },
+    "S6_400p": {
+      "goodput_mbps": 31.17,
+      "fct_ms": 3465.0,
+      "gem_pct": 94.1,
+      "probe_pct": 0.633,
+      "post_collapse_mbps": 49.8,
+      "post_p95_ms": 77.0
+    },
+    "S7_multiclass": {
+      "scav_solo_mbps": 42.8,
+      "scav_vs_cubic_pct": 6.2,
+      "rpc_med_ms": 250.0,
+      "scav_vs_bbr_pct": 7.4,
+      "media_mbps": 43.2,
+      "media_miss_pct": 2.0,
+      "cbr28": {
+        "loss_pct": 0.0,
+        "reord_pct": 0.94,
+        "cb_scale": 1.0
+      },
+      "cb55": {
+        "loss_pct": 12.18,
+        "reord_pct": 32.61,
+        "cb_scale": 0.6
+      }
+    },
+    "S8_sbd": {
+      "i3a": {
+        "gp": 47.3,
+        "fp_pairs": 0,
+        "epochs": 5
+      },
+      "vis": {
+        "vis_gp": 42.2,
+        "sbl_edges": 1,
+        "p3_share_pct": 50.8
+      }
+    },
+    "S9_scale_hol": {
+      "bw5M": 4.66,
+      "bw200M": 200.0,
+      "tight_wrx256_mbps": 28.0,
+      "tight_wrx256_stall_ms": 94.0
+    }
+  },
+  "copa_sf": {
+    "S1": {
+      "clean_mbps": 50.0,
+      "p95_ms": 92.5,
+      "drops": 0,
+      "probe_B": 0,
+      "tick_us": 4.01,
+      "wire1_mbps": 35.83
+    },
+    "S2_cubic": {
+      "deep_fifo": {
+        "share_pct": 57.2,
+        "std_pct": 13.8,
+        "cand_mbps": 28.3,
+        "peer_mbps": 21.2,
+        "q_drops": 467
+      },
+      "shallow15": {
+        "share_pct": 94.4,
+        "std_pct": 0.8,
+        "cand_mbps": 37.8,
+        "peer_mbps": 2.3,
+        "q_drops": 969
+      },
+      "codel_ecn": {
+        "share_pct": 86.7,
+        "std_pct": 3.3,
+        "cand_mbps": 41.6,
+        "peer_mbps": 6.4,
+        "q_drops": 0
+      }
+    },
+    "S3_bbr": {
+      "deep_fifo": {
+        "share_pct": 37.6,
+        "std_pct": 7.4,
+        "cand_mbps": 18.8,
+        "peer_mbps": 31.2
+      },
+      "codel_drop": {
+        "share_pct": 22.4,
+        "std_pct": 6.4,
+        "cand_mbps": 11.0,
+        "peer_mbps": 38.2
+      }
+    },
+    "S4_wireless": {
+      "iid3": 42.2,
+      "ge": 45.5,
+      "leo_loss": 50.3,
+      "cap_swing": {
+        "rec": 76.6,
+        "dip_p95": 307.0
+      }
+    },
+    "S5_rtt_only": {
+      "clean": 77.0,
+      "iid1": 42.8,
+      "rev_cong": 38.6,
+      "vs_cubic": 83.6
+    },
+    "S6_400p": {
+      "goodput_mbps": 35.31,
+      "fct_ms": 3058.0,
+      "gem_pct": 94.6,
+      "probe_pct": 0.617,
+      "post_collapse_mbps": 44.0,
+      "post_p95_ms": 79.0
+    },
+    "S7_multiclass": {
+      "scav_solo_mbps": 42.8,
+      "scav_vs_cubic_pct": 6.1,
+      "rpc_med_ms": 257.0,
+      "scav_vs_bbr_pct": 7.4,
+      "media_mbps": 34.7,
+      "media_miss_pct": 1.97,
+      "cbr28": {
+        "loss_pct": 0.0,
+        "reord_pct": 0.94,
+        "cb_scale": 1.0
+      },
+      "cb55": {
+        "loss_pct": 12.18,
+        "reord_pct": 32.61,
+        "cb_scale": 0.6
+      }
+    },
+    "S8_sbd": {
+      "i3a": {
+        "gp": 68.3,
+        "fp_pairs": 0,
+        "epochs": 3
+      },
+      "vis": {
+        "vis_gp": 41.4,
+        "sbl_edges": 0,
+        "p3_share_pct": 42.6
+      }
+    },
+    "S9_scale_hol": {
+      "bw5M": 4.89,
+      "bw200M": 196.43,
+      "tight_wrx256_mbps": 25.64,
+      "tight_wrx256_stall_ms": 190.0
+    }
+  },
+  "hybrid_rf": {
+    "S1": {
+      "clean_mbps": 50.0,
+      "p95_ms": 46.0,
+      "drops": 0,
+      "probe_B": 0,
+      "tick_us": 3.73,
+      "wire1_mbps": 40.8
+    },
+    "S2_cubic": {
+      "deep_fifo": {
+        "share_pct": 54.2,
+        "std_pct": 3.9,
+        "cand_mbps": 27.1,
+        "peer_mbps": 22.9,
+        "q_drops": 369
+      },
+      "shallow15": {
+        "share_pct": 69.4,
+        "std_pct": 5.6,
+        "cand_mbps": 32.3,
+        "peer_mbps": 14.2,
+        "q_drops": 281
+      },
+      "codel_ecn": {
+        "share_pct": 81.0,
+        "std_pct": 4.2,
+        "cand_mbps": 39.4,
+        "peer_mbps": 9.2,
+        "q_drops": 0
+      }
+    },
+    "S3_bbr": {
+      "deep_fifo": {
+        "share_pct": 42.3,
+        "std_pct": 2.9,
+        "cand_mbps": 21.1,
+        "peer_mbps": 28.8
+      },
+      "codel_drop": {
+        "share_pct": 14.9,
+        "std_pct": 1.9,
+        "cand_mbps": 7.4,
+        "peer_mbps": 42.0
+      }
+    },
+    "S4_wireless": {
+      "iid3": 34.9,
+      "ge": 35.2,
+      "leo_loss": 19.0,
+      "cap_swing": {
+        "rec": 80.0,
+        "dip_p95": 342.0
+      }
+    },
+    "S5_rtt_only": {
+      "clean": 77.0,
+      "iid1": 39.1,
+      "rev_cong": 37.2,
+      "vs_cubic": 49.5
+    },
+    "S6_400p": {
+      "goodput_mbps": 34.7,
+      "fct_ms": 3113.0,
+      "gem_pct": 94.9,
+      "probe_pct": 0.635,
+      "post_collapse_mbps": 41.3,
+      "post_p95_ms": 140.0
+    },
+    "S7_multiclass": {
+      "scav_solo_mbps": 42.8,
+      "scav_vs_cubic_pct": 6.1,
+      "rpc_med_ms": 259.0,
+      "scav_vs_bbr_pct": 7.4,
+      "media_mbps": 33.2,
+      "media_miss_pct": 1.97,
+      "cbr28": {
+        "loss_pct": 0.0,
+        "reord_pct": 0.94,
+        "cb_scale": 1.0
+      },
+      "cb55": {
+        "loss_pct": 12.18,
+        "reord_pct": 32.61,
+        "cb_scale": 0.6
+      }
+    },
+    "S8_sbd": {
+      "i3a": {
+        "gp": 53.9,
+        "fp_pairs": 0,
+        "epochs": 4
+      },
+      "vis": {
+        "vis_gp": 42.2,
+        "sbl_edges": 1,
+        "p3_share_pct": 49.4
+      }
+    },
+    "S9_scale_hol": {
+      "bw5M": 5.0,
+      "bw200M": 192.92,
+      "tight_wrx256_mbps": 27.72,
+      "tight_wrx256_stall_ms": 77.0
+    }
+  },
+  "v2.1": {
+    "S1": {
+      "clean_mbps": 50.0,
+      "p95_ms": 48.0,
+      "drops": 0,
+      "probe_B": 0,
+      "tick_us": 43.63,
+      "wire1_mbps": 32.75
+    },
+    "S2_cubic": {
+      "deep_fifo": {
+        "share_pct": 44.3,
+        "std_pct": 0.0,
+        "cand_mbps": 22.1,
+        "peer_mbps": 27.9,
+        "q_drops": 12
+      },
+      "shallow15": {
+        "share_pct": 59.1,
+        "std_pct": 3.9,
+        "cand_mbps": 27.6,
+        "peer_mbps": 19.1,
+        "q_drops": 129
+      },
+      "codel_ecn": {
+        "share_pct": 67.2,
+        "std_pct": 1.9,
+        "cand_mbps": 33.2,
+        "peer_mbps": 16.2,
+        "q_drops": 0
+      }
+    },
+    "S3_bbr": {
+      "deep_fifo": {
+        "share_pct": 26.9,
+        "std_pct": 0.2,
+        "cand_mbps": 13.4,
+        "peer_mbps": 36.5
+      },
+      "codel_drop": {
+        "share_pct": 10.7,
+        "std_pct": 1.3,
+        "cand_mbps": 5.3,
+        "peer_mbps": 44.3
+      }
+    },
+    "S4_wireless": {
+      "iid3": 29.2,
+      "ge": 43.3,
+      "leo_loss": 3.7,
+      "cap_swing": {
+        "rec": 80.0,
+        "dip_p95": 319.0
+      }
+    },
+    "S6_400p": {
+      "goodput_mbps": 58.28,
+      "fct_ms": 1853.0,
+      "gem_pct": 94.3,
+      "probe_pct": 0.174,
+      "post_collapse_mbps": 13.8,
+      "post_p95_ms": 104.0
+    }
+  },
+  "MPQUIC-OLIA": {
+    "S1": {
+      "clean_mbps": 49.04,
+      "p95_ms": 43.0,
+      "drops": 0,
+      "probe_B": 0,
+      "tick_us": 0.0,
+      "wire1_mbps": 3.93
+    },
+    "S2_cubic": {
+      "deep_fifo": {
+        "share_pct": 55.5,
+        "std_pct": 0.0,
+        "cand_mbps": 27.7,
+        "peer_mbps": 22.3,
+        "q_drops": 242
+      },
+      "shallow15": {
+        "share_pct": 42.0,
+        "std_pct": 0.0,
+        "cand_mbps": 20.1,
+        "peer_mbps": 27.8,
+        "q_drops": 152
+      },
+      "codel_ecn": {
+        "share_pct": 61.4,
+        "std_pct": 0.0,
+        "cand_mbps": 29.7,
+        "peer_mbps": 18.7,
+        "q_drops": 0
+      }
+    },
+    "S3_bbr": {
+      "deep_fifo": {
+        "share_pct": 48.0,
+        "std_pct": 0.0,
+        "cand_mbps": 24.0,
+        "peer_mbps": 26.0
+      },
+      "codel_drop": {
+        "share_pct": 10.8,
+        "std_pct": 0.0,
+        "cand_mbps": 5.4,
+        "peer_mbps": 44.4
+      }
+    }
+  },
+  "SP-CUBIC": {
+    "S1": {
+      "clean_mbps": 50.0,
+      "p95_ms": 52.5,
+      "drops": 0,
+      "probe_B": 0,
+      "tick_us": 0.0,
+      "wire1_mbps": 3.8
+    },
+    "S4_wireless": {
+      "iid3": 1.3,
+      "ge": 1.6,
+      "leo_loss": 1.7,
+      "cap_swing": {
+        "rec": 40.0,
+        "dip_p95": 314.0
+      }
+    },
+    "S9_scale_hol": {
+      "bw5M": 5.0,
+      "bw200M": 200.0,
+      "tight_wrx256_mbps": 26.97,
+      "tight_wrx256_stall_ms": 258.0
+    }
+  },
+  "SP-BBR": {
+    "S1": {
+      "clean_mbps": 50.0,
+      "p95_ms": 57.1,
+      "drops": 0,
+      "probe_B": 0,
+      "tick_us": 0.0,
+      "wire1_mbps": 49.5
+    },
+    "S4_wireless": {
+      "iid3": 38.4,
+      "ge": 39.1,
+      "leo_loss": 39.5,
+      "cap_swing": {
+        "rec": 16.3,
+        "dip_p95": 391.0
+      }
+    },
+    "S9_scale_hol": {
+      "bw5M": 5.0,
+      "bw200M": 200.0,
+      "tight_wrx256_mbps": 30.96,
+      "tight_wrx256_stall_ms": 216.0
+    }
+  }
+}

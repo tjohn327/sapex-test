@@ -5,7 +5,7 @@ Scaled 19-AS Real SCION v0.11 Multi-Path Linux Network Namespace Testbed Provisi
 
 Topology (ISD 1, 19 isolated Linux network namespaces, 76 real SCION v0.11 daemons):
   as101 (multi-homed source stub -> 144+ real sciond paths to as201!)
-  as102 (single-homed stub -> access bridge 102#1 <-> 112#9 for bridge/CUBIC/BBR fairness)
+  as102 (single-homed stub -> access bridge 102#1 <-> 112#1 for bridge/CUBIC/BBR fairness)
     |
   Tier-1 Access (non-core): 110, 111 (short 10M) | 112, 113 (longer 55M fiber!)
     |
@@ -140,16 +140,24 @@ def teardown(workdir):
     time.sleep(0.4)
     for key in ASES:
         run(f"sudo ip netns del as{key} 2>/dev/null || true", check=False)
+    run("sudo ip netns del as101_l4s 2>/dev/null || true", check=False)
+    run("sudo ip netns del as101_rtr 2>/dev/null || true", check=False)
+    for dev in ("v101_l4s", "vl4s_101", "v101_rtr", "vrtr_101", "vrtr_l4s", "vl4s_rtr"):
+        run(f"sudo ip link del {dev} 2>/dev/null || true", check=False)
     for a, _, _, b, _, _, _, _, _, _ in LINKS:
         run(f"sudo ip link del v{a}_{b} 2>/dev/null || true", check=False)
         run(f"sudo ip link del v{b}_{a} 2>/dev/null || true", check=False)
 
 
-def apply_tc(ns, dev, delay_ms, rate_mbps, aqm="tbf", ecn=False, loss_pct=0.0):
+def apply_tc(ns, dev, delay_ms, rate_mbps, aqm="tbf", ecn=False, loss_pct=0.0, limit_override=None):
     run(f"sudo ip netns exec {ns} tc qdisc del dev {dev} root 2>/dev/null || true", check=False)
     # Exact physical packet-by-packet link serialization via netem rate (zero 32KB token-bucket burst artifact!).
     # netem limit accounts for both in-flight propagation pipe + 1-BDP FIFO buffer.
-    pkt_limit = max(96, int(rate_mbps * 1_000_000 / 8.0 * (3.0 * max(delay_ms, 10) / 1000.0) / 1200.0))
+    pkt_limit = (
+        int(limit_override)
+        if limit_override is not None
+        else max(96, int(rate_mbps * 1_000_000 / 8.0 * (3.0 * max(delay_ms, 10) / 1000.0) / 1200.0))
+    )
     loss_str = f" loss {loss_pct:.2f}%" if loss_pct > 0.0 else ""
     if aqm == "fq_codel":
         run(
@@ -174,6 +182,24 @@ def configure_profile(profile):
         for a, _, _, b, _, _, _, d, r, aqm in LINKS:
             apply_tc(f"as{a}", f"v{a}_{b}", d, r, aqm=aqm)
             apply_tc(f"as{b}", f"v{b}_{a}", d, r, aqm=aqm)
+    elif profile == "hidden_gems_1bdp":
+        # Identical 10M vs 55M hidden-gem topology, but with realistic >=1-BDP (650-pkt) fiber hop buffers
+        # for sustained multi-hop bulk steady-state evaluation alongside short-burst shallow-hop L1b.
+        for a, _, _, b, _, _, _, d, r, aqm in LINKS:
+            lim = 650 if r >= 50 else None
+            apply_tc(f"as{a}", f"v{a}_{b}", d, r, aqm=aqm, limit_override=lim)
+            apply_tc(f"as{b}", f"v{b}_{a}", d, r, aqm=aqm, limit_override=lim)
+    elif profile == "bridge_lockin_20m":
+        # Saturated shared-bottleneck multi-AS Lock-In test: 20 Mbps FIFO access bridge (as102<->as112,
+        # 12ms each way, 220-pkt buffer) with 55 Mbps downstream links so ANY active subflows from as102->as201
+        # genuinely saturate the single shared 20 Mbps access bottleneck without downstream 10M starvation.
+        for a, _, _, b, _, _, _, d, r, aqm in LINKS:
+            if (a, b) == ("102", "112"):
+                apply_tc("as102", "v102_112", 12, 20, aqm="tbf", limit_override=220)
+                apply_tc("as112", "v112_102", 12, 20, aqm="tbf", limit_override=220)
+            else:
+                apply_tc(f"as{a}", f"v{a}_{b}", 4, 55, aqm="tbf", limit_override=400)
+                apply_tc(f"as{b}", f"v{b}_{a}", 4, 55, aqm="tbf", limit_override=400)
     elif profile == "bridge_sat":
         # Realistic modern Linux/ISP 45 Mbps WAN access bridge (RFC 8290 tbf + fq_codel on ingress,
         # 30ms RTT delay on return) for real Linux kernel CUBIC & BBR coexistence!
@@ -203,6 +229,47 @@ def configure_profile(profile):
             lp = 1.0 if a == "101" else 0.0
             apply_tc(f"as{a}", f"v{a}_{b}", d, r, aqm=aqm, loss_pct=lp)
             apply_tc(f"as{b}", f"v{b}_{a}", d, r, aqm=aqm, loss_pct=0.0)
+    elif profile == "wireless_3pct":
+        # Hidden gems base topology + 3% random wireless bit loss on all as101 uplinks!
+        for a, _, _, b, _, _, _, d, r, aqm in LINKS:
+            lp = 3.0 if a == "101" else 0.0
+            apply_tc(f"as{a}", f"v{a}_{b}", d, r, aqm=aqm, loss_pct=lp)
+            apply_tc(f"as{b}", f"v{b}_{a}", d, r, aqm=aqm, loss_pct=0.0)
+    elif profile == "leo_handover_shift":
+        # Live mid-flow LEO handover: +35 ms RTT step (+17.5ms each way -> +18ms/side) across ALL four
+        # as101 uplinks (101<->110..113) so every baseline and SAPEX-NG experiences the identical handover!
+        for a, b, d, r in (("101", "110", 23, 10), ("101", "111", 24, 10), ("101", "112", 29, 55), ("101", "113", 30, 55)):
+            apply_tc(f"as{a}", f"v{a}_{b}", d, r, aqm="tbf")
+            apply_tc(f"as{b}", f"v{b}_{a}", d, r, aqm="tbf")
+    elif profile == "policer_25m":
+        # Real Linux zero-queue token-bucket ISP policer (25 Mbps, 16 KB burst/limit -> ~10-pkt micro-drop!)
+        # on the single-homed access bridge v102_112 (with 20ms return delay on v112_102).
+        run("sudo ip netns exec as102 tc qdisc del dev v102_112 root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as102 tc qdisc add dev v102_112 root tbf rate 25mbit burst 16kb limit 16kb")
+        run("sudo ip netns exec as112 tc qdisc del dev v112_102 root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as112 tc qdisc add dev v112_102 root netem delay 20ms rate 100mbit limit 400")
+    elif profile == "l4s_dualpi2":
+        # Intra-AS routed bottleneck (as101 -> as101_rtr -> as101_l4s): bottleneck sits on forwarding
+        # router interface as101_rtr:vrtr_l4s (eliminating sender-side Linux TSQ backpressure artifacts!).
+        run("sudo ip netns exec as101_rtr tc qdisc del dev vrtr_l4s root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as101_rtr tc qdisc add dev vrtr_l4s root handle 1: tbf rate 40mbit burst 16kb latency 100ms")
+        run("sudo ip netns exec as101_rtr tc qdisc add dev vrtr_l4s parent 1: handle 2: dualpi2 target 15ms tupdate 16ms step_thresh 1ms")
+        run("sudo ip netns exec as101_l4s tc qdisc del dev vl4s_rtr root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as101_l4s tc qdisc add dev vl4s_rtr root netem delay 20ms rate 100mbit limit 400")
+    elif profile == "l4s_classic_bloat":
+        # Intra-AS routed Classic RFC 3168 ECN bottleneck on forwarding router as101_rtr:vrtr_l4s
+        # (single-queue codel target 15ms interval 60ms ecn, zero local TSQ artifact) to verify real-wire
+        # RFC 9331 L4S -> Classic ECT(0) fallback and fairness against competing Linux kernel CUBIC!
+        run("sudo ip netns exec as101_rtr tc qdisc del dev vrtr_l4s root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as101_rtr tc qdisc add dev vrtr_l4s root handle 1: tbf rate 40mbit burst 16kb limit 300000")
+        run("sudo ip netns exec as101_rtr tc qdisc add dev vrtr_l4s parent 1: handle 2: codel target 15ms interval 60ms ecn")
+        run("sudo ip netns exec as101_l4s tc qdisc del dev vl4s_rtr root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as101_l4s tc qdisc add dev vl4s_rtr root netem delay 20ms rate 100mbit limit 400")
+    elif profile == "multias_fqcodel_ecn":
+        # Multi-AS SCION gem trunks shaped with fq_codel ecn (verifies stock SCION BR TOS-stripping + graceful fallback!)
+        for a, b, d, r in (("122", "132", 11, 55), ("123", "133", 11, 55)):
+            apply_tc(f"as{a}", f"v{a}_{b}", d, r, aqm="fq_codel", ecn=True)
+            apply_tc(f"as{b}", f"v{b}_{a}", d, r, aqm="fq_codel", ecn=True)
     elif profile == "bridge_shallow":
         # Shallow ~16-packet (24 KB limit, ~4.2ms max Q) drop-tail FIFO 45 Mbps access bridge, NO ECN!
         # Verifies shallow-buffer safety guard vs real Linux Kernel TCP CUBIC!
@@ -310,6 +377,9 @@ def setup_netns_and_configs(workdir, bin_dir):
         run(f"sudo ip netns exec as{b} ip addr add {ip_b}/30 dev {vb}")
         run(f"sudo ip netns exec as{a} ip link set {va} up")
         run(f"sudo ip netns exec as{b} ip link set {vb} up")
+        # Disable TSO/GSO/GRO so netem/tbf packet limits bound real 1500B MTU frames (not 64KB GSO skbs)
+        run(f"sudo ip netns exec as{a} ethtool -K {va} tso off gso off gro off 2>/dev/null || true", check=False)
+        run(f"sudo ip netns exec as{b} ethtool -K {vb} tso off gso off gro off 2>/dev/null || true", check=False)
         apply_tc(f"as{a}", va, delay_ms, rate_mbps, aqm=aqm)
         apply_tc(f"as{b}", vb, delay_ms, rate_mbps, aqm=aqm)
 
@@ -422,6 +492,50 @@ underlay_addr = "{ip}"
 "{info['ia']},DS" = "{ip}:31000"
 """)
 
+    # Provision intra-AS routed L4S/ECN path: as101 <-> as101_rtr (L3 router) <-> as101_l4s (same AS 1-ff00:0:101).
+    # Placing DualPI2 / Classic CoDel on forwarding router interface as101_rtr:vrtr_l4s eliminates
+    # sender-side Linux TCP Small Queues (TSQ) backpressure artifacts while keeping real IPv4 TOS/ECN intact!
+    run("sudo ip netns add as101_rtr")
+    run("sudo ip netns add as101_l4s")
+    run("sudo ip netns exec as101_rtr ip link set lo up")
+    run("sudo ip netns exec as101_l4s ip link set lo up")
+    run("sudo ip netns exec as101_rtr sysctl -q -w net.ipv4.ip_forward=1")
+    run("sudo ip link add v101_rtr type veth peer name vrtr_101")
+    run("sudo ip link add vrtr_l4s type veth peer name vl4s_rtr")
+    run("sudo ip link set v101_rtr netns as101")
+    run("sudo ip link set vrtr_101 netns as101_rtr")
+    run("sudo ip link set vrtr_l4s netns as101_rtr")
+    run("sudo ip link set vl4s_rtr netns as101_l4s")
+    run("sudo ip netns exec as101 ip addr add 10.101.200.1/30 dev v101_rtr")
+    run("sudo ip netns exec as101_rtr ip addr add 10.101.200.2/30 dev vrtr_101")
+    run("sudo ip netns exec as101_rtr ip addr add 10.101.201.1/30 dev vrtr_l4s")
+    run("sudo ip netns exec as101_l4s ip addr add 10.101.201.2/30 dev vl4s_rtr")
+    for ns, dev in (("as101", "v101_rtr"), ("as101_rtr", "vrtr_101"), ("as101_rtr", "vrtr_l4s"), ("as101_l4s", "vl4s_rtr")):
+        run(f"sudo ip netns exec {ns} ip link set {dev} up")
+        run(f"sudo ip netns exec {ns} ethtool -K {dev} tso off gso off gro off 2>/dev/null || true", check=False)
+    run("sudo ip netns exec as101 ip route replace 10.101.201.0/30 via 10.101.200.2 dev v101_rtr")
+    run("sudo ip netns exec as101_l4s ip route replace 10.101.200.0/30 via 10.101.201.1 dev vl4s_rtr")
+    l4s_dir = os.path.join(workdir, "as101_l4s")
+    os.makedirs(os.path.join(l4s_dir, "db"), exist_ok=True)
+    with open(os.path.join(l4s_dir, "sd.toml"), "w") as f:
+        f.write(f"""
+[general]
+id = "sd-101-l4s"
+config_dir = "{os.path.join(workdir, 'as101')}"
+
+[log.console]
+level = "error"
+
+[trust_db]
+connection = "{l4s_dir}/db/sd.trust.db"
+
+[path_db]
+connection = "{l4s_dir}/db/sd.path.db"
+
+[sd]
+address = "127.0.0.1:30255"
+""")
+
     log_dir = os.path.join(workdir, "logs")
     os.makedirs(log_dir, exist_ok=True)
     for key in ASES:
@@ -436,8 +550,13 @@ underlay_addr = "{ip}"
             bpath = os.path.join(bin_dir, binary)
             lpath = os.path.join(log_dir, f"{ns}_{svc}.log")
             run(f"sudo ip netns exec {ns} nohup {bpath} --config {as_dir}/{cfg} > {lpath} 2>&1 &", check=True)
+    run(
+        f"sudo ip netns exec as101_l4s nohup {os.path.join(bin_dir, 'sciond')} "
+        f"--config {l4s_dir}/sd.toml > {log_dir}/as101_l4s_sd.log 2>&1 &",
+        check=True,
+    )
 
-    print(f"Started {len(ASES) * 4} real SCION v0.11 daemons across {len(ASES)} Linux netns ({len(LINKS)} veth links). Waiting 12s for beaconing...")
+    print(f"Started {len(ASES) * 4 + 1} real SCION v0.11 daemons across {len(ASES) + 2} Linux netns ({len(LINKS) + 2} veth links). Waiting 12s for beaconing...")
     time.sleep(12.0)
 
     scion_cli = os.path.join(bin_dir, "scion")

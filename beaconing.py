@@ -1,5 +1,8 @@
 # beaconing.py
+import re
 from packet import BeaconPacket
+
+_SCION_AS_RE = re.compile(r"^(\d+-[0-9a-fA-F:_]+)-")
 
 class BeaconingProcess:
     def __init__(self, env, start_router, path_selection_algorithm, interval=1000, topology=None):
@@ -12,14 +15,13 @@ class BeaconingProcess:
 
     def extract_as_from_router_id(self, router_id):
         """Extract AS ID from router ID. E.g., '71-20965-br-fra-1' -> '71-20965'"""
-        # Format: ISD-AS-router_name
-        # Example: "71-20965-br-fra-1" -> "71-20965"
-        # The AS part is everything before the last occurrence of a router name pattern
-        # We can identify AS by looking for the pattern before "-br"
-        if '-br' in router_id:
-            as_id = router_id.split('-br')[0]
-            return as_id
-        return router_id
+        s = str(router_id)
+        m = _SCION_AS_RE.match(s)
+        if m:
+            return m.group(1)
+        if '-br' in s:
+            return s.split('-br')[0]
+        return s
 
     def start(self):
         """Periodically send beacons from this core AS"""

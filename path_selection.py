@@ -2,6 +2,9 @@
 from abc import ABC, abstractmethod
 import networkx as nx
 import random
+import re
+
+_SCION_AS_RE = re.compile(r"^(\d+-[0-9a-fA-F:_]+)-")
 
 class PathSelectionAlgorithm(ABC):
     def __init__(self, topology):
@@ -138,9 +141,13 @@ class PathSelectionAlgorithm(ABC):
     @staticmethod
     def extract_as_from_router_id(router_id):
         """Extract ISD-AS from router ID (e.g., '71-20965-br-fra-1' -> '71-20965')."""
-        if '-br' in router_id:
-            return router_id.split('-br')[0]
-        return router_id
+        s = str(router_id)
+        m = _SCION_AS_RE.match(s)
+        if m:
+            return m.group(1)
+        if '-br' in s:
+            return s.split('-br')[0]
+        return s
 
     @classmethod
     def get_inter_as_links(cls, router_path):

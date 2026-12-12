@@ -16,6 +16,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"net/netip"
@@ -29,6 +30,7 @@ import (
 	"github.com/tjohn327/go-sapex/pkg/controller"
 	"github.com/tjohn327/go-sapex/pkg/graph"
 	"github.com/tjohn327/go-sapex/pkg/snetshim"
+	"github.com/tjohn327/go-sapex/pkg/v3core"
 	"os"
 )
 
@@ -80,17 +82,19 @@ func (c *SCIONPacketConn) SetPath(sp snet.Path) {
 }
 
 func (c *SCIONPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	var pkt snet.Packet
-	var ov net.UDPAddr
-	if err := c.pconn.ReadFrom(&pkt, &ov); err != nil {
-		return 0, nil, err
+	for {
+		var pkt snet.Packet
+		var ov net.UDPAddr
+		if err := c.pconn.ReadFrom(&pkt, &ov); err != nil {
+			return 0, nil, err
+		}
+		udpPay, ok := pkt.Payload.(snet.UDPPayload)
+		if !ok {
+			continue
+		}
+		n := copy(p, udpPay.Payload)
+		return n, c.remote.Host, nil
 	}
-	udpPay, ok := pkt.Payload.(snet.UDPPayload)
-	if !ok {
-		return 0, &ov, nil
-	}
-	n := copy(p, udpPay.Payload)
-	return n, c.remote.Host, nil
 }
 
 func (c *SCIONPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
@@ -134,12 +138,15 @@ type SCIONServerPacketConn struct {
 	localPort   uint16
 	replyPather snet.DefaultReplyPather
 	peers       map[string]struct {
-		dst   snet.SCIONAddress
-		dport uint16
-		rpath snet.DataplanePath
-		ov    net.UDPAddr
+		dst      snet.SCIONAddress
+		dport    uint16
+		rpath    snet.DataplanePath
+		ov       net.UDPAddr
+		lastSeen time.Time
 	}
 }
+
+const maxMPQUICServerPeers = 4096
 
 // NewSCIONServerPacketConn binds a SCION-framed net.PacketConn ready for quic.Transport.Listen.
 func NewSCIONServerPacketConn(ctx context.Context, localAddr string, sd daemon.Connector) (*SCIONServerPacketConn, error) {
@@ -158,10 +165,11 @@ func NewSCIONServerPacketConn(ctx context.Context, localAddr string, sd daemon.C
 		localHost: addr.HostIP(lip),
 		localPort: uint16(la.Port),
 		peers: make(map[string]struct {
-			dst   snet.SCIONAddress
-			dport uint16
-			rpath snet.DataplanePath
-			ov    net.UDPAddr
+			dst      snet.SCIONAddress
+			dport    uint16
+			rpath    snet.DataplanePath
+			ov       net.UDPAddr
+			lastSeen time.Time
 		}),
 	}, nil
 }
@@ -186,17 +194,38 @@ func (s *SCIONServerPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if err != nil {
 			continue
 		}
+		if pkt.Source.Host.Type() != addr.HostTypeIP {
+			continue
+		}
 		peerAddr := &net.UDPAddr{
 			IP:   pkt.Source.Host.IP().AsSlice(),
 			Port: int(udpPay.SrcPort),
 		}
+		now := time.Now()
+		key := peerAddr.String()
 		s.mu.Lock()
-		s.peers[peerAddr.String()] = struct {
-			dst   snet.SCIONAddress
-			dport uint16
-			rpath snet.DataplanePath
-			ov    net.UDPAddr
-		}{dst: pkt.Source, dport: udpPay.SrcPort, rpath: rpath, ov: ov}
+		if _, exists := s.peers[key]; !exists && len(s.peers) >= maxMPQUICServerPeers {
+			oldestK := ""
+			oldestT := now
+			for k, v := range s.peers {
+				if now.Sub(v.lastSeen) > 30*time.Second {
+					delete(s.peers, k)
+				} else if oldestK == "" || v.lastSeen.Before(oldestT) {
+					oldestK = k
+					oldestT = v.lastSeen
+				}
+			}
+			if len(s.peers) >= maxMPQUICServerPeers && oldestK != "" {
+				delete(s.peers, oldestK)
+			}
+		}
+		s.peers[key] = struct {
+			dst      snet.SCIONAddress
+			dport    uint16
+			rpath    snet.DataplanePath
+			ov       net.UDPAddr
+			lastSeen time.Time
+		}{dst: pkt.Source, dport: udpPay.SrcPort, rpath: rpath, ov: ov, lastSeen: now}
 		s.mu.Unlock()
 		n := copy(p, udpPay.Payload)
 		return n, peerAddr, nil
@@ -234,20 +263,86 @@ func (s *SCIONServerPacketConn) SetDeadline(t time.Time) error      { return s.p
 func (s *SCIONServerPacketConn) SetReadDeadline(t time.Time) error  { return s.pconn.SetReadDeadline(t) }
 func (s *SCIONServerPacketConn) SetWriteDeadline(t time.Time) error { return s.pconn.SetWriteDeadline(t) }
 
-// Session manages a live quic-go connection paired with a SAPEX-NG Controller,
-// continuously ingesting QUIC ConnectionStats into the host-wide HostInterfaceGraph
-// and supporting zero-downtime path migration via quic.Conn.AddPath -> Probe -> Switch.
+// Session manages a live quic-go connection paired with a SAPEX-NG Controller
+// (legacy v2 Controller or production v3.2 V3Controller), continuously ingesting
+// QUIC ConnectionStats into the shared interface graph and supporting
+// zero-downtime path migration via quic.Conn.AddPath -> Probe -> Switch.
 type Session struct {
 	mu           sync.Mutex
 	FlowID       string
 	Conn         *quic.Conn
 	Controller   *controller.Controller
+	V3Controller *controller.V3Controller
 	ActiveDesc   *graph.PathDescriptor
 	ActiveTr     *quic.Transport
+	ownsV3       bool
 	tStart       time.Time
 	prevLost     uint64
 	prevBytes    uint64
+	prevSentPkts uint64
 	migrations   int
+}
+
+// Close closes the underlying QUIC connection and stops any internally owned V3Controller.
+func (s *Session) Close() error {
+	var err error
+	if s.Conn != nil {
+		err = s.Conn.CloseWithError(0, "done")
+	}
+	if s.ownsV3 && s.V3Controller != nil {
+		s.V3Controller.Close()
+	}
+	return err
+}
+
+// DialV3 opens a QUIC session curated by the production SAPEX-NG v3.2 V3Controller
+// (External-OLIA / P1+ host graph seam, RTT-only QUIC ConnectionStats ingestion).
+func DialV3(
+	ctx context.Context,
+	flowID string,
+	tr *quic.Transport,
+	remoteAddr net.Addr,
+	tlsConf *tls.Config,
+	quicConf *quic.Config,
+	v3Ctrl *controller.V3Controller,
+	candidates []*graph.PathDescriptor,
+) (*Session, error) {
+	ownsV3 := false
+	if v3Ctrl == nil {
+		cfg := controller.DefaultV3Config()
+		cfg.Core.CcEngine = v3core.EngineV3ExtOliaAdapter
+		cfg.Core.AllowRxTS = false
+		v3Ctrl = controller.NewV3Controller(cfg, time.Now())
+		ownsV3 = true
+	}
+	if len(candidates) > 0 {
+		v3Ctrl.SetCandidates(candidates)
+	}
+	tickRes := v3Ctrl.Tick(v3Ctrl.NowMs(), false, false, 0, 1024, 1400, 0, 1000, 0, map[string]v3core.SubflowRuntime{})
+	var anchor *graph.PathDescriptor
+	if len(tickRes.Admitted) > 0 {
+		anchor = tickRes.Admitted[0]
+	} else if len(tickRes.WorkingSet) > 0 {
+		anchor = tickRes.WorkingSet[0]
+	} else if len(candidates) > 0 {
+		anchor = candidates[0]
+	}
+	conn, err := tr.Dial(ctx, remoteAddr, tlsConf, quicConf)
+	if err != nil {
+		if ownsV3 {
+			v3Ctrl.Close()
+		}
+		return nil, err
+	}
+	return &Session{
+		FlowID:       flowID,
+		Conn:         conn,
+		V3Controller: v3Ctrl,
+		ActiveDesc:   anchor,
+		ActiveTr:     tr,
+		ownsV3:       ownsV3,
+		tStart:       time.Now(),
+	}, nil
 }
 
 // Dial opens a QUIC session over the SAPEX-NG curated anchor path.
@@ -298,36 +393,87 @@ func (s *Session) SyncStats() quic.ConnectionStats {
 		return stats
 	}
 	nowMs := float64(time.Since(s.tStart).Nanoseconds()) / 1e6
+	if s.V3Controller != nil {
+		nowMs = s.V3Controller.NowMs()
+	}
 	rttMs := float64(stats.LatestRTT.Microseconds()) / 1000.0
 	if rttMs <= 0 {
 		rttMs = float64(stats.SmoothedRTT.Microseconds()) / 1000.0
 	}
-	if rttMs > 0 {
-		deltaBytes := int(stats.BytesSent - s.prevBytes)
-		if deltaBytes < 64 {
-			deltaBytes = 1200
+	if rttMs > 0 && stats.PacketsSent > s.prevSentPkts {
+		rawDP := stats.PacketsSent - s.prevSentPkts
+		dp := rawDP
+		if dp > 64 {
+			dp = 64
 		}
-		s.Controller.Graph().ObservePathFeedback(graph.Feedback{
-			Desc:       s.ActiveDesc,
-			NowMs:      nowMs,
-			IsLoss:     false,
-			HasRTT:     true,
-			RTTMs:      rttMs,
-			PacketSize: deltaBytes,
-			WQ:         s.Controller.Config().WQ,
-		})
+		ackedPkts := uint32(dp)
+		deltaBytes := int64(0)
+		if stats.BytesSent > s.prevBytes {
+			deltaBytes = int64(stats.BytesSent - s.prevBytes)
+		}
+		perPktBytes := int(deltaBytes / int64(rawDP))
+		if perPktBytes < 256 {
+			perPktBytes = 256
+		} else if perPktBytes > 1500 {
+			perPktBytes = 1500
+		}
+		if s.V3Controller != nil {
+			srttMs := float64(stats.SmoothedRTT.Microseconds()) / 1000.0
+			if srttMs <= 0 {
+				srttMs = rttMs
+			}
+			minRttMs := float64(stats.MinRTT.Microseconds()) / 1000.0
+			if minRttMs <= 0 {
+				minRttMs = rttMs
+			}
+			sf := v3core.SubflowRuntime{
+				Inflight:        8,
+				MaxCwnd:         200000,
+				PktBytes:        uint32(perPktBytes),
+				SRTTMs:          srttMs,
+				MinRTTMs:        minRttMs,
+				LatestRTTMs:     rttMs,
+				TotalAcked:      stats.PacketsSent,
+				DeliveryRateBMs: float64(deltaBytes) / srttMs,
+			}
+			allSFs := map[string]v3core.SubflowRuntime{s.ActiveDesc.ID: sf}
+			s.V3Controller.OnAck(
+				s.ActiveDesc.ID, nowMs, rttMs, math.NaN(), false,
+				uint32(perPktBytes), -1.0, nowMs-rttMs,
+				false, false, false, 1024, stats.PacketsSent, 1000,
+				sf, allSFs, ackedPkts,
+			)
+		} else if s.Controller != nil {
+			s.Controller.Graph().ObservePathFeedback(graph.Feedback{
+				Desc:       s.ActiveDesc,
+				NowMs:      nowMs,
+				IsLoss:     false,
+				HasRTT:     true,
+				RTTMs:      rttMs,
+				PacketSize: perPktBytes,
+				WQ:         s.Controller.Config().WQ,
+			})
+		}
 	}
 	if stats.PacketsLost > s.prevLost {
-		s.Controller.Graph().ObservePathFeedback(graph.Feedback{
-			Desc:       s.ActiveDesc,
-			NowMs:      nowMs,
-			IsLoss:     true,
-			PacketSize: 1200,
-			WQ:         s.Controller.Config().WQ,
-		})
+		if s.V3Controller != nil {
+			s.V3Controller.OnLoss(
+				s.ActiveDesc.ID, nowMs, nowMs-rttMs, 1200,
+				false, false, stats.PacketsSent, 1000,
+			)
+		} else if s.Controller != nil {
+			s.Controller.Graph().ObservePathFeedback(graph.Feedback{
+				Desc:       s.ActiveDesc,
+				NowMs:      nowMs,
+				IsLoss:     true,
+				PacketSize: 1200,
+				WQ:         s.Controller.Config().WQ,
+			})
+		}
 	}
 	s.prevLost = stats.PacketsLost
 	s.prevBytes = stats.BytesSent
+	s.prevSentPkts = stats.PacketsSent
 	return stats
 }
 

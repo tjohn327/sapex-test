@@ -34,7 +34,7 @@ class SubflowCC:
         cc_mode="aimd",
         init_cwnd=10.0,
         min_cwnd=2.0,
-        max_cwnd=2000.0,
+        max_cwnd=200000.0,
         packet_size_bytes=1500,
     ):
         self.path_tuple = tuple(path_tuple)
@@ -121,14 +121,14 @@ class SubflowCC:
         mod = max(0.5, min(1.5, float(self.pacing_mod_factor)))
         if self.cc_mode == "direct" and self.direct_pacing_bytes_per_ms is not None:
             rate = max(0.05, self.direct_pacing_bytes_per_ms * mod)
-            return max(0.05, self.packet_size_bytes / rate)
+            return max(0.0005, self.packet_size_bytes / rate)
         if self.cc_mode == "bbr":
             gain = 2.77 if self._bbr_in_startup else self._BBR_PROBE_GAINS[self._bbr_cycle_idx]
             rate = max(0.1, self._bbr_btl_bw * gain * mod)
-            return max(0.05, self.packet_size_bytes / rate)
+            return max(0.0005, self.packet_size_bytes / rate)
         # Note: effective_cwnd already incorporates pacing_mod_factor when uncapped.
         eff = max(self.effective_cwnd, 1.0)
-        return max(0.05, self.srtt_ms / eff)
+        return max(0.0005, self.srtt_ms / eff)
 
     def can_send(self, now_ms):
         return (self.inflight < max(1, int(self.effective_cwnd))) and (now_ms >= self.next_send_ms - 1e-9)
