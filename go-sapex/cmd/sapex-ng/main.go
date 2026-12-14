@@ -1,5 +1,5 @@
 // Command sapex-ng is the standalone real SCION multipath client/server binary
-// powered by the go-sapex v3.2 library (P1+ MP-BBRv3-Q+ / External-OLIA + SCION snet + sciond + quic-go).
+// powered by the go-sapex v4.0 library (4-Plane Cluster CC + Hybrid SBD + SCION snet + sciond + quic-go).
 package main
 
 import (
@@ -20,17 +20,17 @@ import (
 	"github.com/tjohn327/go-sapex/pkg/controller"
 	"github.com/tjohn327/go-sapex/pkg/mpquic"
 	"github.com/tjohn327/go-sapex/pkg/snetshim"
-	"github.com/tjohn327/go-sapex/pkg/v3core"
+	"github.com/tjohn327/go-sapex/pkg/v4core"
 )
 
 func main() {
-	server := flag.Bool("server", false, "Run as cooperative SAPEX-NG v3.2 SCION receiver")
+	server := flag.Bool("server", false, "Run as cooperative SAPEX-NG v4.0 SCION receiver")
 	mpquicServer := flag.Bool("mpquic-server", false, "Run as real SCION quic-go TLS 1.3 echo server")
 	mpquicClient := flag.Bool("mpquic-client", false, "Run real SCION quic-go client with live AddPath->Probe->Switch migration")
 	local := flag.String("local", "127.0.0.1:0", "Local UDP listen address (ip:port)")
 	remote := flag.String("remote", "", "Remote SCION UDP address (ISD-AS,ip:port)")
 	sciond := flag.String("sciond", "127.0.0.1:30255", "SCION daemon gRPC address")
-	algo := flag.String("algo", "sapex-ng", "Algorithm: sapex-ng | sapex-ng-olia | mpquic-olia | mpquic-olia-firstk | static-ecmp | single-path")
+	algo := flag.String("algo", "sapex-v4", "Algorithm: sapex-v4 | sapex-ng | sapex-v4-olia | mp-bbrv3-uncoupled | mpquic-olia | mpquic-olia-firstk | mp-balia | mp-wvegas | rfc8382-sbd | dpp-v32 | static-ecmp | single-path")
 	mode := flag.String("mode", "cc", "Transport mode: cc | cbr")
 	class := flag.String("class", "auto", "Traffic class (C1-C5): auto | interactive | media | bulk | scavenger | cbr")
 	intent := flag.String("intent", "", "Legacy alias for -class")
@@ -47,6 +47,7 @@ func main() {
 	kMax := flag.Int("k", 4, "Maximum active multipath working set size K_max")
 	cbrRate := flag.Float64("rate", 48.0, "Offered rate in Mbps for cbr mode")
 	dur := flag.Float64("dur", 15.0, "Maximum run duration in seconds")
+	warmup := flag.Float64("warmup", 0.0, "Optional measurement warmup window in seconds for steady_goodput_mbps")
 	spoofAt := flag.Float64("spoof-at", 0.0, "Inject forged SCMP flood at T seconds (>0)")
 	seed := flag.Int64("seed", 42, "Deterministic RNG seed")
 	flag.Parse()
@@ -74,7 +75,7 @@ func main() {
 	}
 
 	if *server {
-		fmt.Fprintf(os.Stderr, "SAPEX-NG v3.2 SCION server listening on %s (sciond=%s)\n", *local, *sciond)
+		fmt.Fprintf(os.Stderr, "SAPEX-NG v4.0 SCION server listening on %s (sciond=%s)\n", *local, *sciond)
 		if err := snetshim.RunServer(ctx, *local, *sciond); err != nil {
 			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 			os.Exit(1)
@@ -111,6 +112,7 @@ func main() {
 		KMax:         *kMax,
 		CBRMbps:      *cbrRate,
 		DurationSec:  *dur,
+		WarmupSec:    *warmup,
 		SpoofAtSec:   *spoofAt,
 		Seed:         *seed,
 	})
@@ -148,7 +150,7 @@ func runSCIONQUICServer(ctx context.Context, localAddr, sciondAddr string) error
 		return err
 	}
 	defer ln.Close()
-	fmt.Fprintf(os.Stderr, "SAPEX-NG v3.2 SCION quic-go server listening on %s,%s\n", localIA, localAddr)
+	fmt.Fprintf(os.Stderr, "SAPEX-NG v4.0 SCION quic-go server listening on %s,%s\n", localIA, localAddr)
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {
@@ -194,10 +196,10 @@ func runSCIONQUICClient(ctx context.Context, localAddr, remoteStr, sciondAddr st
 	if len(descs) == 0 {
 		return fmt.Errorf("no usable SCION path descriptors")
 	}
-	v3 := controller.NewV3Controller(controller.DefaultV3Config(), time.Now())
-	defer v3.Close()
-	v3.SetCandidates(descs)
-	tickRes := v3.Tick(0, false, false, 0, 1024, 1400, 0, 1000, 0, map[string]v3core.SubflowRuntime{})
+	v4 := controller.NewV4Controller(controller.DefaultV4Config(), time.Now())
+	defer v4.Close()
+	v4.SetCandidates(descs)
+	tickRes := v4.Tick(0, false, false, 0, 1024, 1400, 0, 1000, 0, map[string]v4core.SubflowRuntime{})
 	p1 := descs[0]
 	if len(tickRes.WorkingSet) > 0 {
 		p1 = tickRes.WorkingSet[0]
@@ -234,7 +236,7 @@ func runSCIONQUICClient(ctx context.Context, localAddr, remoteStr, sciondAddr st
 	defer tr2.Close()
 
 	t0 := time.Now()
-	sess, err := mpquic.DialV3(ctx, "q1", tr1, &net.UDPAddr{IP: remote.Host.IP, Port: remote.Host.Port}, cliTLS, &quic.Config{}, v3, nil)
+	sess, err := mpquic.DialV4(ctx, "q1", tr1, &net.UDPAddr{IP: remote.Host.IP, Port: remote.Host.Port}, cliTLS, &quic.Config{}, v4, nil)
 	if err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@
 package snetshim
 
 import (
+	"encoding/binary"
 	"net"
 
 	"golang.org/x/sys/unix"
@@ -29,6 +30,7 @@ func ConfigureECNSocket(conn *net.UDPConn, enableECN, l4s bool) error {
 	var sockErr error
 	ctrlErr := raw.Control(func(fd uintptr) {
 		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVTOS, 1)
+		_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1)
 		if enableECN {
 			tos := int(ECNECT0)
 			if l4s {
@@ -83,4 +85,35 @@ func ExtractECNFromOOB(oob []byte) (bool, byte) {
 		}
 	}
 	return false, ECNNotECT
+}
+
+// ExtractTimestampNsFromOOB parses Linux kernel SO_TIMESTAMPNS (SCM_TIMESTAMPNS) arrival
+// timestamps from ReadMsgUDP OOB bytes, eliminating userspace goroutine wakeup batching
+// jitter from packet-pair dispersion and one-way delay measurements.
+func ExtractTimestampNsFromOOB(oob []byte) (int64, bool) {
+	if len(oob) == 0 {
+		return 0, false
+	}
+	msgs, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return 0, false
+	}
+	for _, m := range msgs {
+		if m.Header.Level == unix.SOL_SOCKET && m.Header.Type == unix.SCM_TIMESTAMPNS {
+			if len(m.Data) >= 16 {
+				sec := int64(binary.NativeEndian.Uint64(m.Data[0:8]))
+				nsec := int64(binary.NativeEndian.Uint64(m.Data[8:16]))
+				if sec > 0 && nsec >= 0 && nsec < 1_000_000_000 {
+					return sec*1_000_000_000 + nsec, true
+				}
+			} else if len(m.Data) >= 8 {
+				sec := int64(binary.NativeEndian.Uint32(m.Data[0:4]))
+				nsec := int64(binary.NativeEndian.Uint32(m.Data[4:8]))
+				if sec > 0 && nsec >= 0 && nsec < 1_000_000_000 {
+					return sec*1_000_000_000 + nsec, true
+				}
+			}
+		}
+	}
+	return 0, false
 }

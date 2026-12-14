@@ -31,6 +31,7 @@ import (
 	"github.com/tjohn327/go-sapex/pkg/graph"
 	"github.com/tjohn327/go-sapex/pkg/snetshim"
 	"github.com/tjohn327/go-sapex/pkg/v3core"
+	"github.com/tjohn327/go-sapex/pkg/v4core"
 	"os"
 )
 
@@ -273,9 +274,11 @@ type Session struct {
 	Conn         *quic.Conn
 	Controller   *controller.Controller
 	V3Controller *controller.V3Controller
+	V4Controller *controller.V4Controller
 	ActiveDesc   *graph.PathDescriptor
 	ActiveTr     *quic.Transport
 	ownsV3       bool
+	ownsV4       bool
 	tStart       time.Time
 	prevLost     uint64
 	prevBytes    uint64
@@ -283,7 +286,7 @@ type Session struct {
 	migrations   int
 }
 
-// Close closes the underlying QUIC connection and stops any internally owned V3Controller.
+// Close closes the underlying QUIC connection and stops any internally owned controller.
 func (s *Session) Close() error {
 	var err error
 	if s.Conn != nil {
@@ -292,7 +295,59 @@ func (s *Session) Close() error {
 	if s.ownsV3 && s.V3Controller != nil {
 		s.V3Controller.Close()
 	}
+	if s.ownsV4 && s.V4Controller != nil {
+		s.V4Controller.Close()
+	}
 	return err
+}
+
+// DialV4 opens a QUIC session curated by the production SAPEX-NG v4.0 V4Controller.
+func DialV4(
+	ctx context.Context,
+	flowID string,
+	tr *quic.Transport,
+	remoteAddr net.Addr,
+	tlsConf *tls.Config,
+	quicConf *quic.Config,
+	v4Ctrl *controller.V4Controller,
+	candidates []*graph.PathDescriptor,
+) (*Session, error) {
+	ownsV4 := false
+	if v4Ctrl == nil {
+		cfg := controller.DefaultV4Config()
+		cfg.Core.CcEngine = v4core.EngineSapexV4ExtOlia
+		cfg.Core.AllowRxTS = false
+		v4Ctrl = controller.NewV4Controller(cfg, time.Now())
+		ownsV4 = true
+	}
+	if len(candidates) > 0 {
+		v4Ctrl.SetCandidates(candidates)
+	}
+	tickRes := v4Ctrl.Tick(v4Ctrl.NowMs(), false, false, 0, 1024, 1400, 0, 1000, 0, map[string]v4core.SubflowRuntime{})
+	var anchor *graph.PathDescriptor
+	if len(tickRes.Admitted) > 0 {
+		anchor = tickRes.Admitted[0]
+	} else if len(tickRes.WorkingSet) > 0 {
+		anchor = tickRes.WorkingSet[0]
+	} else if len(candidates) > 0 {
+		anchor = candidates[0]
+	}
+	conn, err := tr.Dial(ctx, remoteAddr, tlsConf, quicConf)
+	if err != nil {
+		if ownsV4 {
+			v4Ctrl.Close()
+		}
+		return nil, err
+	}
+	return &Session{
+		FlowID:       flowID,
+		Conn:         conn,
+		V4Controller: v4Ctrl,
+		ActiveDesc:   anchor,
+		ActiveTr:     tr,
+		ownsV4:       ownsV4,
+		tStart:       time.Now(),
+	}, nil
 }
 
 // DialV3 opens a QUIC session curated by the production SAPEX-NG v3.2 V3Controller
@@ -393,7 +448,9 @@ func (s *Session) SyncStats() quic.ConnectionStats {
 		return stats
 	}
 	nowMs := float64(time.Since(s.tStart).Nanoseconds()) / 1e6
-	if s.V3Controller != nil {
+	if s.V4Controller != nil {
+		nowMs = s.V4Controller.NowMs()
+	} else if s.V3Controller != nil {
 		nowMs = s.V3Controller.NowMs()
 	}
 	rttMs := float64(stats.LatestRTT.Microseconds()) / 1000.0
@@ -417,7 +474,33 @@ func (s *Session) SyncStats() quic.ConnectionStats {
 		} else if perPktBytes > 1500 {
 			perPktBytes = 1500
 		}
-		if s.V3Controller != nil {
+		if s.V4Controller != nil {
+			srttMs := float64(stats.SmoothedRTT.Microseconds()) / 1000.0
+			if srttMs <= 0 {
+				srttMs = rttMs
+			}
+			minRttMs := float64(stats.MinRTT.Microseconds()) / 1000.0
+			if minRttMs <= 0 {
+				minRttMs = rttMs
+			}
+			sf := v4core.SubflowRuntime{
+				Inflight:        8,
+				MaxCwnd:         200000,
+				PktBytes:        uint32(perPktBytes),
+				SRTTMs:          srttMs,
+				MinRTTMs:        minRttMs,
+				LatestRTTMs:     rttMs,
+				TotalAcked:      stats.PacketsSent,
+				DeliveryRateBMs: float64(deltaBytes) / srttMs,
+			}
+			allSFs := map[string]v4core.SubflowRuntime{s.ActiveDesc.ID: sf}
+			s.V4Controller.OnAck(
+				s.ActiveDesc.ID, nowMs, rttMs, math.NaN(), false,
+				uint32(perPktBytes), -1.0, nowMs-rttMs,
+				false, false, false, 1024, stats.PacketsSent, 1000,
+				sf, allSFs, ackedPkts,
+			)
+		} else if s.V3Controller != nil {
 			srttMs := float64(stats.SmoothedRTT.Microseconds()) / 1000.0
 			if srttMs <= 0 {
 				srttMs = rttMs
@@ -456,7 +539,12 @@ func (s *Session) SyncStats() quic.ConnectionStats {
 		}
 	}
 	if stats.PacketsLost > s.prevLost {
-		if s.V3Controller != nil {
+		if s.V4Controller != nil {
+			s.V4Controller.OnLoss(
+				s.ActiveDesc.ID, nowMs, nowMs-rttMs, 1200,
+				false, false, stats.PacketsSent, 1000,
+			)
+		} else if s.V3Controller != nil {
 			s.V3Controller.OnLoss(
 				s.ActiveDesc.ID, nowMs, nowMs-rttMs, 1200,
 				false, false, stats.PacketsSent, 1000,

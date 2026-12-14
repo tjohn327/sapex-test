@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,7 +26,7 @@ import (
 	snetpath "github.com/scionproto/scion/pkg/snet/path"
 	"github.com/tjohn327/go-sapex/pkg/controller"
 	"github.com/tjohn327/go-sapex/pkg/graph"
-	"github.com/tjohn327/go-sapex/pkg/v3core"
+	"github.com/tjohn327/go-sapex/pkg/v4core"
 )
 
 // ExtractDescriptors converts live sciond snet.Path objects into SAPEX-NG PathDescriptors.
@@ -211,27 +212,32 @@ func readSCIONPacketWithECN(
 	pkt *snet.Packet,
 	ov *net.UDPAddr,
 	oobBuf []byte,
-) (bool, error) {
+) (bool, int64, error) {
 	spc, ok := pconn.(*snet.SCIONPacketConn)
 	if !ok || spc.Conn == nil {
-		return false, pconn.ReadFrom(pkt, ov)
+		err := pconn.ReadFrom(pkt, ov)
+		return false, time.Now().UnixNano(), err
 	}
 	localAddr, _ := spc.LocalAddr().(*net.UDPAddr)
 	for {
 		pkt.Prepare()
 		n, oobn, _, remoteAddr, err := spc.Conn.ReadMsgUDP(pkt.Bytes, oobBuf)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		ceMarked, _ := ExtractECNFromOOB(oobBuf[:oobn])
+		rxNs, hasTs := ExtractTimestampNsFromOOB(oobBuf[:oobn])
+		if !hasTs {
+			rxNs = time.Now().UnixNano()
+		}
 		pkt.Bytes = pkt.Bytes[:n]
 		if err := pkt.Decode(); err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if _, isSCMP := pkt.Payload.(snet.SCMPPayload); isSCMP {
 			if spc.SCMPHandler != nil {
 				if err := spc.SCMPHandler.Handle(pkt); err != nil {
-					return false, err
+					return false, 0, err
 				}
 			}
 			continue
@@ -246,7 +252,7 @@ func readSCIONPacketWithECN(
 		if lastHop != nil {
 			*ov = *lastHop
 		}
-		return ceMarked, nil
+		return ceMarked, rxNs, nil
 	}
 }
 
@@ -338,8 +344,9 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 		ov    net.UDPAddr
 	}
 	type pairTiming struct {
-		t1 int64
-		t2 int64
+		t1   int64
+		prev int64
+		gaps []float64
 	}
 	type flowRx struct {
 		pathTrack map[uint16]*PathAckTracker
@@ -351,7 +358,7 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 	flows := make(map[string]*flowRx)
 	replyPather := snet.DefaultReplyPather{}
 	ackBuf := make([]byte, HeaderLen)
-	oobBuf := make([]byte, 128)
+	oobBuf := make([]byte, 256)
 	rxCount := 0
 
 	_ = localIA
@@ -359,7 +366,7 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 	for {
 		var pkt snet.Packet
 		var ov net.UDPAddr
-		ceMarked, err := readSCIONPacketWithECN(pconn, ifaces, &pkt, &ov, oobBuf)
+		ceMarked, rxNs, err := readSCIONPacketWithECN(pconn, ifaces, &pkt, &ov, oobBuf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -387,7 +394,6 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 			continue
 		}
 		rxNow := time.Now()
-		rxNs := rxNow.UnixNano()
 		rxCount++
 		if rxCount%2000 == 0 && len(flows) > 16 {
 			for k, v := range flows {
@@ -455,7 +461,7 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 		case PktShadowProbe:
 			ackFlags |= FlagShadowAck
 		case PktProbePair1:
-			fr.pairFirst[h.PairID] = pairTiming{t1: rxNs}
+			fr.pairFirst[h.PairID] = pairTiming{t1: rxNs, prev: rxNs}
 			if len(fr.pairFirst) > 512 {
 				for k := range fr.pairFirst {
 					delete(fr.pairFirst, k)
@@ -466,8 +472,9 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 			}
 			continue
 		case PktProbePad:
-			if pt, ok := fr.pairFirst[h.PairID]; ok && pt.t1 > 0 && rxNs > pt.t1 {
-				pt.t2 = rxNs
+			if pt, ok := fr.pairFirst[h.PairID]; ok && pt.t1 > 0 && rxNs > pt.prev {
+				pt.gaps = append(pt.gaps, float64(rxNs-pt.prev))
+				pt.prev = rxNs
 				fr.pairFirst[h.PairID] = pt
 			}
 			continue
@@ -478,16 +485,31 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 				if pt.t1 > 0 && rxNs > pt.t1 {
 					totalDiff := rxNs - pt.t1
 					if totalDiff < 1e9 {
-						if pt.t2 > pt.t1 && rxNs > pt.t2 {
-							d1 := float64(pt.t2 - pt.t1)
-							d2 := float64(rxNs - pt.t2)
-							eff := math.Max(0.5*float64(totalDiff), 0.75*math.Max(d1, d2))
-							dispNs = uint32(eff)
-							ackFlags |= FlagHasDisp
-						} else {
-							dispNs = uint32(totalDiff / 2)
-							ackFlags |= FlagHasDisp
+						if rxNs > pt.prev {
+							pt.gaps = append(pt.gaps, float64(rxNs-pt.prev))
 						}
+						nGaps := len(pt.gaps)
+						if nGaps < 1 {
+							nGaps = 1
+						}
+						// Exact Pathrate packet-train dispersion: max(mean_gap, median_gap)
+						// resists single-router userspace preemption compression across multi-hop SCION paths.
+						meanGap := float64(totalDiff) / float64(nGaps)
+						eff := meanGap
+						if len(pt.gaps) >= 3 {
+							sort.Float64s(pt.gaps)
+							medGap := pt.gaps[len(pt.gaps)/2]
+							if medGap > eff {
+								eff = medGap
+							}
+						} else if len(pt.gaps) == 2 {
+							mx := math.Max(pt.gaps[0], pt.gaps[1])
+							if 0.75*mx > eff {
+								eff = 0.75 * mx
+							}
+						}
+						dispNs = uint32(eff)
+						ackFlags |= FlagHasDisp
 					}
 				}
 			}
@@ -591,6 +613,7 @@ type TransferOptions struct {
 	KMax          int
 	CBRMbps       float64
 	DurationSec   float64
+	WarmupSec     float64
 	SpoofAtSec    float64
 	Seed          int64
 }
@@ -607,6 +630,7 @@ type TransferReport struct {
 	Completed          bool               `json:"completed"`
 	FctMs              float64            `json:"fct_ms"`
 	GoodputMbps        float64            `json:"goodput_mbps"`
+	SteadyGoodputMbps  float64            `json:"steady_goodput_mbps"`
 	InOrderGoodputMbps float64            `json:"in_order_goodput_mbps"`
 	NetAppGoodputMbps  float64            `json:"net_app_goodput_mbps"`
 	SentPackets        int64              `json:"sent_packets"`
@@ -623,9 +647,14 @@ type TransferReport struct {
 	ProbePct          float64            `json:"probe_pct"`
 	RwndStallMs       float64            `json:"rwnd_stall_ms"`
 	PathSharesPct     map[string]float64 `json:"path_shares_pct"`
-	LockInEpochs      int                `json:"lockin_epochs"`
-	LockInConfirm     int                `json:"lockin_confirmations"`
-	LockInSBL         int                `json:"lockin_sbl_detections"`
+	LockInEpochs           int                `json:"lockin_epochs"`
+	LockInConfirm          int                `json:"lockin_confirmations"`
+	SbdActiveConfirm       int                `json:"sbd_active_confirmations"`
+	SbdPassiveConfirm      int                `json:"sbd_passive_confirmations"`
+	SbdExonerated          int                `json:"sbd_exonerated"`
+	LockInSBL              int                `json:"lockin_sbl_detections"`
+	P3Exons                int                `json:"p3_exons"`
+	P3Revokes              int                `json:"p3_revokes"`
 	SpoofsRejected    int                `json:"spoofs_rejected"`
 	CausalFailovers   int                `json:"causal_failovers"`
 	DecisionAvgUs          float64            `json:"decision_avg_us"`
@@ -638,20 +667,8 @@ type TransferReport struct {
 	ControllerMemKB        float64            `json:"controller_mem_kb"`
 }
 
-// ParseCoexistenceProfile converts a CLI string into v3core.CoexistenceProfile.
-func ParseCoexistenceProfile(s string) v3core.CoexistenceProfile {
-	switch s {
-	case "cubic-strict", "cubic_strict":
-		return v3core.CoexCubicStrict
-	case "bbr-competitive", "bbr_competitive":
-		return v3core.CoexBbrCompetitive
-	default:
-		return v3core.CoexAuto
-	}
-}
-
 // ScalePairBandwidthMbps computes packet-pair bandwidth from 3-packet compression-proof dispersion.
-// Scaled for 5 Mbps .. 100 Gbps links (min dispersion 200 ns so 512B+150B=662B v3core probes
+// Scaled for 5 Mbps .. 100 Gbps links (min dispersion 200 ns so 512B+150B=662B v4core probes
 // accurately measure up to 26.5 Gbps and 1200B+150B probes up to 54 Gbps).
 func ScalePairBandwidthMbps(pairSizeBytes int, dispNs uint32) float64 {
 	if dispNs < 200 {
@@ -758,52 +775,83 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 	dstIP, _ := netip.ParseAddr(remote.Host.IP.String())
 	dstHost := addr.HostIP(dstIP)
 
-	// Build SAPEX-NG v3.2 controller config
-	v3cfg := controller.DefaultV3Config()
-	v3cfg.Core.KMax = opts.KMax
+	// Build SAPEX-NG v4.0 controller config
+	v4cfg := controller.DefaultV4Config()
+	v4cfg.Core.KMax = opts.KMax
 	tcStr := opts.TrafficClass
 	if tcStr == "" {
 		tcStr = opts.Intent
 	}
-	v3cfg.Core.TrafficClass = v3core.ParseTrafficClass(tcStr)
-	v3cfg.Core.CoexProfile = ParseCoexistenceProfile(opts.CoexProfile)
-	v3cfg.Core.EnableSCMP = (opts.ScmpPolicy == "advisory")
-	v3cfg.Core.L4SCapable = opts.L4SCapable
+	v4cfg.Core.TrafficClass = v4core.ParseTrafficClass(tcStr)
+	v4cfg.Core.EnableSCMP = (opts.ScmpPolicy == "advisory")
+	v4cfg.Core.L4SCapable = opts.L4SCapable
 	if opts.AllowRxTS != nil {
-		v3cfg.Core.AllowRxTS = *opts.AllowRxTS
+		v4cfg.Core.AllowRxTS = *opts.AllowRxTS
 	}
 	if opts.AllowECN != nil {
-		v3cfg.Core.AllowECN = *opts.AllowECN
+		v4cfg.Core.AllowECN = *opts.AllowECN
 	}
 	if opts.AllowPeerCoop != nil {
-		v3cfg.Core.AllowPeerCoop = *opts.AllowPeerCoop
+		v4cfg.Core.AllowPeerCoop = *opts.AllowPeerCoop
 	}
 	if opts.Seed != 0 {
-		v3cfg.Core.Seed = uint32(opts.Seed)
+		v4cfg.Core.Seed = uint32(opts.Seed)
 	}
 
-	isSAPEXNG := (opts.Algo == "sapex-ng" || opts.Algo == "sapex-ng-olia")
+	isSAPEXNG := (opts.Algo == "sapex-v4" || opts.Algo == "sapex-ng" ||
+		opts.Algo == "sapex-v4-olia" || opts.Algo == "sapex-ng-olia" ||
+		opts.Algo == "rfc8382-sbd" || opts.Algo == "dpp-v32")
 	isStaticBaseline := false
 	switch opts.Algo {
-	case "sapex-ng-olia":
-		v3cfg.Core.CcEngine = v3core.EngineV3ExtOliaAdapter
+	case "sapex-v4", "sapex-ng":
+		v4cfg.Core.CcEngine = v4core.EngineSapexV4Cluster
+	case "sapex-v4-olia", "sapex-ng-olia":
+		v4cfg.Core.CcEngine = v4core.EngineSapexV4ExtOlia
+	case "rfc8382-sbd":
+		v4cfg.Core.CcEngine = v4core.EngineSapexV4Cluster
+		v4cfg.Core.SbdAlgo = v4core.SbdRfc8382
+	case "dpp-v32":
+		v4cfg.Core.CcEngine = v4core.EngineSapexV4Cluster
+		v4cfg.Core.CurationAlgo = v4core.CurationDppV32
+	case "mp-bbrv3-uncoupled":
+		v4cfg.Core.CcEngine = v4core.EngineMPBBRv3Uncoupled
+		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
+		v4cfg.Core.RK.EnablePeeling = false
+		v4cfg.Core.RK.EnableWrxGate = false
+		isStaticBaseline = true
 	case "mpquic-olia", "olia-mp", "mpquic-olia-firstk":
-		v3cfg.Core.CcEngine = v3core.EngineMPQUIC_OLIA
-		v3cfg.Core.EnableLockIn = false
+		v4cfg.Core.CcEngine = v4core.EngineMPQUICOLIA
+		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
+		v4cfg.Core.RK.EnablePeeling = false
+		v4cfg.Core.RK.EnableWrxGate = false
+		isStaticBaseline = true
+	case "mp-balia":
+		v4cfg.Core.CcEngine = v4core.EngineMPBALIA
+		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
+		v4cfg.Core.RK.EnablePeeling = false
+		v4cfg.Core.RK.EnableWrxGate = false
+		isStaticBaseline = true
+	case "mp-wvegas":
+		v4cfg.Core.CcEngine = v4core.EngineMPWVegas
+		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
+		v4cfg.Core.RK.EnablePeeling = false
+		v4cfg.Core.RK.EnableWrxGate = false
 		isStaticBaseline = true
 	case "single-path":
-		v3cfg.Core.KMax = 1
-		v3cfg.Core.EnableLockIn = false
+		v4cfg.Core.KMax = 1
+		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
 	case "static-ecmp":
 		// Genuine probe-free static edge-disjoint ECMP (equal round-robin across ready subflows)
-		v3cfg.Core.CcEngine = v3core.EngineMPQUIC_OLIA
-		v3cfg.Core.EnableLockIn = false
-		v3cfg.Core.AllowPeerCoop = false
+		v4cfg.Core.CcEngine = v4core.EngineMPQUICOLIA
+		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
+		v4cfg.Core.RK.EnablePeeling = false
+		v4cfg.Core.RK.EnableWrxGate = false
+		v4cfg.Core.AllowPeerCoop = false
 		isStaticBaseline = true
 	}
 
 	tStart := time.Now()
-	ctrl := controller.NewV3Controller(v3cfg, tStart)
+	ctrl := controller.NewV4Controller(v4cfg, tStart)
 	defer ctrl.Close()
 	ctrl.SetCandidates(descs)
 
@@ -837,7 +885,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		minRelOwdMs     float64
 		fwdQueueMs      float64
 		deliveryRateBms float64
-		delivEst        v3core.TimeBucketDeliveryEstimator
+		delivEst        v4core.TimeBucketDeliveryEstimator
 		nextSendMs      float64
 		nextPN          uint64
 		finalizedFloor  uint64
@@ -865,7 +913,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			minRttMs:        40.0,
 			latestRttMs:     40.0,
 			deliveryRateBms: 300.0,
-			delivEst:        v3core.NewTimeBucketDeliveryEstimator(),
+			delivEst:        v4core.NewTimeBucketDeliveryEstimator(20.0, 64),
 			nextPN:          1,
 			inflight:        make(map[uint64]inflightRec, 128),
 		}
@@ -901,7 +949,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 	isCBR := (opts.Mode == "cbr")
 	hasDeadline := (opts.DeadlineMs > 0)
 	deadlineNs := int64(opts.DeadlineMs) * 1_000_000
-	tcByte := byte(v3cfg.Core.TrafficClass)
+	tcByte := byte(v4cfg.Core.TrafficClass)
 	numPktsU64 := uint64(0)
 	if opts.NumPackets > 0 {
 		numPktsU64 = uint64(opts.NumPackets)
@@ -925,11 +973,13 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		lostDataPkts    int64
 		deadlineDrops   int64
 		ecnMarks        int64
+		warmupCaptured  bool
+		ackedAtWarmup   int64
 		probeBytesSent  int64
 		rttSumMs        float64
 		rttCnt          int64
 		rttSamples      []float64
-		rttRng          = rand.New(rand.NewSource(int64(v3cfg.Core.Seed) + 9973))
+		rttRng          = rand.New(rand.NewSource(int64(v4cfg.Core.Seed) + 9973))
 		ecmpRRIdx       int
 		rwndStallMs     float64
 		causalFailovers int
@@ -955,6 +1005,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		pkt [][]byte
 	}
 	probeTxCh := make(chan queuedProbe, 128)
+	ackWakeCh := make(chan struct{}, 1)
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 	var done atomic.Bool
@@ -1035,20 +1086,24 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				pid := nextPair
 				nextPair++
 				b1 := make([]byte, pairSz)
-				bPad := make([]byte, pairSz)
+				bPad1 := make([]byte, pairSz)
+				bPad2 := make([]byte, pairSz)
+				bPad3 := make([]byte, pairSz)
 				b2 := make([]byte, pairSz)
 				tx := time.Now().UnixNano()
 				WireHeader{Version: WireVersion, Type: PktProbePair1, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: tx, Nonce: nonce, PayloadBytes: uint32(pairSz), PairID: pid}.Encode(b1)
-				WireHeader{Version: WireVersion, Type: PktProbePad, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: tx, Nonce: nonce, PayloadBytes: uint32(pairSz), PairID: pid}.Encode(bPad)
+				WireHeader{Version: WireVersion, Type: PktProbePad, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: tx, Nonce: nonce, PayloadBytes: uint32(pairSz), PairID: pid}.Encode(bPad1)
+				WireHeader{Version: WireVersion, Type: PktProbePad, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: tx, Nonce: nonce, PayloadBytes: uint32(pairSz), PairID: pid}.Encode(bPad2)
+				WireHeader{Version: WireVersion, Type: PktProbePad, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: tx, Nonce: nonce, PayloadBytes: uint32(pairSz), PairID: pid}.Encode(bPad3)
 				WireHeader{Version: WireVersion, Type: PktProbePair2, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: tx, Nonce: nonce, PayloadBytes: uint32(pairSz), PairID: pid}.Encode(b2)
 				select {
-				case probeTxCh <- queuedProbe{sp: sp, pkt: [][]byte{b1, bPad, b2}}:
+				case probeTxCh <- queuedProbe{sp: sp, pkt: [][]byte{b1, bPad1, bPad2, bPad3, b2}}:
 					pendingProbes[nonce] = struct {
 						desc     *graph.PathDescriptor
 						sentMs   float64
 						pairSize int
 					}{desc: pr.Desc, sentMs: tNow, pairSize: pairSz}
-					probeBytesSent += int64(3 * pairSz)
+					probeBytesSent += int64(5 * pairSz)
 				default:
 				}
 			} else {
@@ -1068,10 +1123,10 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		}
 	}
 
-	buildSFsMapLocked := func() map[string]v3core.SubflowRuntime {
-		m := make(map[string]v3core.SubflowRuntime, len(sfs))
+	buildSFsMapLocked := func() map[string]v4core.SubflowRuntime {
+		m := make(map[string]v4core.SubflowRuntime, len(sfs))
 		for id, sf := range sfs {
-			m[id] = v3core.SubflowRuntime{
+			m[id] = v4core.SubflowRuntime{
 				Inflight:        uint32(len(sf.inflight)),
 				MaxCwnd:         200000,
 				PktBytes:        uint32(opts.PacketSize),
@@ -1189,7 +1244,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 					sfsMap := buildSFsMapLocked()
 					ctrl.OnAck(pp.desc.ID, tNow, rttMs, relOWDMs, ecn, uint32(pp.pairSize), pairBW, tNow-rttMs,
 						true, isCBR, hasDeadline, uint32(opts.RwndPackets), uint64(sentDataPkts),
-						uint64(txWin.RemainingUnsent(numPktsU64)), v3core.SubflowRuntime{}, sfsMap, 1)
+						uint64(txWin.RemainingUnsent(numPktsU64)), v4core.SubflowRuntime{}, sfsMap, 1)
 				}
 				mu.Unlock()
 				continue
@@ -1233,6 +1288,14 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			if isCBR && ackedHere > 0 {
 				cbrAckedPkts += int64(ackedHere)
 			}
+			if opts.WarmupSec > 0 && !warmupCaptured && tNow >= opts.WarmupSec*1000.0 {
+				warmupCaptured = true
+				if isCBR {
+					ackedAtWarmup = cbrAckedPkts
+				} else {
+					ackedAtWarmup = int64(txWin.AckedCount)
+				}
+			}
 
 			sf.latestRttMs = rttMs
 			rttSumMs += rttMs
@@ -1268,6 +1331,58 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				sf.fwdQueueMs = math.Max(0.0, sf.srttMs-sf.minRttMs)
 			}
 
+			// RFC 9002 causal packet-number loss detection BEFORE OnAck (deterministic ascending pn order,
+			// matching ns-3 HandleAck so SubflowRuntime.Inflight excludes declared-lost packets).
+			hiPN := h.HiPathSeq
+			if hiPN >= sf.nextPN {
+				hiPN = h.PathSeq
+			}
+			if hiPN >= sf.nextPN {
+				hiPN = 0
+			}
+			lossThreshMs := math.Max(15.0, 1.125*math.Max(sf.srttMs, rttMs))
+			nowNs := rxNow.UnixNano()
+			minRemPN := sf.nextPN
+			var lostPNs []uint64
+			for pn, rec := range sf.inflight {
+				if (hiPN >= pn+3) || (tNow-rec.txMs > lossThreshMs && pn < hiPN) {
+					lostPNs = append(lostPNs, pn)
+				} else if pn < minRemPN {
+					minRemPN = pn
+				}
+			}
+			if len(lostPNs) > 1 {
+				sort.Slice(lostPNs, func(i, j int) bool { return lostPNs[i] < lostPNs[j] })
+			}
+			for _, pn := range lostPNs {
+				rec := sf.inflight[pn]
+				delete(sf.inflight, pn)
+				sf.totalLost++
+				lostDataPkts++
+				if !isCBR && !txWin.IsDelivered(rec.streamSeq) {
+					if hasDeadline && rec.createTimeNs > 0 && (nowNs-rec.createTimeNs) > deadlineNs {
+						deadlineDrops++
+						txWin.MarkExpired(rec.streamSeq)
+					} else if _, queued := retxSet[rec.streamSeq]; !queued {
+						retxQ = append(retxQ, retxEntry{seq: rec.streamSeq, createTimeNs: rec.createTimeNs})
+						retxSet[rec.streamSeq] = struct{}{}
+					}
+				}
+				lCwnd, lRate := ctrl.OnLoss(
+					desc.ID, tNow, rec.txMs, uint32(opts.PacketSize),
+					isCBR, hasDeadline, uint64(sentDataPkts), uint64(txWin.RemainingUnsent(numPktsU64)),
+				)
+				if !isCBR && lCwnd > 0 {
+					sf.cwnd = lCwnd
+					if lRate > 0 {
+						sf.pacingRateBms = lRate
+					}
+				}
+			}
+			if minRemPN > 0 && minRemPN-1 > sf.finalizedFloor {
+				sf.finalizedFloor = minRemPN - 1
+			}
+
 			if ackedHere > 0 {
 				sf.totalAcked += uint64(ackedHere)
 				if mbps := sf.delivEst.OnAck(tNow, uint32(opts.PacketSize), sf.minRttMs, ackedHere); mbps > 0.01 {
@@ -1295,50 +1410,11 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 					}
 				}
 			}
-
-			// RFC 9002 causal packet-number loss detection on remaining un-SACKed packets
-			hiPN := h.HiPathSeq
-			if hiPN >= sf.nextPN {
-				hiPN = h.PathSeq
-			}
-			if hiPN >= sf.nextPN {
-				hiPN = 0
-			}
-			lossThreshMs := math.Max(15.0, 1.125*math.Max(sf.srttMs, rttMs))
-			nowNs := rxNow.UnixNano()
-			minRemPN := sf.nextPN
-			for pn, rec := range sf.inflight {
-				if (hiPN >= pn+3) || (tNow-rec.txMs > lossThreshMs && pn < hiPN) {
-					delete(sf.inflight, pn)
-					sf.totalLost++
-					lostDataPkts++
-					if !isCBR && !txWin.IsDelivered(rec.streamSeq) {
-						if hasDeadline && rec.createTimeNs > 0 && (nowNs-rec.createTimeNs) > deadlineNs {
-							deadlineDrops++
-							txWin.MarkExpired(rec.streamSeq)
-						} else if _, queued := retxSet[rec.streamSeq]; !queued {
-							retxQ = append(retxQ, retxEntry{seq: rec.streamSeq, createTimeNs: rec.createTimeNs})
-							retxSet[rec.streamSeq] = struct{}{}
-						}
-					}
-					lCwnd, lRate := ctrl.OnLoss(
-						desc.ID, tNow, rec.txMs, uint32(opts.PacketSize),
-						isCBR, hasDeadline, uint64(sentDataPkts), uint64(txWin.RemainingUnsent(numPktsU64)),
-					)
-					if !isCBR && lCwnd > 0 {
-						sf.cwnd = lCwnd
-						if lRate > 0 {
-							sf.pacingRateBms = lRate
-						}
-					}
-				} else if pn < minRemPN {
-					minRemPN = pn
-				}
-			}
-			if minRemPN > 0 && minRemPN-1 > sf.finalizedFloor {
-				sf.finalizedFloor = minRemPN - 1
-			}
 			mu.Unlock()
+			select {
+			case ackWakeCh <- struct{}{}:
+			default:
+			}
 		}
 	}()
 
@@ -1628,8 +1704,8 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 							if sfR.srttMs > 0 && sfR.srttMs < minSRTT {
 								minSRTT = sfR.srttMs
 							}
-							effW := sfR.cwnd * math.Max(0.5, math.Min(1.5, sfR.modFactor))
-							if float64(len(sfR.inflight)) < effW && tNowR >= sfR.nextSendMs-0.6 && sfR.srttMs < fastestSRTT {
+							effW := sfR.cwnd * math.Max(1.0, math.Min(1.5, sfR.modFactor))
+							if float64(len(sfR.inflight)) < effW && tNowR >= sfR.nextSendMs && sfR.srttMs < fastestSRTT {
 								fastestSRTT = sfR.srttMs
 								fastestReadyID = d.ID
 							}
@@ -1680,19 +1756,56 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			for _, d := range activeAdmitted {
 				sf := ensureSF(d)
 				sf.modFactor = ctrl.GetPacingModFactor(d.ID, tNow)
-				effW := sf.cwnd * math.Max(0.5, math.Min(1.5, sf.modFactor))
+				effW := sf.cwnd * math.Max(1.0, math.Min(1.5, sf.modFactor))
 				views = append(views, controller.SubflowView{
 					PathID: d.ID, Cwnd: effW, Inflight: len(sf.inflight),
 					SRTTMs: sf.srttMs, MinRTTMs: sf.minRttMs, FwdQueueMs: sf.fwdQueueMs,
 					DeliveryRateBms: sf.deliveryRateBms, TotalAcked: int64(sf.totalAcked),
 				})
-				if float64(len(sf.inflight)) < effW && tNow >= sf.nextSendMs-0.6 {
+				if float64(len(sf.inflight)) < effW && tNow >= sf.nextSendMs {
 					readyIDs = append(readyIDs, d.ID)
 				}
 			}
 			if len(readyIDs) == 0 {
+				hasPacingWait := false
+				minWaitMs := math.Inf(1)
+				for _, d := range activeAdmitted {
+					sf := sfs[d.ID]
+					if sf == nil {
+						continue
+					}
+					effW := sf.cwnd * math.Max(1.0, math.Min(1.5, sf.modFactor))
+					if float64(len(sf.inflight)) < effW {
+						hasPacingWait = true
+						w := sf.nextSendMs - tNow
+						if w < minWaitMs {
+							minWaitMs = w
+						}
+					}
+				}
 				mu.Unlock()
-				time.Sleep(50 * time.Microsecond)
+				if hasPacingWait && minWaitMs > 0 {
+					if minWaitMs > 1.5 {
+						sleepUs := int((minWaitMs - 1.0) * 1000.0)
+						if sleepUs > 2000 {
+							sleepUs = 2000
+						}
+						time.Sleep(time.Duration(sleepUs) * time.Microsecond)
+					} else {
+						// Wait completely lock-free until exact nextSendMs so ACK goroutine has zero contention
+						// and packets emit smoothly without 0.6ms/750us Linux timer-slack bursts.
+						deadline := tNow + minWaitMs
+						for nowMs() < deadline && runCtx.Err() == nil {
+							runtime.Gosched()
+						}
+					}
+				} else {
+					select {
+					case <-ackWakeCh:
+					case <-time.After(500 * time.Microsecond):
+					case <-runCtx.Done():
+					}
+				}
 				continue
 			}
 
@@ -1760,16 +1873,25 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			}
 
 			sf := sfs[chosenID]
-			paceMs := float64(opts.PacketSize) / math.Max(15.0, sf.pacingRateBms)
-			paceMs = math.Max(0.001, paceMs/math.Max(0.5, math.Min(1.5, sf.modFactor)))
-			if tNow > sf.nextSendMs {
+			baseRate := sf.pacingRateBms
+			if math.Abs(sf.modFactor-1.0) > 1e-4 {
+				cwRate := (sf.cwnd * float64(opts.PacketSize)) / math.Max(1.0, sf.srttMs)
+				if cwRate > 0.0 && cwRate < baseRate {
+					baseRate = cwRate
+				}
+				baseRate *= math.Max(0.5, math.Min(1.5, sf.modFactor))
+			}
+			paceMs := float64(opts.PacketSize) / math.Max(15.0, baseRate)
+			paceMs = math.Max(0.001, paceMs)
+			if sf.nextSendMs == 0 || (tNow-sf.nextSendMs) > 1.2 {
 				sf.nextSendMs = tNow + paceMs
 			} else {
 				sf.nextSendMs += paceMs
 			}
 			pn := sf.nextPN
 			sf.nextPN++
-			sf.inflight[pn] = inflightRec{txMs: tNow, streamSeq: seq, createTimeNs: createNs, size: opts.PacketSize}
+			txStampNs := time.Now().UnixNano()
+			sf.inflight[pn] = inflightRec{txMs: nowMs(), streamSeq: seq, createTimeNs: createNs, size: opts.PacketSize}
 			sf.sentPkts++
 			sentDataPkts++
 
@@ -1786,7 +1908,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				PathIdx: sf.idx, ReplyHint: hint, FlowTag: flowTag,
 				DeadlineRelMs: uint16(opts.DeadlineMs),
 				StreamSeq:     seq, PathSeq: pn, AckCumPathSeq: sf.finalizedFloor, CumFwdTSN: txWin.CumFwdTSN,
-				TxTimeNs: nowNs, CreateTimeNs: createNs, PayloadBytes: uint32(opts.PacketSize),
+				TxTimeNs: txStampNs, CreateTimeNs: createNs, PayloadBytes: uint32(opts.PacketSize),
 			}.Encode(payloadBuf)
 			mu.Unlock()
 
@@ -1869,24 +1991,35 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		netAppPayloadBytes = 0
 	}
 	goodputMbps := (float64(ackedCount*int64(opts.PacketSize)) * 8.0) / math.Max(1.0, fctMs) / 1000.0
+	steadyGoodputMbps := goodputMbps
+	if opts.WarmupSec > 0 && fctMs > opts.WarmupSec*1000.0+100.0 {
+		steadyPkts := ackedCount - ackedAtWarmup
+		if steadyPkts < 0 {
+			steadyPkts = 0
+		}
+		steadyGoodputMbps = (float64(steadyPkts*int64(opts.PacketSize)) * 8.0) / (fctMs - opts.WarmupSec*1000.0) / 1000.0
+	}
 	inOrderGoodputMbps := (float64(inOrderCount*int64(opts.PacketSize)) * 8.0) / math.Max(1.0, fctMs) / 1000.0
 	netAppGoodputMbps := (float64(inOrderCount*int64(netAppPayloadBytes)) * 8.0) / math.Max(1.0, fctMs) / 1000.0
 	lossPct := 100.0 * float64(lostDataPkts) / float64(totSent)
 	probePct := 100.0 * float64(probeBytesSent) / float64(maxInt64(1, sentDataPkts*int64(opts.PacketSize)))
 	completed := numPktsU64 > 0 && txWin.SndUna >= numPktsU64
 	epRun, confirmed, sblDet, memBytes := ctrl.LockInStats()
+	actConf, pasConf, exonPairs := ctrl.SbdBreakdown()
+	p3Exons, p3Revokes := ctrl.P3Stats()
 
 	return TransferReport{
 		Algo:               opts.Algo,
 		Mode:               opts.Mode,
-		TrafficClass:       v3cfg.Core.TrafficClass.String(),
-		Intent:             v3cfg.Core.TrafficClass.String(),
+		TrafficClass:       v4cfg.Core.TrafficClass.String(),
+		Intent:             v4cfg.Core.TrafficClass.String(),
 		ScmpPolicy:         opts.ScmpPolicy,
 		NumPaths:           totalDiscoveredPaths,
 		ActivePaths:        len(activeAdmitted),
 		Completed:          completed,
 		FctMs:              math.Round(fctMs*10) / 10,
 		GoodputMbps:        math.Round(goodputMbps*100) / 100,
+		SteadyGoodputMbps:  math.Round(steadyGoodputMbps*100) / 100,
 		InOrderGoodputMbps: math.Round(inOrderGoodputMbps*100) / 100,
 		NetAppGoodputMbps:  math.Round(netAppGoodputMbps*100) / 100,
 		SentPackets:        sentDataPkts,
@@ -1905,7 +2038,12 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		PathSharesPct:      shares,
 		LockInEpochs:       epRun,
 		LockInConfirm:      confirmed,
+		SbdActiveConfirm:   actConf,
+		SbdPassiveConfirm:  pasConf,
+		SbdExonerated:      exonPairs,
 		LockInSBL:          sblDet,
+		P3Exons:            p3Exons,
+		P3Revokes:          p3Revokes,
 		SpoofsRejected:     spoofsRejected,
 		CausalFailovers:    causalFailovers,
 		DecisionAvgUs:          math.Round(avgDecUs*10) / 10,

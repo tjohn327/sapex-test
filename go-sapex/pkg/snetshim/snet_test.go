@@ -237,4 +237,8 @@ func TestLinuxECNLoopbackExtraction(t *testing.T) {
 	if !ce || code != ECNCE {
 		t.Fatalf("expected Linux kernel IP_RECVTOS CE mark (0x03), got ce=%v code=0x%02x (oobn=%d)", ce, code, oobn)
 	}
+	tsNs, okTs := ExtractTimestampNsFromOOB(oob[:oobn])
+	if !okTs || tsNs <= 0 {
+		t.Fatalf("expected Linux kernel SO_TIMESTAMPNS arrival timestamp, got ok=%v ts=%d", okTs, tsNs)
+	}
 }

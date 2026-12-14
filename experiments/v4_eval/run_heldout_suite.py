@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+SAPEX-NG v4.0 — Post-Freeze Strictly Unseen Held-Out, Multi-Flow Scale (M=1..100),
+Simultaneous Combined-Impairment, Lifetime SBD FWER, and Publication T2-1..T2-10 Suite.
+
+Enforces Hard Invariant #4:
+  - Reads `heldout_seed` from `experiments/HELDOUT_MANIFEST.json`.
+  - Refuses to execute unless `status == "CLEAN"`.
+  - Computes 95% t-CIs and exact one-sided 95% Clopper-Pearson upper bounds on zero-event counts.
+"""
+
+import argparse
+import concurrent.futures
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+NS3_BIN = os.environ.get(
+    "SAPEX_NS3_BIN",
+    "/home/tony/sapex-scratch/ns3/ns-3.49/build/scratch/sapex_v4/ns3.49-sapex_v4_shootout-optimized",
+)
+
+
+def exact_cp_ub95(k: int, n: int, alpha: float = 0.05) -> float:
+    if n <= 0 or k >= n:
+        return 1.0
+    if k <= 0:
+        return 1.0 - (alpha ** (1.0 / n))
+
+    def binom_cdf(p: float) -> float:
+        if p <= 0.0:
+            return 1.0
+        if p >= 1.0:
+            return 0.0
+        lp = math.log(p)
+        lq = math.log1p(-p)
+        log_nf = math.lgamma(n + 1)
+        tot = 0.0
+        for i in range(k + 1):
+            tot += math.exp(log_nf - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * lp + (n - i) * lq)
+        return tot
+
+    lo, hi = k / n, 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if binom_cdf(mid) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def mean_ci95(vals):
+    n = len(vals)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    m = sum(vals) / n
+    if n < 2:
+        return m, 0.0, 0.0
+    sd = math.sqrt(sum((x - m) ** 2 for x in vals) / (n - 1))
+    # Conservative t_0.975 multiplier
+    t_crit = {2: 12.706, 3: 4.303, 4: 3.182, 5: 2.776, 10: 2.262, 20: 2.093, 30: 2.045}.get(n, 1.96)
+    return m, sd, t_crit * sd / math.sqrt(n)
+
+
+def build_jobs(heldout_seed: int, parts: set[str]):
+    jobs = []
+
+    def add(scen, sub, algo, seeds, extra=None):
+        extra = extra or {}
+        for sd in seeds:
+            jobs.append((scen, sub, algo, sd, dict(extra)))
+
+    if "heldout" in parts:
+        s20 = list(range(1, 21))
+        for sub in ("unseen_rand_opaque", "unseen_rand_hetero_aqm"):
+            for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "mp_balia", "mp_wvegas", "rfc8382_sbd", "oracle_sbd"):
+                add("S-HELDOUT", sub, algo, s20, {"heldout_seed": heldout_seed})
+        for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "rfc8382_sbd", "umcc_sbd"):
+            add("S-HELDOUT", "unseen_rand_disjoint", algo, s20, {"heldout_seed": heldout_seed})
+        for algo in ("sapex_v4", "dpp_v32", "greedy_disjoint", "random_probe", "oracle_path", "mp_bbrv3_uncoupled", "mpquic_olia"):
+            add("S-HELDOUT", "unseen_rand_n500", algo, s20, {"heldout_seed": heldout_seed})
+
+    if "scale" in parts:
+        s5 = [1, 2, 3, 4, 5]
+        s3 = [1, 2, 3]
+        for sub in ("m1_cubic", "m6_cubic", "m10_cubic", "m6_bbr", "m10_bbr", "m10_mixed"):
+            for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "mp_balia", "rfc8382_sbd", "oracle_sbd"):
+                add("S-SCALE", sub, algo, s5)
+        for sub in ("m50_cubic", "m100_cubic", "m50_mixed"):
+            for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "oracle_sbd"):
+                add("S-SCALE", sub, algo, s3)
+
+    if "comb" in parts:
+        s10 = list(range(1, 11))
+        for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "leocc_sp"):
+            add("S-COMB", "comb_wire_rev_leo", algo, s10)
+        for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "rfc8382_sbd"):
+            add("S-COMB", "comb_cubic_opaque_m10", algo, s10)
+        for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "blest_only", "ecf_sched"):
+            add("S-COMB", "comb_wire_cubic_wrx", algo, s10)
+        for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia"):
+            add("S-COMB", "comb_policer_cut_expiry", algo, s10)
+        for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "prague_mp"):
+            add("S-COMB", "comb_l4s_classic_bbr", algo, s10)
+
+    if "sbdlife" in parts:
+        s30 = list(range(1, 31))
+        s20 = list(range(1, 21))
+        s10 = list(range(1, 11))
+        for sub in ("disjoint_300s", "disjoint_sync_burst_300s"):
+            for algo in ("sapex_v4", "rfc8382_sbd", "umcc_sbd"):
+                add("S-SBD-LIFE", sub, algo, s30)
+        for algo in ("sapex_v4", "rfc8382_sbd", "umcc_sbd", "oracle_sbd"):
+            add("S-SBD-LIFE", "shared_opaque_120s", algo, s20)
+        add("S-SBD-LIFE", "healthy_overlap_opaque", "sapex_v4", s10)
+        add("S-SBD-LIFE", "healthy_overlap_opaque", "sapex_v4", s10, {"ablate": "edge_exon"})
+        add("S-SBD-LIFE", "healthy_overlap_opaque", "rfc8382_sbd", s10)
+
+    if "t2" in parts:
+        s10 = list(range(1, 11))
+        s5 = [1, 2, 3, 4, 5]
+        # T2-1: N=1
+        for sub in ("clean", "wire1", "cbr55_cb"):
+            for algo in ("sapex_v4", "sapex_v4_ext_olia", "bbrv3_sp", "sp_bbr", "sp_cubic"):
+                add("T2-1", sub, algo, s10)
+        # T2-2: CUBIC coexistence across all 10 subcases
+        for sub in ("deep_fifo", "shallow_15p", "shallow_qbdp", "codel_ecn", "fq_codel", "pie_ecn", "l4s_codel", "src_as", "dst_as", "nc4"):
+            for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "mp_balia", "mp_wvegas", "prague_mp", "oracle_sbd"):
+                if algo == "prague_mp" and sub != "l4s_codel":
+                    continue
+                add("T2-2", sub, algo, s10)
+        # T2-3: BBR/BBRv3/Mixed/Hetero-RTT
+        for sub in ("vs_bbr_fifo", "vs_bbr_fqcodel", "vs_bbr_codel", "vs_bbr3_fifo", "mixed_cubic_bbr", "hetero_rtt", "multi12_cubic", "multi12_bbr"):
+            for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "mp_balia", "oracle_sbd"):
+                add("T2-3", sub, algo, s10)
+        # T2-4: Wireless / LEO / Policer / WiFi 802.11ax
+        for sub in ("iid_3pct", "ge_fading", "leo_handover", "tbf_policer", "cap_swing", "wifi_80211ax"):
+            for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "mp_balia", "bbrv3_sp", "leocc_sp"):
+                if algo == "leocc_sp" and sub not in ("leo_handover", "iid_3pct"):
+                    continue
+                add("T2-4", sub, algo, s10)
+        # T2-5: SBD TP & FP
+        for sub in ("tp_src", "tp_transit", "tp_dst", "tp_asym_pre", "fp_i3a_sync", "fp_uncong_bridge"):
+            for algo in ("sapex_v4", "rfc8382_sbd", "umcc_sbd", "oracle_sbd"):
+                add("T2-5", sub, algo, s10)
+        # T2-6: Path-count scaling N=3, 5, 500 + collapse
+        for sub in ("n3", "n5", "n500_gem", "n500_collapse"):
+            for algo in ("sapex_v4", "dpp_v32", "greedy_disjoint", "random_probe", "oracle_path", "mp_bbrv3_uncoupled", "mpquic_olia"):
+                add("T2-6", sub, algo, s10)
+        # T2-7: Traffic Classes C1-C5
+        for sub in ("mixed_c1_c3_c4", "mixed_c1_c3_noc4", "c4_solo", "c2_vs_cubic", "c2_vs_bbr", "c5_feasible", "c5_cb55"):
+            for algo in ("sapex_v4", "mp_bbrv3_uncoupled", "mpquic_olia"):
+                add("T2-7", sub, algo, s5)
+        # T2-8: Progressive Enhancement Tiers
+        for tier, extra in (
+            ("tier3_full", {"rx_ts": 1, "ecn": 1, "coop": 1}),
+            ("tier2_no_ecn", {"rx_ts": 1, "ecn": 0, "coop": 1}),
+            ("tier1_rtt_only", {"rx_ts": 0, "ecn": 0, "coop": 1}),
+            ("tier0_noncoop", {"rx_ts": 0, "ecn": 0, "coop": 0}),
+        ):
+            add("T2-8", tier, "sapex_v4", s5, extra)
+        # T2-9: Zero-Trust Failover & Spoofed SCMP
+        for sub in ("single_cut", "double_cut", "path_expiry", "spoof_flood"):
+            for algo in ("sapex_v4", "mp_bbrv3_uncoupled", "mpquic_olia"):
+                add("T2-9", sub, algo, s10)
+        # T2-10: Tight W_rx + Rate Scaling 5M..1G
+        for sub in ("wrx_128_skew10", "wrx_256_skew10"):
+            for algo in ("sapex_v4", "blest_only", "ecf_sched", "mp_bbrv3_uncoupled", "mpquic_olia", "bbrv3_sp"):
+                add("T2-10", sub, algo, s10)
+        for sub in ("rate_5m", "rate_50m", "rate_200m", "rate_1g", "rate_1g_wire1"):
+            for algo in ("sapex_v4", "mp_bbrv3_uncoupled"):
+                add("T2-10", sub, algo, s5)
+        # T2-SNR: SBD SNR degradation curve (competing RTT ratio & background UDP fraction)
+        for rr in (1.0, 2.0, 4.0, 8.0):
+            for algo in ("sapex_v4", "rfc8382_sbd"):
+                add("T2-SNR", "shared_tcp_rtt", algo, s5, {"snr_rtt_ratio": rr})
+        for bg in (0.0, 0.25, 0.50, 0.70):
+            for algo in ("sapex_v4", "rfc8382_sbd"):
+                add("T2-SNR", "shared_bg_frac", algo, s5, {"snr_bg_frac": bg})
+
+    return jobs
+
+
+def run_job(job):
+    scen, sub, algo, sd, extra = job
+    cmd = [
+        NS3_BIN,
+        f"--scenario={scen}",
+        f"--subcase={sub}",
+        f"--algo={algo}",
+        f"--seed={sd}",
+    ]
+    for k, v in sorted(extra.items()):
+        cmd.append(f"--{k}={v}")
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    if p.returncode != 0:
+        return {"error": f"rc={p.returncode}: {p.stderr[-300:]}", "job": list(job)}
+    for ln in reversed(p.stdout.strip().splitlines()):
+        if ln.startswith("{"):
+            rec = json.loads(ln)
+            if extra:
+                rec["extra"] = extra
+            return rec
+    return {"error": "no json line", "job": list(job)}
+
+
+def summarize(records):
+    groups = defaultdict(list)
+    for r in records:
+        if "error" in r:
+            continue
+        ex = r.get("extra") or {}
+        ex_tag = ",".join(f"{k}={v}" for k, v in sorted(ex.items()) if k != "heldout_seed")
+        key = f"{r['scenario']}|{r['subcase']}|{r['algo']}" + (f"|{ex_tag}" if ex_tag else "")
+        groups[key].append(r["metrics"])
+
+    summary = {}
+    for key, mlist in sorted(groups.items()):
+        keys = sorted({k for m in mlist for k in m.keys()})
+        entry = {"n": len(mlist)}
+        for mk in keys:
+            vals = [m[mk] for m in mlist if mk in m]
+            m, sd, ci = mean_ci95(vals)
+            entry[mk] = {"mean": round(m, 4), "sd": round(sd, 4), "ci95": round(ci, 4)}
+            if mk in ("lifetime_fp", "false_pos", "sbd_confirmed", "lifetime_tp"):
+                k_cnt = sum(1 for v in vals if v > 0.5)
+                entry[mk]["count"] = k_cnt
+                entry[mk]["cp_ub95"] = round(exact_cp_ub95(k_cnt, len(vals)), 5)
+        summary[key] = entry
+    return summary
+
+
+def main():
+    global NS3_BIN
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manifest", default="experiments/HELDOUT_MANIFEST.json")
+    ap.add_argument("--parts", default="heldout,scale,comb,sbdlife,t2")
+    ap.add_argument("--workers", type=int, default=128)
+    ap.add_argument("--out", default="/home/tony/sapex-scratch/heldout_v4.json")
+    ap.add_argument("--ns3-bin", default=NS3_BIN)
+    args = ap.parse_args()
+    NS3_BIN = args.ns3_bin
+
+    mpath = Path(args.manifest)
+    if not mpath.is_file():
+        sys.stderr.write(f"ERROR: Manifest {mpath} not found. Freeze core before running held-out suite!\n")
+        sys.exit(2)
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    if str(manifest.get("status", "")).upper() != "CLEAN":
+        sys.stderr.write(f"ERROR: Manifest status is {manifest.get('status')} (must be CLEAN)!\n")
+        sys.exit(2)
+    heldout_seed = int(manifest["heldout_seed"])
+    parts = {p.strip() for p in args.parts.split(",") if p.strip()}
+
+    jobs = build_jobs(heldout_seed, parts)
+    print(f"Loaded CLEAN manifest (git={manifest.get('git_commit', '')[:10]}, heldout_seed={heldout_seed}).")
+    print(f"Dispatching {len(jobs)} ns-3.49 jobs across {args.workers} workers (parts={sorted(parts)})...")
+    t0 = time.time()
+    records = []
+    errors = []
+    done = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
+        for res in ex.map(run_job, jobs):
+            done += 1
+            if "error" in res:
+                errors.append(res)
+            else:
+                records.append(res)
+            if done % 250 == 0 or done == len(jobs):
+                print(f"  Progress: {done}/{len(jobs)} ({len(errors)} errors, {time.time() - t0:.1f}s)")
+
+    summary = summarize(records)
+    payload = {
+        "manifest_git_commit": manifest.get("git_commit"),
+        "heldout_seed": heldout_seed,
+        "parts": sorted(parts),
+        "total_jobs": len(jobs),
+        "completed": len(records),
+        "errors": len(errors),
+        "elapsed_s": round(time.time() - t0, 2),
+        "summary": summary,
+        "raw_errors": errors[:20],
+        "records": records,
+    }
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(f"Wrote {args.out} ({len(records)}/{len(jobs)} ok, {len(errors)} errors in {time.time() - t0:.1f}s).")
+    if errors:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

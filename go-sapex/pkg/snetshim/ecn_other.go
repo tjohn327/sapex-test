@@ -14,3 +14,4 @@ const (
 func ConfigureECNSocket(_ *net.UDPConn, _, _ bool) error { return nil }
 func SetSocketECN(_ *net.UDPConn, _ byte) error          { return nil }
 func ExtractECNFromOOB(_ []byte) (bool, byte)            { return false, ECNNotECT }
+func ExtractTimestampNsFromOOB(_ []byte) (int64, bool)   { return 0, false }
