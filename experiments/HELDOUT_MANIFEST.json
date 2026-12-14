@@ -1,0 +1,67 @@
+{
+  "version": "SAPEX-NG v4.0",
+  "status": "CLEAN",
+  "frozen_at_utc": "2026-12-14T21:07:00Z",
+  "git_branch": "sapex-ng-v4",
+  "git_commit": "7734c898be560364917da07ed736f92b712e46f9",
+  "heldout_seed": 20261214,
+  "code_files_sha256": {
+    "ns3/sapex_v4_core.h": "e9537c1e3828e704042b43e7f2fd31469bf86f3ccbe5c9af6682fe8a0fd2e34e",
+    "go-sapex/pkg/v4core/cc.go": "526deca14e26a281c987f6dfbbd58c97c52a7561999a4c3066af04e1d426e7c2",
+    "go-sapex/pkg/v4core/controller.go": "bebacd365a3f2e15c05a513d52e71ba1e65fc5849fc35614de7c53bd19433a25",
+    "go-sapex/pkg/v4core/filters.go": "6c6f74023dc70617587259fdf1cf707f90d56c9cbd590dd050db72c0fb50a6b4",
+    "go-sapex/pkg/v4core/graph.go": "c81398141bcd4c75b274e476bc6eb5d0d7750e72d749e0afa80921b9ca50283d",
+    "go-sapex/pkg/v4core/sbd.go": "95db6ef51d358cfc95b410686749ad1ad71b6d3909b4712f06dcf4c9a0caaad6",
+    "go-sapex/pkg/v4core/types.go": "e0de13de27be64dbceb6c29d1b264518f8fce73d4fb83f898870afe4f2234766"
+  },
+  "reconciliation_manifest": "experiments/SIM_LIVE_RECONCILIATION.json",
+  "unseen_topologies": [
+    "unseen_rand_opaque",
+    "unseen_rand_hetero_aqm",
+    "unseen_rand_disjoint",
+    "unseen_rand_n500"
+  ],
+  "scale_flows": [1, 6, 10, 50, 100],
+  "combined_impairments": [
+    "comb_wire_rev_leo",
+    "comb_cubic_opaque_m10",
+    "comb_wire_cubic_wrx",
+    "comb_policer_cut_expiry",
+    "comb_l4s_classic_bbr"
+  ],
+  "baselines": [
+    "sapex_v4_ext_olia",
+    "mp_bbrv3_uncoupled",
+    "mpquic_olia",
+    "mp_balia",
+    "mp_wvegas",
+    "rfc8382_sbd",
+    "umcc_sbd",
+    "dpp_v32",
+    "greedy_disjoint",
+    "random_probe",
+    "blest_only",
+    "ecf_sched",
+    "prague_mp",
+    "leocc_sp",
+    "bbrv3_sp",
+    "sp_cubic",
+    "sp_bbr",
+    "oracle_path",
+    "oracle_sbd"
+  ],
+  "single_factor_ablations": [
+    "curation_ablation",
+    "peeling",
+    "active_sbd",
+    "passive_sbd",
+    "null_power",
+    "edge_exon",
+    "cluster_cc",
+    "p3_wireless",
+    "p2_handover",
+    "wrx_gate",
+    "l4s_fallback"
+  ],
+  "notes": "Strict pre-heldout cryptographic freeze (Hard Invariant #4). Zero edits permitted to frozen core files after git_commit 7734c898be560364917da07ed736f92b712e46f9; held-out suite generated exclusively from heldout_seed=20261214 after this manifest is committed and verified GREEN."
+}
