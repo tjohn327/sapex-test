@@ -198,7 +198,10 @@ def run_job(job):
     ]
     for k, v in sorted(extra.items()):
         cmd.append(f"--{k}={v}")
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except subprocess.TimeoutExpired:
+        return {"error": "timeout after 1800s", "job": list(job)}
     if p.returncode != 0:
         return {"error": f"rc={p.returncode}: {p.stderr[-300:]}", "job": list(job)}
     for ln in reversed(p.stdout.strip().splitlines()):
@@ -259,6 +262,19 @@ def main():
     parts = {p.strip() for p in args.parts.split(",") if p.strip()}
 
     jobs = build_jobs(heldout_seed, parts)
+    # Longest-Processing-Time-First dispatch so m100/m50/300s jobs start early with zero tail straggler drag!
+    def _job_prio(j):
+        scen, sub = j[0], j[1]
+        if sub.startswith("m100_"):
+            return 0
+        if sub.startswith("m50_"):
+            return 1
+        if "300s" in sub or sub == "rate_1g" or sub == "rate_1g_wire1":
+            return 2
+        if "120s" in sub or sub == "unseen_rand_n500" or sub == "n500_gem":
+            return 3
+        return 4
+    jobs.sort(key=_job_prio)
     print(f"Loaded CLEAN manifest (git={manifest.get('git_commit', '')[:10]}, heldout_seed={heldout_seed}).")
     print(f"Dispatching {len(jobs)} ns-3.49 jobs across {args.workers} workers (parts={sorted(parts)})...")
     t0 = time.time()

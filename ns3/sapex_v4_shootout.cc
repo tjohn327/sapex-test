@@ -1654,6 +1654,7 @@ class SapexSenderApp : public Application {
                 auto p2 = paths.find(kv.first);
                 if (p2 != paths.end()) all_sfs[kv.first] = p2->second.rt;
             }
+            all_sfs[pid] = pt.rt;  // Include late in-flight ACKs for recently evicted paths (matches Go buildSFsMapLocked)
 
             auto a0 = std::chrono::steady_clock::now();
             ctrl->OnAck(pid, now_ms, rtt_ms, rel_owd, ecn_echo, is_shadow ? 64u : pkt_bytes,
