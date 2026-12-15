@@ -1,18 +1,21 @@
 {
   "version": "SAPEX-NG v4.0",
   "status": "CLEAN",
-  "frozen_at_utc": "2026-12-14T21:07:00Z",
+  "frozen_at_utc": "2026-12-15T13:14:48Z",
   "git_branch": "sapex-ng-v4",
-  "git_commit": "7734c898be560364917da07ed736f92b712e46f9",
-  "heldout_seed": 20261214,
+  "git_commit": "174e3856093c92f3d032846ec3b3ab4a2f5f1fab",
+  "heldout_seed": 20261215,
   "code_files_sha256": {
-    "ns3/sapex_v4_core.h": "e9537c1e3828e704042b43e7f2fd31469bf86f3ccbe5c9af6682fe8a0fd2e34e",
-    "go-sapex/pkg/v4core/cc.go": "526deca14e26a281c987f6dfbbd58c97c52a7561999a4c3066af04e1d426e7c2",
-    "go-sapex/pkg/v4core/controller.go": "bebacd365a3f2e15c05a513d52e71ba1e65fc5849fc35614de7c53bd19433a25",
-    "go-sapex/pkg/v4core/filters.go": "6c6f74023dc70617587259fdf1cf707f90d56c9cbd590dd050db72c0fb50a6b4",
-    "go-sapex/pkg/v4core/graph.go": "c81398141bcd4c75b274e476bc6eb5d0d7750e72d749e0afa80921b9ca50283d",
-    "go-sapex/pkg/v4core/sbd.go": "95db6ef51d358cfc95b410686749ad1ad71b6d3909b4712f06dcf4c9a0caaad6",
-    "go-sapex/pkg/v4core/types.go": "e0de13de27be64dbceb6c29d1b264518f8fce73d4fb83f898870afe4f2234766"
+    "ns3/sapex_v4_core.h": "71043cd5a74dde376e5b8e8c7a5335f8ecc4d55a00611e5c08338364fb3d65ee",
+    "ns3/sapex_v4_shootout.cc": "538240c11b1b4bee8c31c3f1913ef81968323a972153924a19a685decbcffb76",
+    "go-sapex/pkg/v4core/cc.go": "f6e3a02e4e15dbda1e666c404849d72d888a1136a6e1f9281edfabba8325342d",
+    "go-sapex/pkg/v4core/controller.go": "27e20a9b429fda9804edcced064aaa8970564e6e5c2f3b6001af09fdc3bfe219",
+    "go-sapex/pkg/v4core/filters.go": "19347dae5889e7815d67d4ee6cd29f87214db345dbc305c04b7bf1e070534daa",
+    "go-sapex/pkg/v4core/graph.go": "dcc167923b12874956f934a8f79d1953a0ab1a6480bc738e6f3220a28333107b",
+    "go-sapex/pkg/v4core/sbd.go": "7527c35a84210e36524da9d0066404e2dc50035fae6d29ec326ba102e5180ab8",
+    "go-sapex/pkg/v4core/types.go": "71bf1ae543021e64575ed930848012a026c470d7f56a6a43d4040749c3bdf1a4",
+    "go-sapex/pkg/controller/v4bridge.go": "e219b3a49495dff3447f456025e06ab9cd03aaf0dea3b629729b92cc75a55a15",
+    "go-sapex/pkg/snetshim/snet_transport.go": "071be3ac74480dc384c6f67a6d36990e4f2335bf35d46f33e3d208c501f65f19"
   },
   "reconciliation_manifest": "experiments/SIM_LIVE_RECONCILIATION.json",
   "unseen_topologies": [
@@ -21,7 +24,13 @@
     "unseen_rand_disjoint",
     "unseen_rand_n500"
   ],
-  "scale_flows": [1, 6, 10, 50, 100],
+  "scale_flows": [
+    1,
+    6,
+    10,
+    50,
+    100
+  ],
   "combined_impairments": [
     "comb_wire_rev_leo",
     "comb_cubic_opaque_m10",
@@ -63,5 +72,12 @@
     "wrx_gate",
     "l4s_fallback"
   ],
-  "notes": "Strict pre-heldout cryptographic freeze (Hard Invariant #4). Zero edits permitted to frozen core files after git_commit 7734c898be560364917da07ed736f92b712e46f9; held-out suite generated exclusively from heldout_seed=20261214 after this manifest is committed and verified GREEN."
+  "notes": "Strict pre-heldout cryptographic freeze (Hard Invariant #4). All 10 active C++20/Go core, ns-3 shootout harness, Go bridge, and Go transport scheduler files are SHA-256 bound. Zero edits permitted to frozen files after git_commit 174e3856093c92f3d032846ec3b3ab4a2f5f1fab; held-out suite generated exclusively from fresh unseen heldout_seed=20261215 after this manifest is committed.",
+  "prior_burned_manifests": [
+    {
+      "git_commit": "7734c898be560364917da07ed736f92b712e46f9",
+      "heldout_seed": 20261214,
+      "reason": "Burned on Phase B Round 1 hostile review remediation (core math, P3/BBR alignment, harness, and 10-file freeze expansion); replaced with fresh unseen heldout_seed=20261215."
+    }
+  ]
 }
