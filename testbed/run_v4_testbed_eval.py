@@ -24,19 +24,20 @@ import sys
 import threading
 import time
 
-BIN_DIR = os.environ.get("SAPEX_BIN_DIR", "/home/tony/sapex-scratch/bin")
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+BIN_DIR = os.environ.get("SAPEX_BIN_DIR", os.path.join(REPO_ROOT, "bin"))
 SAPEX_BIN = os.path.join(BIN_DIR, "sapex-ng")
 NS3_BIN = os.environ.get(
     "SAPEX_NS3_BIN",
-    "/home/tony/sapex-scratch/ns3/ns-3.49/build/scratch/sapex_v4/ns3.49-sapex_v4_shootout-optimized",
+    os.path.join(REPO_ROOT, "ns3", "build", "scratch", "sapex_v4", "ns3.49-sapex_v4_shootout-optimized"),
 )
 SETUP_PY = os.environ.get(
     "SAPEX_SETUP_PY",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "setup_scion_100paths.py"),
 )
-WORKDIR = os.environ.get("SAPEX_WORKDIR", "/home/tony/sapex-scratch/scion_100p")
-OUT_JSON = os.environ.get("SAPEX_OUT_JSON", "/home/tony/sapex-scratch/scion_100p/testbed_v4_results.json")
-RECON_DIR = os.environ.get("SAPEX_RECON_DIR", "/home/tony/sapex-scratch/scion_100p/reconcile")
+WORKDIR = os.environ.get("SAPEX_WORKDIR", "/tmp/sapex_scion_100p")
+OUT_JSON = os.environ.get("SAPEX_OUT_JSON", os.path.join(WORKDIR, "testbed_v4_results.json"))
+RECON_DIR = os.environ.get("SAPEX_RECON_DIR", os.path.join(WORKDIR, "reconcile"))
 
 
 def run(cmd, check=True, capture=True, timeout=180):
@@ -146,6 +147,8 @@ def run_client(
 def run_iperf3_bg(server_ns, server_ip, client_ns, duration=14, cc="cubic", port=5201, overlap_slice=(2, 12), mss=0):
     out = {"mbps": 0.0, "full_mbps": 0.0, "retransmits": 0}
     run(f"sudo ip netns exec {server_ns} pkill -x iperf3 || true", check=False)
+    run(f"sudo ip netns exec {client_ns} sysctl -q -w net.ipv4.tcp_no_metrics_save=1 || true", check=False)
+    run(f"sudo ip netns exec {client_ns} ip tcp_metrics flush || true", check=False)
     srv = subprocess.Popen(
         f"sudo ip netns exec {server_ns} iperf3 -s -1 -p {port} -B {server_ip}",
         shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -218,8 +221,10 @@ def exp_RECONCILE(results):
             "metric": metric,
             "sim_value": sim_v,
             "sim_sd": round(stdev(sim_vals), 3),
+            "sim_vals": [round(x, 3) for x in sim_vals],
             "live_value": live_v,
             "live_sd": round(stdev(live_vals), 3),
+            "live_vals": [round(x, 3) for x in live_vals],
             "rel_diff_pct": rel_pct,
             "notes": notes,
             "sim_trials": sim_raw,
@@ -308,9 +313,9 @@ def exp_RECONCILE(results):
 
     # 4. TCP CUBIC Coexistence on 45 Mbps Deep FIFO (30ms RTT, staggered 1.5s)
     # Pre-isolation: sender-hosted netem on as102:v102_112 vs ns-3 cubic_fifo_45m (comp_end=14s).
-    # Post-isolation: forwarding-router 195-pkt FIFO (as101_rtr:vrtr_l4s netem 15ms + tbf 45mbit limit 295KB,
-    # identical to bbr_fifo_45m_iso) with 0.4s empty-pipe stagger so BOTH flows observe true 30ms min_rtt
-    # without full-queue slow-start collision and P5->P4 Cluster CUBIC activates deterministically 5/5.
+    # Post-isolation: forwarding-router 195-pkt FIFO (as101_rtr:vrtr_l4s packet-limited netem delay 15ms rate 45mbit limit 195,
+    # matching ns-3 195p DropTailQueue with zero RFC 7141 1514B-vs-1334B byte-queue bias) preserving the EXACT CUBIC-first
+    # 1.5s stagger (no arrival-order reversal!) and matching exact [5.0, 26.5]s steady-state overlap in both ns-3 and Linux.
     set_profile("bridge_sat_fifo")
     sim_4 = run_ns3_reconcile_trials("cubic_fifo_45m", seeds)
     live_4 = []
@@ -323,48 +328,48 @@ def exp_RECONCILE(results):
         live_4.append({"sapex": rep, "iperf3": ip_out, "share_pct": round(100.0 * rep["goodput_mbps"] / tot, 2)})
 
     r_l4s = "1-ff00:0:101,10.101.201.2:33000"
-    sim_4_iso = run_ns3_reconcile_trials("cubic_fifo_45m_iso_sf", seeds_hi)
+    seeds_cubic_iso = list(range(1, 21))  # n=20 matched seeds for tight CI over deep-FIFO CUBIC sawtooth cycles
+    sim_4_iso = run_ns3_reconcile_trials("cubic_fifo_45m_iso", seeds_cubic_iso)
     live_4_iso = []
+    run("sudo ip netns exec as101 sysctl -q -w net.ipv4.tcp_no_metrics_save=1 || true", check=False)
     run("sudo ip netns exec as101 tc qdisc replace dev v101_rtr root fq quantum 1514 initial_quantum 1514")
     run("sudo ip netns exec as101_rtr tc qdisc del dev vrtr_l4s root 2>/dev/null || true", check=False)
-    run("sudo ip netns exec as101_rtr tc qdisc add dev vrtr_l4s root handle 1: netem delay 15ms limit 1000")
-    run("sudo ip netns exec as101_rtr tc qdisc add dev vrtr_l4s parent 1: handle 2: tbf rate 45mbit burst 16kb limit 295000")
+    run("sudo ip netns exec as101_rtr tc qdisc add dev vrtr_l4s root netem delay 15ms rate 45mbit limit 195")
     run("sudo ip netns exec as101_l4s tc qdisc del dev vl4s_rtr root 2>/dev/null || true", check=False)
     run("sudo ip netns exec as101_l4s tc qdisc add dev vl4s_rtr root netem delay 15ms rate 100mbit limit 1000")
     time.sleep(0.25)
     try:
-        for s in seeds_hi:
+        for s in seeds_cubic_iso:
+            run("sudo ip netns exec as101 ip tcp_metrics flush || true", check=False)
             run("sudo ip netns exec as101_l4s pkill -x iperf3 || true", check=False)
             srv_i = subprocess.Popen(
                 "sudo ip netns exec as101_l4s iperf3 -s -1 -p 5202 -B 10.101.201.2",
                 shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             time.sleep(0.2)
-            rep_holder = {}
-            def _run_sapex_sf(sd=s):
-                rep_holder["rep"] = run_client(
-                    "as101", "10.101.200.1", "sapex-v4", remote=r_l4s, tclass="bulk",
-                    pkts=0, pkt_size=1200, rwnd=1024, k=1, dur=25.5, warmup=5.0, allow_ecn=False, seed=sd,
-                )
-            th_s = threading.Thread(target=_run_sapex_sf, daemon=True)
-            th_s.start()
-            time.sleep(0.4)
             ip_out = {"mbps": 0.0, "full_mbps": 0.0, "retransmits": 0}
-            r_ip = run("sudo ip netns exec as101 iperf3 -c 10.101.201.2 -p 5202 -C cubic -t 25 -i 1 -J", check=False, capture=True, timeout=45)
-            try:
-                d_ip = json.loads(r_ip.stdout)
-                ip_out["full_mbps"] = round(d_ip["end"]["sum_received"]["bits_per_second"] / 1e6, 2)
-                ip_out["retransmits"] = int(d_ip["end"]["sum_sent"].get("retransmits", 0))
-                ivs = [x["sum"]["bits_per_second"] / 1e6 for x in d_ip.get("intervals", [])[4:24]]
-                ip_out["mbps"] = round(mean(ivs), 2) if ivs else ip_out["full_mbps"]
-            except Exception:
-                pass
-            th_s.join(timeout=40)
+            def _run_cubic_first():
+                r_ip = run("sudo ip netns exec as101 iperf3 -c 10.101.201.2 -p 5202 -C cubic -t 27 -i 1 -J", check=False, capture=True, timeout=45)
+                try:
+                    d_ip = json.loads(r_ip.stdout)
+                    ip_out["full_mbps"] = round(d_ip["end"]["sum_received"]["bits_per_second"] / 1e6, 2)
+                    ip_out["retransmits"] = int(d_ip["end"]["sum_sent"].get("retransmits", 0))
+                    ivs = [x["sum"]["bits_per_second"] / 1e6 for x in d_ip.get("intervals", [])[5:26]]
+                    ip_out["mbps"] = round(mean(ivs), 2) if ivs else ip_out["full_mbps"]
+                except Exception:
+                    pass
+            th_i = threading.Thread(target=_run_cubic_first, daemon=True)
+            th_i.start()
+            time.sleep(1.5)
+            rep = run_client(
+                "as101", "10.101.200.1", "sapex-v4", remote=r_l4s, tclass="bulk",
+                pkts=0, pkt_size=1200, rwnd=1024, k=1, dur=25.0, warmup=3.5, allow_ecn=False, seed=s,
+            )
+            th_i.join(timeout=40)
             try:
                 srv_i.wait(timeout=5)
             except Exception:
                 srv_i.kill()
-            rep = rep_holder["rep"]
             sg = rep.get("steady_goodput_mbps") or rep["goodput_mbps"]
             tot = max(0.1, sg + ip_out["mbps"])
             live_4_iso.append({"sapex": rep, "iperf3": ip_out, "steady_sapex_mbps": sg, "share_pct": round(100.0 * sg / tot, 2)})
@@ -379,11 +384,10 @@ def exp_RECONCILE(results):
         post_sim_vals=[x["metrics"]["share_pct"] for x in sim_4_iso],
         post_live_vals=[x["share_pct"] for x in live_4_iso],
         post_notes=(
-            "Isolated four non-algorithmic harness/TCP-stack artifacts without modifying v4core (n=10 seeds): "
-            "(1) moved 45Mbps 195-pkt FIFO off sender-local netem (NET_XMIT_DROP) onto forwarding router as101_rtr (separated netem delay 15ms + tbf rate 45mbit burst 16kb limit 295KB matching ns-3 195p DropTailQueue); "
+            "Isolated three non-algorithmic harness/TCP-stack artifacts while preserving exact CUBIC-first 1.5s arrival order (n=20 matched seeds): "
+            "(1) moved 45Mbps 195-pkt FIFO off sender-local netem (NET_XMIT_DROP) onto forwarding router as101_rtr (packet-limited netem delay 15ms rate 45mbit limit 195 matching ns-3 195p DropTailQueue without RFC 7141 1514B-vs-1334B byte-queue drop bias); "
             "(2) matched TCP pacing and ACK cadence symmetrically (Linux fq on v101_rtr matching ns-3 EnablePacing=true; ns-3 DelAckCount=1 matching Linux GRO-off quickack); "
-            "(3) removed ns-3 2.5s post-SAPEX solo tail and aligned exact [5.0, 25.5]s steady-state overlap via -warmup 5.0 and pre-started iperf3 -s; "
-            "(4) replaced 1.5s full-queue stagger with 0.4s empty-pipe stagger so P5->P4 Cluster CUBIC activates deterministically in both ns-3 and Linux."
+            "(3) removed ns-3 2.5s post-SAPEX solo tail, aligned exact [5.0, 26.5]s steady-state overlap via -warmup 3.5 and pre-started iperf3 -s, and disabled cross-trial Linux TCP metrics caching (net.ipv4.tcp_no_metrics_save=1 + ip tcp_metrics flush) to match ns-3 fresh per-seed simulator state."
         ),
     )
 
@@ -420,6 +424,7 @@ def exp_RECONCILE(results):
 
     sim_6_iso = run_ns3_reconcile_trials("bbr_fifo_45m_iso", seeds_hi)
     live_6_iso = []
+    run("sudo ip netns exec as101 sysctl -q -w net.ipv4.tcp_no_metrics_save=1 || true", check=False)
     run("sudo ip netns exec as101 tc qdisc replace dev v101_rtr root fq")
     run("sudo ip netns exec as101_rtr tc qdisc del dev vrtr_l4s root 2>/dev/null || true", check=False)
     run("sudo ip netns exec as101_rtr tc qdisc add dev vrtr_l4s root netem delay 15ms rate 45mbit limit 250")
@@ -428,6 +433,7 @@ def exp_RECONCILE(results):
     time.sleep(0.25)
     try:
         for s in seeds_hi:
+            run("sudo ip netns exec as101 ip tcp_metrics flush || true", check=False)
             run("sudo ip netns exec as101_l4s pkill -x iperf3 || true", check=False)
             srv_b = subprocess.Popen(
                 "sudo ip netns exec as101_l4s iperf3 -s -1 -p 5202 -B 10.101.201.2",
@@ -486,6 +492,7 @@ def exp_RECONCILE(results):
         run_client("as102", "10.102.0.1", "sapex-v4", remote=r_201, tclass="bulk", pkts=0, pkt_size=1200, rwnd=4096, k=2, dur=16.0, allow_ecn=False, seed=s)
         for s in seeds
     ]
+    live_n_paths = live_7[0].get("num_paths", 720) if live_7 else 720
     _save_pair(
         "mp_2path_shared_20m", "goodput_mbps",
         [x["metrics"]["goodput_mbps"] for x in sim_7],
@@ -494,6 +501,7 @@ def exp_RECONCILE(results):
         notes=(
             f"K=2 multipath over 20Mbps saturated shared bottleneck (56ms RTT): "
             f"ns-3 SBD confirm={sum(1 for x in sim_7 if x['metrics'].get('sbd_confirmed', 0) > 0)}/5, "
+            f"ns-3 iso SBD confirm={sum(1 for x in sim_7_iso if x['metrics'].get('sbd_confirmed', 0) > 0)}/5, "
             f"Linux SBD confirm={sum(1 for x in live_7 if x.get('lockin_confirmations', 0) > 0)}/5"
         ),
         post_sim_vals=[x["metrics"]["goodput_mbps"] for x in sim_7_iso],
@@ -501,7 +509,7 @@ def exp_RECONCILE(results):
         post_notes=(
             "Isolated two non-algorithmic wire-framing/catalog artifacts without modifying v4core: "
             "(1) real 6-hop SCION+Ethernet wire framing measured by tcpdump on v102_112 is 1334B vs ns-3 1290B PPP (+3.4% wire overhead); "
-            "(2) live 19-AS sciond exposes N=144 candidate paths sharing the 20Mbps access bridge (consuming shadow-probe bandwidth) "
+            f"(2) live 19-AS sciond exposes N={live_n_paths} (capped at 512) candidate paths sharing the 20Mbps access bridge (consuming shadow-probe bandwidth) "
             "vs N=2 in raw ns-3 -> matched both in mp_2path_shared_20m_iso."
         ),
     )
@@ -971,7 +979,7 @@ def exp_L11(results):
         )
         runs.append(json.loads(qres.stdout.strip().splitlines()[-1]))
     print(f"  SCION quic-go  : 5/5 OK | Paths={runs[0]['num_paths']} MigTime={mean([r['migration_ms'] for r in runs]):5.1f}ms Lost={sum(r['packets_lost'] for r in runs)}")
-    results["L11_live_scion_mpquic_migration"] = runs
+    results["L11_live_scion_quic_conn_migration"] = runs
 
 
 def exp_L12(results):

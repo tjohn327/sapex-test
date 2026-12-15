@@ -259,7 +259,7 @@ func (e *TimeBucketDeliveryEstimator) OnAck(nowMs float64, pktBytes uint32, minR
 		}
 	}
 	spanMs := nowMs - oldestMs
-	if sumP < 4 || spanMs < math.Max(10.0, 0.4*math.Min(targetSpan, 50.0)) {
+	if sumP < 4 || spanMs < 20.0 {
 		return 0.0
 	}
 	effB := sumB
@@ -404,6 +404,8 @@ func (t *ScaleFreeOwdTracker) ResetBaseline(newMinOwd, nowMs float64) {
 	t.MinOwdWin.Reset(newMinOwd, nowMs)
 	t.LastMedOwd = newMinOwd
 	t.BlockHist = t.BlockHist[:0]
+	t.ring5Len = 0
+	t.ring5Pos = 0
 	t.blkCnt = 0
 	t.hasM1 = false
 	t.hasM2 = false
@@ -480,7 +482,7 @@ func (t *ScaleFreeOwdTracker) CurrentQueueMs() float64 {
 	return math.Max(0.0, t.LastMedOwd-t.MinOwdWin.Value(0.0))
 }
 
-// EmptyPipeThreshMs computes the scale-free empty-pipe threshold max(2.0, 3*pktSer, 5*sigmaMed).
+// EmptyPipeThreshMs computes the scale-free empty-pipe threshold max(0.25, 2*pktSer, 5*sigmaMed).
 func (t *ScaleFreeOwdTracker) EmptyPipeThreshMs(pktSerMs float64) float64 {
-	return math.Max(2.0, math.Max(3.0*pktSerMs, 5.0*t.SigmaMed))
+	return math.Max(0.25, math.Max(2.0*pktSerMs, 5.0*t.SigmaMed))
 }

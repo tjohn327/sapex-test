@@ -29,9 +29,10 @@ type wirelessBin struct {
 
 // MinimalWirelessGuard enforces the 6 fail-closed causal invariants for wireless loss exoneration.
 type MinimalWirelessGuard struct {
-	Exonerated   bool
-	LeaseEndMs   float64
-	ExLossRate   float64
+	Exonerated     bool
+	LeaseEndMs     float64
+	LeaseHardCapMs float64
+	ExLossRate     float64
 	ExonCount    int
 	RevokeCount  int
 
@@ -50,6 +51,7 @@ type MinimalWirelessGuard struct {
 
 	ConsecDrops         int
 	ConsecNonemptyDrops int
+	LastNonemptyDropMs  float64
 
 	bins []wirelessBin // bounded <= 128 x 50 ms = 6.4 s
 }
@@ -58,11 +60,13 @@ type MinimalWirelessGuard struct {
 func NewMinimalWirelessGuard() MinimalWirelessGuard {
 	return MinimalWirelessGuard{
 		LeaseEndMs:      -1e9,
+		LeaseHardCapMs:  -1e9,
 		ProbeStartMs:    -1e9,
 		ProbeMeasureMs:  -1e9,
 		ProbeEndMs:      -1e9,
-		ProbeCooldownMs: -1e9,
-		ProbeBackoffMs:  3000.0,
+		ProbeCooldownMs:    -1e9,
+		ProbeBackoffMs:     3000.0,
+		LastNonemptyDropMs: -1e9,
 	}
 }
 
@@ -92,6 +96,9 @@ func (g *MinimalWirelessGuard) Revoke(nowMs float64) {
 		g.RevokeCount++
 	}
 	g.LeaseEndMs = -1e9
+	g.LeaseHardCapMs = -1e9
+	g.ConsecNonemptyDrops = 0
+	g.LastNonemptyDropMs = -1e9
 	g.ProbeActive = false
 	g.ProbeBackoffMs = math.Min(15000.0, g.ProbeBackoffMs*1.5)
 	if nowMs+g.ProbeBackoffMs > g.ProbeCooldownMs {
@@ -102,7 +109,6 @@ func (g *MinimalWirelessGuard) Revoke(nowMs float64) {
 // OnAck updates empty-pipe packet counts and revokes immediately on ECN congestion marks.
 func (g *MinimalWirelessGuard) OnAck(nowMs, txMs float64, ackedPkts uint32, medOWD float64, ecnMarked bool) {
 	g.ConsecDrops = 0
-	g.ConsecNonemptyDrops = 0
 	if ecnMarked && g.Exonerated {
 		g.Revoke(nowMs)
 		return
@@ -122,7 +128,7 @@ func (g *MinimalWirelessGuard) OnAck(nowMs, txMs float64, ackedPkts uint32, medO
 	}
 }
 
-// ClassifyLoss returns true iff the loss must trigger congestion backoff, false iff suppressed under valid lease.
+// ClassifyLoss returns true iff the loss must trigger congestion backoff, false iff suppressed under valid empty-pipe lease.
 func (g *MinimalWirelessGuard) ClassifyLoss(
 	nowMs, txMs float64,
 	tr *ScaleFreeOwdTracker,
@@ -136,33 +142,55 @@ func (g *MinimalWirelessGuard) ClassifyLoss(
 	thr := tr.EmptyPipeThreshMs(pktSerMs)
 	isEmpty := !burstCut && (fq <= thr)
 
-	if g.Exonerated && nowMs >= g.LeaseEndMs && !g.ProbeActive {
+	if g.Exonerated && (nowMs >= g.LeaseHardCapMs || (nowMs >= g.LeaseEndMs && !g.ProbeActive)) {
 		g.Revoke(nowMs)
 	}
 	if !isEmpty {
-		g.ConsecNonemptyDrops++
 		qChk := fq
 		if qStandMs >= 0.0 {
 			qChk = qStandMs
+		}
+		jitCap := math.Max(thr, 8.0*pktSerMs)
+		probeBlip := inBbrProbe && fq <= math.Max(10.0, 0.40*srttMs) &&
+			(qStandMs < 0.0 || qStandMs <= math.Max(4.0, 0.20*srttMs))
+		cruiseJit := (fq <= math.Max(2.0*jitCap, 2.0)) && (qStandMs < 0.0 || qStandMs <= jitCap)
+		if g.Exonerated && !burstCut && (probeBlip || cruiseJit) {
+			if g.ProbeActive {
+				if txMs >= g.ProbeMeasureMs {
+					g.ProbeNPkts++
+					g.ProbeEmptyDrops++
+				}
+			} else {
+				g.addBucket(nowMs, 1, 1)
+			}
+			return false
+		}
+		if g.LastNonemptyDropMs > -1e8 && (nowMs-g.LastNonemptyDropMs) > math.Max(1000.0, 6.0*srttMs) {
+			g.ConsecNonemptyDrops = 0
+		}
+		if (nowMs - g.LastNonemptyDropMs) >= math.Max(5.0, srttMs) {
+			g.ConsecNonemptyDrops++
+			g.LastNonemptyDropMs = nowMs
 		}
 		var severeQ bool
 		if inBbrProbe {
 			severeQ = fq > math.Max(20.0, 1.0*srttMs)
 		} else {
-			severeQ = (qChk > math.Max(4.0*thr, 8.0)) || (qChk > thr && g.ConsecNonemptyDrops >= 3)
+			severeQ = (qChk > math.Max(4.0*jitCap, 8.0)) || (qChk > jitCap && g.ConsecNonemptyDrops >= 3)
 		}
 		if g.Exonerated && (burstCut || severeQ) {
 			g.Revoke(nowMs)
 		}
-		return !g.Exonerated
+		return true
 	}
 	g.ConsecNonemptyDrops = 0
+	g.LastNonemptyDropMs = -1e9
 	if g.ProbeActive {
 		if txMs >= g.ProbeMeasureMs {
 			g.ProbeNPkts++
 			g.ProbeEmptyDrops++
 		}
-		return false
+		return !g.Exonerated
 	}
 	g.addBucket(nowMs, 1, 1)
 	return !g.Exonerated
@@ -175,6 +203,10 @@ func (g *MinimalWirelessGuard) StepProbe(
 	pktSerMs float64,
 	ecnSeen, blocked bool,
 ) {
+	if tr.CurrentQueueMs() <= tr.EmptyPipeThreshMs(pktSerMs) {
+		g.ConsecNonemptyDrops = 0
+		g.LastNonemptyDropMs = -1e9
+	}
 	if blocked || ecnSeen {
 		if g.ProbeActive {
 			g.AbortProbe(nowMs)
@@ -187,7 +219,7 @@ func (g *MinimalWirelessGuard) StepProbe(
 	if g.ProbeActive {
 		elapsed := nowMs - g.ProbeStartMs
 		minDur := math.Max(300.0, 2.5*srttMs)
-		done := (nowMs >= g.ProbeEndMs) || (elapsed >= minDur && g.ProbeNPkts >= 160)
+		done := (nowMs >= g.ProbeEndMs) || (elapsed >= minDur && g.ProbeNPkts >= 300)
 		if !done {
 			return
 		}
@@ -251,8 +283,11 @@ func (g *MinimalWirelessGuard) StepProbe(
 		g.ProbeActive = false
 		if pass {
 			g.Exonerated = true
+			g.ConsecNonemptyDrops = 0
+			g.LastNonemptyDropMs = -1e9
 			g.ExLossRate = pDrain
 			g.LeaseEndMs = nowMs + 15000.0
+			g.LeaseHardCapMs = g.LeaseEndMs + 2500.0
 			g.ExonCount++
 			g.ProbeBackoffMs = 3000.0
 			g.ProbeCooldownMs = nowMs + 13500.0
@@ -267,7 +302,7 @@ func (g *MinimalWirelessGuard) StepProbe(
 		return
 	}
 
-	if g.Exonerated && nowMs >= g.LeaseEndMs {
+	if g.Exonerated && (nowMs >= g.LeaseHardCapMs || (nowMs >= g.LeaseEndMs && !g.ProbeActive)) {
 		g.Revoke(nowMs)
 		return
 	}
@@ -324,7 +359,10 @@ func (g *MinimalWirelessGuard) windowCounts(nowMs float64) (int, int) {
 }
 
 func (g *MinimalWirelessGuard) startProbe(nowMs, srttMs float64, tr *ScaleFreeOwdTracker, pLo float64) {
-	dur := clampFloat(math.Max(1200.0, 6.0*srttMs), 1200.0, 2500.0)
+	dur := clampFloat(math.Max(3000.0, 12.0*srttMs), 3000.0, 4500.0)
+	if g.Exonerated {
+		dur = clampFloat(math.Max(1200.0, 6.0*srttMs), 1200.0, 2500.0)
+	}
 	g.ProbeActive = true
 	g.ProbeStartMs = nowMs
 	g.ProbeMeasureMs = nowMs + 0.5*srttMs
@@ -361,12 +399,9 @@ type SubflowCcState struct {
 	LastLossRedMs  float64
 	LastECNRedMs   float64
 	LastMediaRedMs float64
-	MediaCwndCap   float64
-	TargetMediaBps float64
 
-	L4SCapable       bool
-	L4SFallback      bool
-	L4SClassicRounds int
+	L4SCapable  bool
+	L4SFallback bool
 
 	HasHandoverSavedCwnd bool
 	HandoverSavedCwnd    float64
@@ -376,7 +411,6 @@ type SubflowCcState struct {
 	// Standalone Draft BBRv3 state (MP_BBRv3_Uncoupled, Draft_BBRv3_SP, LeoCC_SP)
 	BbrMode          BbrMode
 	BbrPhaseStartMs  float64
-	BbrPhaseRound    int
 	BbrFullBW        float64
 	BbrFullBWCnt     int
 	BbrInflightHi    float64
@@ -387,17 +421,15 @@ type SubflowCcState struct {
 	BbrRoundAcked    int
 	BbrRoundLost     int
 	BbrRoundECN      int
-	BbrRoundReduced  bool
+	LeoccJumpRounds  int
+	LeoccLastResetMs float64
 
 	// OLIA / BALIA / wVegas / Prague / LEDBAT++ baseline state
 	OliaBytesSinceLoss  uint64
 	OliaPrevLossBytes   uint64
-	WVegasAlpha         float64
 	PragueAlpha         float64
 	LedbatSlowdownUntil float64
 	LedbatNextSlowdown  float64
-	LedbatRampStartMs   float64
-	LedbatSavedSSThresh float64
 }
 
 func newSubflowCcState(baseRttMs float64, pktBytes uint32, l4s bool) *SubflowCcState {
@@ -409,7 +441,6 @@ func newSubflowCcState(baseRttMs float64, pktBytes uint32, l4s bool) *SubflowCcS
 		LastLossRedMs:       -1e9,
 		LastECNRedMs:        -1e9,
 		LastMediaRedMs:      -1e9,
-		MediaCwndCap:        math.Inf(1),
 		L4SCapable:          l4s,
 		HandoverSavedCwnd:   10.0,
 		P3Guard:             NewMinimalWirelessGuard(),
@@ -420,10 +451,9 @@ func newSubflowCcState(baseRttMs float64, pktBytes uint32, l4s bool) *SubflowCcS
 		BbrBWLo:             math.Inf(1),
 		BbrNextProbeRTT:     -1.0,
 		BbrLastRoundID:      -1,
-		WVegasAlpha:         2.0,
+		LeoccLastResetMs:    -1e9,
 		LedbatSlowdownUntil: -1e9,
 		LedbatNextSlowdown:  -1.0,
-		LedbatRampStartMs:   -1e9,
 	}
 }
 
@@ -438,7 +468,6 @@ type ClusterCcState struct {
 
 	BbrMode         BbrMode
 	BbrPhaseStartMs float64
-	BbrPhaseRound   int
 	BbrFullBW       float64
 	BbrFullBWCnt    int
 	BbrInflightHi   float64
@@ -452,7 +481,6 @@ type ClusterCcState struct {
 	RoundAcked       float64
 	RoundLost        float64
 	RoundECN         float64
-	RoundReduced     bool
 	LastLossCutMs    float64
 	LastECNCutMs     float64
 	NondrainQSinceMs float64
@@ -514,6 +542,7 @@ func DraftBBRv3OnAck(
 	rwndCap float64,
 	ackedPkts uint32,
 	rng *SplitMix64,
+	isLeocc bool,
 ) {
 	rttSrc := sf.SRTTMs
 	if pe != nil {
@@ -553,6 +582,30 @@ func DraftBBRv3OnAck(
 
 	if ce.BbrNextProbeRTT < 0.0 {
 		ce.BbrNextProbeRTT = nowMs + rng.Uniform(8000.0, 12000.0)
+	}
+
+	// Standalone LeoCC reactive RTT-jump reset (distinct from vanilla Draft BBRv3 and SAPEX Plane B)
+	if isLeocc && pe != nil && rid != ce.BbrLastRoundID {
+		if pe.QStandMs >= math.Max(12.0, 0.25*minRTT) && pe.ECNEWMA < 0.01 {
+			ce.LeoccJumpRounds++
+		} else {
+			ce.LeoccJumpRounds = 0
+		}
+		if ce.LeoccJumpRounds >= 3 && (nowMs-ce.LeoccLastResetMs) >= 3000.0 {
+			pe.MinRTTWin.Reset(pe.LatestRTTMs, nowMs)
+			pe.D0Ms = math.Max(0.1, 0.5*pe.LatestRTTMs)
+			pe.QStandWin.Reset(0.0, nowMs)
+			pe.QStandMs = 0.0
+			ce.BbrInflightHi = math.Inf(1)
+			ce.BbrInflightLo = math.Inf(1)
+			ce.BbrBWLo = math.Inf(1)
+			ce.BbrMode = BbrProbeBWUp
+			ce.BbrPhaseStartMs = nowMs
+			ce.LeoccLastResetMs = nowMs
+			ce.LeoccJumpRounds = 0
+			minRTT = math.Max(0.5, pe.LatestRTTMs)
+			bdpPkts = math.Max(4.0, (bwBMs*minRTT)/pb)
+		}
 	}
 
 	if pe != nil && pe.HandoverDrainActive {
@@ -602,11 +655,9 @@ func DraftBBRv3OnAck(
 				if ce.BbrMode == BbrStartup {
 					ce.BbrMode = BbrDrain
 					ce.BbrPhaseStartMs = nowMs
-					ce.BbrPhaseRound = rid
 				} else if ce.BbrMode == BbrProbeBWUp {
 					ce.BbrMode = BbrProbeBWDown
 					ce.BbrPhaseStartMs = nowMs
-					ce.BbrPhaseRound = rid
 				}
 			}
 		}
@@ -619,7 +670,6 @@ func DraftBBRv3OnAck(
 				if ce.BbrFullBWCnt >= 3 {
 					ce.BbrMode = BbrDrain
 					ce.BbrPhaseStartMs = nowMs
-					ce.BbrPhaseRound = rid
 				}
 			}
 		}
@@ -627,7 +677,6 @@ func DraftBBRv3OnAck(
 		ce.BbrRoundAcked = 0
 		ce.BbrRoundLost = 0
 		ce.BbrRoundECN = 0
-		ce.BbrRoundReduced = false
 	}
 
 	pg, cg := 1.0, 2.0
@@ -640,7 +689,6 @@ func DraftBBRv3OnAck(
 			ce.BbrBWLo = math.Inf(1)
 			ce.BbrMode = BbrProbeBWCruise
 			ce.BbrPhaseStartMs = nowMs
-			ce.BbrPhaseRound = rid
 		}
 	case BbrProbeRTT:
 		prCw := math.Max(4.0, 0.5*bdpPkts)
@@ -649,7 +697,6 @@ func DraftBBRv3OnAck(
 		if (nowMs - ce.BbrPhaseStartMs) >= math.Max(200.0, rttMs) {
 			ce.BbrMode = BbrProbeBWCruise
 			ce.BbrPhaseStartMs = nowMs
-			ce.BbrPhaseRound = rid
 			ce.BbrNextProbeRTT = nowMs + rng.Uniform(8000.0, 12000.0)
 		}
 		return
@@ -657,7 +704,6 @@ func DraftBBRv3OnAck(
 		if nowMs >= ce.BbrNextProbeRTT {
 			ce.BbrMode = BbrProbeRTT
 			ce.BbrPhaseStartMs = nowMs
-			ce.BbrPhaseRound = rid
 			return
 		}
 		el := nowMs - ce.BbrPhaseStartMs
@@ -716,6 +762,19 @@ func DraftBBRv3OnLoss(ce *SubflowCcState) {
 	ce.BbrRoundLost++
 }
 
+func lookupSf(sfs map[int]SubflowRuntime, pid int) SubflowRuntime {
+	if sf, ok := sfs[pid]; ok {
+		return sf
+	}
+	return SubflowRuntime{
+		MaxCwnd:     200000,
+		PktBytes:    1400,
+		SRTTMs:      100.0,
+		MinRTTMs:    100.0,
+		LatestRTTMs: 100.0,
+	}
+}
+
 // OliaOnAck executes Khalili CoNEXT 2012 OLIA over coupledIDs.
 func OliaOnAck(
 	pid int,
@@ -728,7 +787,7 @@ func OliaOnAck(
 	ackedPkts uint32,
 ) {
 	ce := ccMap[pid]
-	sfSelf := sfs[pid]
+	sfSelf := lookupSf(sfs, pid)
 	srttSelf := math.Max(0.5, sfSelf.SRTTMs)
 	if ecnMarked && (nowMs-ce.LastLossRedMs) >= math.Max(5.0, srttSelf) {
 		OliaOnLoss(ce, sfSelf, nowMs, pktB)
@@ -816,7 +875,7 @@ func BaliaOnAck(
 	ackedPkts uint32,
 ) {
 	ce := ccMap[pid]
-	sfSelf := sfs[pid]
+	sfSelf := lookupSf(sfs, pid)
 	srttSelf := math.Max(0.5, sfSelf.SRTTMs)
 	if ecnMarked && (nowMs-ce.LastLossRedMs) >= math.Max(5.0, srttSelf) {
 		BaliaOnLoss(pid, ccMap, sfs, coupledIDs, nowMs, pktB)
@@ -869,7 +928,7 @@ func BaliaOnLoss(
 	pktB uint32,
 ) {
 	ce := ccMap[pid]
-	sfSelf := sfs[pid]
+	sfSelf := lookupSf(sfs, pid)
 	srttSelf := math.Max(0.5, sfSelf.SRTTMs)
 	if (nowMs - ce.LastLossRedMs) < math.Max(5.0, srttSelf) {
 		return
@@ -910,7 +969,7 @@ func WVegasOnAck(
 	ackedPkts uint32,
 ) {
 	ce := ccMap[pid]
-	sfSelf := sfs[pid]
+	sfSelf := lookupSf(sfs, pid)
 	rttSrc := sfSelf.LatestRTTMs
 	if pe != nil {
 		rttSrc = pe.LatestRTTMs
@@ -1023,7 +1082,6 @@ func LedbatOnAck(ce *SubflowCcState, sf SubflowRuntime, pe *PathStats, nowMs flo
 		ce.LedbatNextSlowdown = nowMs + 8000.0
 	}
 	if nowMs >= ce.LedbatNextSlowdown {
-		ce.LedbatSavedSSThresh = ce.Cwnd
 		ce.Cwnd = 2.0
 		ce.LedbatSlowdownUntil = nowMs + 2.0*rttMs
 		ce.LedbatNextSlowdown = nowMs + 10000.0
@@ -1054,5 +1112,16 @@ func LedbatOnAck(ce *SubflowCcState, sf SubflowRuntime, pe *PathStats, nowMs flo
 		}
 		ce.Cwnd = clampFloat(ce.Cwnd+gain*float64(ap)/math.Max(1.0, ce.Cwnd), 2.0, maxCw)
 	}
+	ce.RateBMs = (ce.Cwnd * float64(pktB)) / rttMs
+}
+
+// LedbatOnLoss applies standard RFC 6817 / LEDBAT++ multiplicative decrease on packet loss.
+func LedbatOnLoss(ce *SubflowCcState, sf SubflowRuntime, nowMs float64, pktB uint32) {
+	rttMs := math.Max(1.0, sf.SRTTMs)
+	if (nowMs - ce.LastLossRedMs) < math.Max(5.0, rttMs) {
+		return
+	}
+	ce.Cwnd = math.Max(2.0, 0.50*ce.Cwnd)
+	ce.LastLossRedMs = nowMs
 	ce.RateBMs = (ce.Cwnd * float64(pktB)) / rttMs
 }

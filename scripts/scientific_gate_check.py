@@ -1127,6 +1127,15 @@ def check_gate2_heldout(repo_root: Path, rep: GateReport) -> None:
         else:
             rep.fail(gate, f"Active Go core directory missing: {go_dir}")
 
+        # Also bind active ns-3 evaluation harness, Go bridge, and Go transport scheduler to the cryptographic freeze!
+        for extra_rel in (
+            "ns3/sapex_v4_shootout.cc",
+            "go-sapex/pkg/controller/v4bridge.go",
+            "go-sapex/pkg/snetshim/snet_transport.go",
+        ):
+            if (repo_root / extra_rel).is_file():
+                required_files.append(extra_rel)
+
         missing_frozen = [rf for rf in required_files if rf not in frozen_hashes]
         if missing_frozen:
             rep.fail(gate, f"code_files_sha256 omits active core file(s): {missing_frozen}.")
@@ -1226,6 +1235,24 @@ def check_gate2_heldout(repo_root: Path, rep: GateReport) -> None:
         ablations = set(abl_raw)
         if "curation_ablation" not in ablations and "dpp_vs_disjoint" not in ablations:
             rep.fail(gate, "HELDOUT_MANIFEST.json missing curation single-factor ablation ('curation_ablation' / 'dpp_vs_disjoint').")
+
+    # Verify heldout_v4.json (when present) matches this exact CLEAN manifest commit & heldout_seed!
+    ho_path = repo_root / "experiments" / "v4_eval" / "heldout_v4.json"
+    if ho_path.is_file():
+        try:
+            ho = json.loads(ho_path.read_text(encoding="utf-8"))
+            ho_commit = str(ho.get("manifest_git_commit", "")).strip()
+            ho_seed = ho.get("heldout_seed")
+            man_seed = data.get("heldout_seed")
+            if ho_commit != recorded_commit or ho_seed != man_seed:
+                rep.fail(
+                    gate,
+                    f"heldout_v4.json provenance mismatch (commit={ho_commit[:10]}/seed={ho_seed} vs manifest commit={recorded_commit[:10]}/seed={man_seed}).",
+                )
+            else:
+                rep.ok(gate, f"heldout_v4.json matches manifest commit {recorded_commit[:10]} & heldout_seed={man_seed}.")
+        except Exception as exc:
+            rep.fail(gate, f"Failed to inspect heldout_v4.json provenance: {exc}")
 
 
 def _extract_balanced_paren(code: str, open_idx: int) -> tuple[str, int] | None:
@@ -2286,7 +2313,7 @@ def check_gate4_reconciliation(repo_root: Path, rep: GateReport) -> None:
             unexplained.append(f"{name} (missing or mismatched verified artifact_path={art!r})")
             continue
 
-        # Verify pre-isolation sim_value/live_value against artifact on EVERY pair (both <=10% and >10%, `S3-R14-A3`)!
+        # Verify pre-isolation sim_value/live_value against artifact (and raw arrays if present) on EVERY pair!
         a_sim = art_data.get("sim_value")
         a_live = art_data.get("live_value")
         if not (_is_finite_real(a_sim) and _is_finite_real(a_live)):
@@ -2295,6 +2322,20 @@ def check_gate4_reconciliation(repo_root: Path, rep: GateReport) -> None:
         as_v, al_v = float(a_sim), float(a_live)
         if abs(as_v - sim_v) > max(1e-6, 1e-4 * abs(sim_v)) or abs(al_v - live_v) > max(1e-6, 1e-4 * abs(live_v)):
             unexplained.append(f"{name} (artifact values sim={as_v}/live={al_v} do not match manifest sim={sim_v}/live={live_v})")
+            continue
+        arr_failed = False
+        for arr_key, scalar_v in (("sim_vals", as_v), ("live_vals", al_v)):
+            arr = art_data.get(arr_key)
+            if not (isinstance(arr, list) and arr and all(_is_finite_real(x) for x in arr)):
+                unexplained.append(f"{name} (missing or invalid raw array {arr_key} in {art!r})")
+                arr_failed = True
+                break
+            arr_mean = sum(float(x) for x in arr) / len(arr)
+            if abs(arr_mean - scalar_v) > max(0.05, 5e-3 * abs(scalar_v)):
+                unexplained.append(f"{name} (raw {arr_key} mean={arr_mean:.3f} != {scalar_v:.3f})")
+                arr_failed = True
+                break
+        if arr_failed:
             continue
 
         if rel_diff_pct > 10.0:
@@ -2306,7 +2347,17 @@ def check_gate4_reconciliation(repo_root: Path, rep: GateReport) -> None:
             if _is_finite_real(p_sim) and _is_finite_real(p_live):
                 ps, pl = float(p_sim), float(p_live)
                 recomp_pct = 100.0 * abs(ps - pl) / max(abs(ps), abs(pl), 1e-9)
-                art_verified = (0.0 <= recomp_pct <= 10.0) and math.isfinite(post_diff) and abs(recomp_pct - post_diff) <= 0.15
+                arr_ok = True
+                for arr_key, scalar_v in (("post_sim_vals", ps), ("post_live_vals", pl)):
+                    arr = art_data.get(arr_key)
+                    if not (isinstance(arr, list) and arr and all(_is_finite_real(x) for x in arr)):
+                        arr_ok = False
+                        break
+                    arr_mean = sum(float(x) for x in arr) / len(arr)
+                    if abs(arr_mean - scalar_v) > max(0.05, 5e-3 * abs(scalar_v)):
+                        arr_ok = False
+                        break
+                art_verified = arr_ok and (0.0 <= recomp_pct <= 10.0) and math.isfinite(post_diff) and abs(recomp_pct - post_diff) <= 0.15
             if not (art_verified and math.isfinite(post_diff) and (0.0 <= post_diff <= 10.0)):
                 unexplained.append(
                     f"{name} (sim={sim_v}, live={live_v}, delta={rel_diff_pct:.1f}%, post={post_diff}%, artifact_verified={art_verified})"
@@ -2570,7 +2621,6 @@ def check_gate5_manuscript(tex_path: Path, rep: GateReport) -> None:
     def _parse_int(s_num: str) -> int:
         return int(s_num.replace(",", ""))
 
-    ub_table_spans_idx = []
     for ts, te in _find_top_level_tabular_spans(text):
         sub_tbls = _extract_latex_table_rows(text[ts:te])
         has_hdr_ub = False
@@ -2851,13 +2901,16 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Path to sapex-test repo")
     parser.add_argument("--core", type=Path, default=None, help="Override core C++ or Go file path")
     parser.add_argument("--tex", type=Path, default=None, help="Optional LaTeX manuscript path to audit")
+    parser.add_argument("--dev", action="store_true", help="Development mode: run G1 ledger + G3 core guards only (skip pre-freeze G2/G4)")
     args = parser.parse_args()
 
     rep = GateReport()
     check_gate1_ledger(args.repo, rep)
-    check_gate2_heldout(args.repo, rep)
+    if not args.dev:
+        check_gate2_heldout(args.repo, rep)
     check_gate3_core_code(args.repo, args.core, rep)
-    check_gate4_reconciliation(args.repo, rep)
+    if not args.dev:
+        check_gate4_reconciliation(args.repo, rep)
     if args.tex is not None:
         check_gate5_manuscript(args.tex, rep)
 

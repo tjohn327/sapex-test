@@ -20,9 +20,14 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 NS3_BIN = os.environ.get(
     "SAPEX_NS3_BIN",
-    "/home/tony/sapex-scratch/ns3/ns-3.49/build/scratch/sapex_v4/ns3.49-sapex_v4_shootout-optimized",
+    os.path.join(REPO_ROOT, "ns3", "build", "scratch", "sapex_v4", "ns3.49-sapex_v4_shootout-optimized"),
+)
+NS3_LIB = os.environ.get(
+    "SAPEX_NS3_LIB",
+    os.path.join(REPO_ROOT, "ns3", "build", "lib"),
 )
 
 
@@ -63,8 +68,21 @@ def mean_ci95(vals):
     if n < 2:
         return m, 0.0, 0.0
     sd = math.sqrt(sum((x - m) ** 2 for x in vals) / (n - 1))
-    # Conservative t_0.975 multiplier
-    t_crit = {2: 12.706, 3: 4.303, 4: 3.182, 5: 2.776, 10: 2.262, 20: 2.093, 30: 2.045}.get(n, 1.96)
+    # Exact two-sided Student-t_{0.975, df} critical values (df = n - 1), conservative Cornish-Fisher fallback for df > 30
+    _t975 = {
+        1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
+        6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
+        11: 2.2010, 12: 2.1788, 13: 2.1604, 14: 2.1448, 15: 2.1314,
+        16: 2.1199, 17: 2.1098, 18: 2.1009, 19: 2.0930, 20: 2.0860,
+        21: 2.0796, 22: 2.0739, 23: 2.0687, 24: 2.0639, 25: 2.0595,
+        26: 2.0555, 27: 2.0518, 28: 2.0484, 29: 2.0452, 30: 2.0423,
+    }
+    df = n - 1
+    if df in _t975:
+        t_crit = _t975[df]
+    else:
+        z = 1.959964
+        t_crit = z + (z**3 + z) / (4.0 * df) + (5.0 * z**5 + 16.0 * z**3 + 3.0 * z) / (96.0 * df * df)
     return m, sd, t_crit * sd / math.sqrt(n)
 
 
@@ -87,8 +105,9 @@ def build_jobs(heldout_seed: int, parts: set[str]):
             add("S-HELDOUT", "unseen_rand_n500", algo, s20, {"heldout_seed": heldout_seed})
 
     if "scale" in parts:
-        s5 = [1, 2, 3, 4, 5]
-        s3 = [1, 2, 3]
+        # Strictly non-overlapping held-out seeds (101..105 / 101..103; zero overlap with DEV seeds 1..5!)
+        s5 = [101, 102, 103, 104, 105]
+        s3 = [101, 102, 103]
         for sub in ("m1_cubic", "m6_cubic", "m10_cubic", "m6_bbr", "m10_bbr", "m10_mixed"):
             for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "mp_balia", "rfc8382_sbd", "oracle_sbd"):
                 add("S-SCALE", sub, algo, s5)
@@ -97,7 +116,8 @@ def build_jobs(heldout_seed: int, parts: set[str]):
                 add("S-SCALE", sub, algo, s3)
 
     if "comb" in parts:
-        s10 = list(range(1, 11))
+        # Strictly non-overlapping held-out seeds (101..110; zero overlap with DEV seeds 1..5!)
+        s10 = list(range(101, 111))
         for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "leocc_sp"):
             add("S-COMB", "comb_wire_rev_leo", algo, s10)
         for algo in ("sapex_v4", "sapex_v4_ext_olia", "mp_bbrv3_uncoupled", "mpquic_olia", "rfc8382_sbd"):
@@ -110,9 +130,10 @@ def build_jobs(heldout_seed: int, parts: set[str]):
             add("S-COMB", "comb_l4s_classic_bbr", algo, s10)
 
     if "sbdlife" in parts:
-        s30 = list(range(1, 31))
-        s20 = list(range(1, 21))
-        s10 = list(range(1, 11))
+        # Strictly non-overlapping held-out seeds (101..130; zero overlap with DEV seeds 1..10!)
+        s30 = list(range(101, 131))
+        s20 = list(range(101, 121))
+        s10 = list(range(101, 111))
         for sub in ("disjoint_300s", "disjoint_sync_burst_300s"):
             for algo in ("sapex_v4", "rfc8382_sbd", "umcc_sbd"):
                 add("S-SBD-LIFE", sub, algo, s30)
@@ -123,8 +144,9 @@ def build_jobs(heldout_seed: int, parts: set[str]):
         add("S-SBD-LIFE", "healthy_overlap_opaque", "rfc8382_sbd", s10)
 
     if "t2" in parts:
-        s10 = list(range(1, 11))
-        s5 = [1, 2, 3, 4, 5]
+        # Strictly non-overlapping held-out seeds (101..110; zero overlap with DEV seeds 1..10!)
+        s10 = list(range(101, 111))
+        s5 = [101, 102, 103, 104, 105]
         # T2-1: N=1
         for sub in ("clean", "wire1", "cbr55_cb"):
             for algo in ("sapex_v4", "sapex_v4_ext_olia", "bbrv3_sp", "sp_bbr", "sp_cubic"):
@@ -198,8 +220,11 @@ def run_job(job):
     ]
     for k, v in sorted(extra.items()):
         cmd.append(f"--{k}={v}")
+    env = os.environ.copy()
+    if NS3_LIB:
+        env["LD_LIBRARY_PATH"] = NS3_LIB + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
     except subprocess.TimeoutExpired:
         return {"error": "timeout after 1800s", "job": list(job)}
     if p.returncode != 0:
@@ -231,24 +256,36 @@ def summarize(records):
             vals = [m[mk] for m in mlist if mk in m]
             m, sd, ci = mean_ci95(vals)
             entry[mk] = {"mean": round(m, 4), "sd": round(sd, 4), "ci95": round(ci, 4)}
-            if mk in ("lifetime_fp", "false_pos", "sbd_confirmed", "lifetime_tp"):
-                k_cnt = sum(1 for v in vals if v > 0.5)
+            if mk in ("lifetime_fp", "false_pos", "sbd_confirmed", "sbd_active_confirmed", "sbd_passive_confirmed", "sbd_exonerated", "lifetime_tp"):
+                # Hard Invariant #8: compute event rates & Clopper-Pearson bounds strictly over eligible opportunities!
+                elig_list = [
+                    mv for mv in mlist
+                    if mk in mv
+                    and (mv.get("sbd_eligible", 1.0) > 0.5)
+                    and (mv.get("eligible_disjoint_opp", 1.0) > 0.5)
+                    and not (mk in ("sbd_confirmed", "sbd_active_confirmed", "sbd_passive_confirmed", "lifetime_tp") and mv.get("is_fq_codel", 0.0) > 0.5)
+                ]
+                k_cnt = sum(1 for mv in elig_list if mv[mk] > 0.5)
+                n_elig = len(elig_list)
                 entry[mk]["count"] = k_cnt
-                entry[mk]["cp_ub95"] = round(exact_cp_ub95(k_cnt, len(vals)), 5)
+                entry[mk]["eligible_n"] = n_elig
+                entry[mk]["cp_ub95"] = round(exact_cp_ub95(k_cnt, n_elig), 5) if n_elig > 0 else 1.0
         summary[key] = entry
     return summary
 
 
 def main():
-    global NS3_BIN
+    global NS3_BIN, NS3_LIB
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest", default="experiments/HELDOUT_MANIFEST.json")
     ap.add_argument("--parts", default="heldout,scale,comb,sbdlife,t2")
     ap.add_argument("--workers", type=int, default=128)
-    ap.add_argument("--out", default="/home/tony/sapex-scratch/heldout_v4.json")
+    ap.add_argument("--out", default="experiments/v4_eval/heldout_v4.json")
     ap.add_argument("--ns3-bin", default=NS3_BIN)
+    ap.add_argument("--lib", default=NS3_LIB)
     args = ap.parse_args()
     NS3_BIN = args.ns3_bin
+    NS3_LIB = args.lib
 
     mpath = Path(args.manifest)
     if not mpath.is_file():

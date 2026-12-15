@@ -18,7 +18,6 @@ type EdgeBelief struct {
 	LastProbeMs float64
 	LastAckedMs float64
 	ProbeCnt    int
-	Obs         float64
 	Suspicion   float64 // M2 continuous per-edge suspicion (replaces blanket blacklisting)
 	SuspicionTs float64
 }
@@ -74,7 +73,6 @@ type PathStats struct {
 	HasECNObs      bool
 	LastAckECN     bool
 	Verified       bool
-	CwndCappedFlag bool
 
 	Obs                 int
 	FailedProbes        int
@@ -94,11 +92,12 @@ type PathStats struct {
 	LastProbeMs         float64
 
 	// Plane B: Drain-confirmed handover reset state
-	ShiftConsecRounds   int
-	HasShiftPrevFloor   bool
-	ShiftPrevFloor      float64
-	HandoverDrainActive bool
-	HandoverDrainUntil  float64
+	ShiftConsecRounds    int
+	HasShiftPrevFloor    bool
+	ShiftPrevFloor       float64
+	HandoverDrainActive  bool
+	HandoverDrainStartMs float64
+	HandoverDrainUntil   float64
 	HandoverDrainMinRTT float64
 	HandoverDrainMaxRTT float64
 	HandoverDrainMinOWD float64
@@ -131,8 +130,9 @@ func newPathStats(priorD0 float64) *PathStats {
 		LastTs:              -1e9,
 		LastAckMs:           -1e9,
 		LastLossMs:          -1e9,
-		LastProbeMs:         -1e9,
-		HandoverDrainUntil:  -1e9,
+		LastProbeMs:          -1e9,
+		HandoverDrainStartMs: -1e9,
+		HandoverDrainUntil:   -1e9,
 		HandoverDrainMinRTT: math.Inf(1),
 		HandoverDrainMinOWD: math.Inf(1),
 		LastHandoverProbeMs: -1e9,
@@ -151,7 +151,6 @@ type LockInEpoch struct {
 	Paths        []int
 	AssignedRow  map[int]int
 	AssignedSign map[int]float64
-	EBridge      map[ScionEdge]struct{}
 }
 
 // PairSbdTracker maintains active directional + passive prime-Z_17 e-processes for a path pair.
@@ -169,8 +168,9 @@ func newPairSbdTracker() *PairSbdTracker {
 	return &PairSbdTracker{
 		MpIJ:          NewLagMixtureEProcess([]int{-2, -1, 0, 1, 2}),
 		MpJI:          NewLagMixtureEProcess([]int{-2, -1, 0, 1, 2}),
-		MpPas:         NewLagMixtureEProcess([]int{-8, -4, 0, 4, 8}),
+		MpPas:         NewLagMixtureEProcess([]int{-10, -5, 0, 5, 10}),
 		State:         SbdUnderpoweredUnknown,
+		StateExpiryMs: -1e9,
 		LastPasEvalMs: -1e9,
 	}
 }
@@ -216,16 +216,17 @@ type ScaleFreeInterfaceGraph struct {
 	ActiveLockIn            LockInEpoch
 	NextLockInAllowedMs     float64
 	LastLockInEndMs         float64
+	LastLockInChipMs        float64
 	LockInEpochsRun         int
+	PassiveEvals            int
 	LockInConfirmedPairs    int
 	PassiveConfirmedPairs   int
 	ExoneratedDisjointPairs int
 	SBDSBLAvoidances        int
 	FirstSBDConfirmMs       float64
 
-	BWObsLog       []BwObs
+	BWObsByPID     map[int]BwObs
 	OpaqueSlowPIDs map[int]struct{}
-	RevBadUntil    map[int]float64
 
 	DstShadowProbesSent map[uint32]int
 	ShadowProbesSent    int
@@ -251,9 +252,10 @@ func NewScaleFreeInterfaceGraph(seed uint32, rxTS, ecn, coop bool) *ScaleFreeInt
 		SelfPower:           make(map[int]*PathSelfPower),
 		LockInRings:         make(map[int]*LockInBucketRing),
 		LastLockInEndMs:     -1e9,
+		LastLockInChipMs:    40.0,
 		FirstSBDConfirmMs:   -1.0,
+		BWObsByPID:          make(map[int]BwObs),
 		OpaqueSlowPIDs:      make(map[int]struct{}),
-		RevBadUntil:         make(map[int]float64),
 		DstShadowProbesSent: make(map[uint32]int),
 		LastShadowProbeMs:   -1e9,
 	}
@@ -350,7 +352,7 @@ func (g *ScaleFreeInterfaceGraph) ExonerateEdge(ue ScionEdge, nowMs, factor floa
 	}
 }
 
-// EdgeSuspicionNow returns the decayed effective suspicion score in [0, 1] (thresholded at 0.65).
+// EdgeSuspicionNow returns the decayed effective suspicion score in [0, 1] (thresholded at 0.25).
 func (g *ScaleFreeInterfaceGraph) EdgeSuspicionNow(ue ScionEdge, nowMs float64) float64 {
 	eb, ok := g.EdgeBeliefs[ue]
 	if !ok || eb.Suspicion <= 0.0 {
@@ -358,7 +360,7 @@ func (g *ScaleFreeInterfaceGraph) EdgeSuspicionNow(ue ScionEdge, nowMs float64) 
 	}
 	dtS := math.Max(0.0, (nowMs-eb.SuspicionTs)*0.001)
 	v := eb.Suspicion * math.Exp(-dtS/24.0)
-	if v >= 0.65 {
+	if v >= 0.25 {
 		return math.Min(1.0, v)
 	}
 	return 0.0
@@ -477,20 +479,46 @@ func (g *ScaleFreeInterfaceGraph) HasBwDifferentiation(nowMs float64, candIDs []
 	return bws[len(bws)-1] >= 1.80*math.Max(0.01, bws[len(bws)/2])
 }
 
+// RecordBwObs updates the latest bandwidth observation per path_id in O(1) without per-ACK FIFO eviction.
+func (g *ScaleFreeInterfaceGraph) RecordBwObs(pathID int, nowMs float64, edges []ScionEdge, pbw float64) {
+	if prev, ok := g.BWObsByPID[pathID]; ok {
+		prev.TsMs = nowMs
+		prev.PBW = pbw
+		g.BWObsByPID[pathID] = prev
+	} else {
+		g.BWObsByPID[pathID] = BwObs{
+			PathID: pathID, TsMs: nowMs, Edges: edges, PBW: pbw,
+		}
+	}
+}
+
 // RecomputeMinPlusPeeling executes cycle-free synchronous order-invariant fixed-point min-plus edge peeling (A3).
 func (g *ScaleFreeInterfaceGraph) RecomputeMinPlusPeeling(nowMs float64) {
-	cut := 0
-	for cut < len(g.BWObsLog) && (nowMs-g.BWObsLog[cut].TsMs) > 12000.0 {
-		cut++
+	for pid, o := range g.BWObsByPID {
+		if (nowMs - o.TsMs) > 12000.0 {
+			delete(g.BWObsByPID, pid)
+		}
 	}
-	if cut > 0 {
-		g.BWObsLog = append(g.BWObsLog[:0], g.BWObsLog[cut:]...)
+	for len(g.BWObsByPID) > 512 {
+		oldestPID := -1
+		oldestTs := math.Inf(1)
+		for pid, o := range g.BWObsByPID {
+			if o.TsMs < oldestTs || (o.TsMs == oldestTs && pid < oldestPID) {
+				oldestTs = o.TsMs
+				oldestPID = pid
+			}
+		}
+		if oldestPID < 0 {
+			break
+		}
+		delete(g.BWObsByPID, oldestPID)
 	}
 
-	latestByPID := make(map[int]*BwObs, len(g.BWObsLog))
-	for i := range g.BWObsLog {
-		latestByPID[g.BWObsLog[i].PathID] = &g.BWObsLog[i]
+	pids := make([]int, 0, len(g.BWObsByPID))
+	for pid := range g.BWObsByPID {
+		pids = append(pids, pid)
 	}
+	sort.Ints(pids)
 
 	for _, eb := range g.EdgeBeliefs {
 		eb.BWLower = 0.0
@@ -501,7 +529,8 @@ func (g *ScaleFreeInterfaceGraph) RecomputeMinPlusPeeling(nowMs float64) {
 	clear(g.OpaqueSlowPIDs)
 
 	bwRef := g.ReferenceBwMbps(nowMs, nil)
-	for _, o := range latestByPID {
+	for _, pid := range pids {
+		o := g.BWObsByPID[pid]
 		for _, e := range o.Edges {
 			eb := g.GetEdge(e)
 			if o.PBW > eb.BWLower {
@@ -519,7 +548,8 @@ func (g *ScaleFreeInterfaceGraph) RecomputeMinPlusPeeling(nowMs float64) {
 	for iter := 0; iter < 6; iter++ {
 		changed := false
 		clear(strikes)
-		for _, o := range latestByPID {
+		for _, pid := range pids {
+			o := g.BWObsByPID[pid]
 			if o.PBW >= elimThresh {
 				continue
 			}
@@ -546,6 +576,9 @@ func (g *ScaleFreeInterfaceGraph) RecomputeMinPlusPeeling(nowMs float64) {
 			}
 		}
 		for e, vec := range strikes {
+			if len(vec) < 2 {
+				continue // CE-6: multi-witness (>= 2) prevents single-strike opaque poisoning!
+			}
 			sort.Float64s(vec)
 			medU := vec[len(vec)/2]
 			eb := g.GetEdge(e)
@@ -647,7 +680,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 		if rttMs < ent.RoundMinRawRTT {
 			ent.RoundMinRawRTT = rttMs
 		}
-		if ent.HandoverDrainActive {
+		if ent.HandoverDrainActive && (txTimeMs < 0.0 || txTimeMs >= ent.HandoverDrainStartMs) {
 			if rttMs < ent.HandoverDrainMinRTT {
 				ent.HandoverDrainMinRTT = rttMs
 			}
@@ -666,11 +699,11 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 		if effOWD < ent.RoundMinRawOWD {
 			ent.RoundMinRawOWD = effOWD
 		}
-		if ent.HandoverDrainActive && effOWD < ent.HandoverDrainMinOWD {
+		if ent.HandoverDrainActive && (txTimeMs < 0.0 || txTimeMs >= ent.HandoverDrainStartMs) &&
+			effOWD < ent.HandoverDrainMinOWD {
 			ent.HandoverDrainMinOWD = effOWD
 		}
-		rbUntil := g.RevBadUntil[pinfo.PathID]
-		if rttMs > 0.1 && ent.MinRTTWin.HasVal() && nowMs >= rbUntil {
+		if rttMs > 0.1 && ent.MinRTTWin.HasVal() {
 			revQ := math.Max(0.0, (rttMs-ent.MinRTTWin.Value(rttMs))-qInst)
 			ent.RevQMs = 0.75*(ent.RevQMs*dec) + 0.25*revQ
 		}
@@ -683,7 +716,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 		ent.OWDTracker.OnSample(nowMs, ent.LatestRTTMs)
 	}
 
-	// Plane B: Complete 1.5-RTT handover drain probe
+	// Plane B: Complete 2.5-RTT handover drain probe
 	if ent.HandoverDrainActive && nowMs >= ent.HandoverDrainUntil {
 		oldM := ent.HandoverOldMinRTT
 		dRTT := 0.0
@@ -763,12 +796,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 			ent.BWFromData = true
 			ent.BWMeasured = true
 			ent.BWMbps = ent.BWMaxFilter.Update(ent.RoundID, dMbps)
-			g.BWObsLog = append(g.BWObsLog, BwObs{
-				PathID: pinfo.PathID, TsMs: nowMs, Edges: pinfo.DirEdges, PBW: ent.BWMbps,
-			})
-			if len(g.BWObsLog) > 512 {
-				g.BWObsLog = g.BWObsLog[1:]
-			}
+			g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.BWMbps)
 		}
 	}
 	if effPair > 0.05 {
@@ -778,7 +806,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 			ent.PairBWObs = 1
 			if !ent.BWFromData && bwRefNow > 0.01 && effPair > 1.50*bwRefNow {
 				// Anti-compression 2-probe min-filter (M3): confirm high-BW dispersion spikes
-				// with a 2nd independent probe before certifying or pushing to BWObsLog.
+				// with a 2nd independent probe before certifying or recording in BWObsByPID.
 				ent.PairConfirmNeeded = true
 			} else {
 				ent.PairConfirmNeeded = false
@@ -786,12 +814,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 					ent.BWMbps = ent.PairBWMbps
 					ent.BWMeasured = true
 				}
-				g.BWObsLog = append(g.BWObsLog, BwObs{
-					PathID: pinfo.PathID, TsMs: nowMs, Edges: pinfo.DirEdges, PBW: ent.PairBWMbps,
-				})
-				if len(g.BWObsLog) > 512 {
-					g.BWObsLog = g.BWObsLog[1:]
-				}
+				g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.PairBWMbps)
 			}
 		} else {
 			if ent.PairConfirmNeeded {
@@ -810,12 +833,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 					g.HighBWDiscoveryFlag = true
 				}
 			}
-			g.BWObsLog = append(g.BWObsLog, BwObs{
-				PathID: pinfo.PathID, TsMs: nowMs, Edges: pinfo.DirEdges, PBW: ent.PairBWMbps,
-			})
-			if len(g.BWObsLog) > 512 {
-				g.BWObsLog = g.BWObsLog[1:]
-			}
+			g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.PairBWMbps)
 		}
 	}
 
@@ -831,7 +849,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 }
 
 func (g *ScaleFreeInterfaceGraph) closeRound(ent *PathStats, nowMs, minRTTNow float64) {
-	if ent.BWFromData && ent.BWCurMbps > 0.01 && !ent.CwndCappedFlag {
+	if ent.BWFromData && ent.BWCurMbps > 0.01 {
 		wmax := ent.BWMaxFilter.MaxVal(ent.BWCurMbps)
 		if ent.QStandMs > math.Max(8.0, math.Max(2.0*ent.JitterMs, 0.25*minRTTNow)) &&
 			ent.BWCurMbps < 0.80*wmax {
@@ -882,7 +900,8 @@ func (g *ScaleFreeInterfaceGraph) closeRound(ent *PathStats, nowMs, minRTTNow fl
 		if ent.ShiftConsecRounds >= 3 && (nowMs-ent.ShiftDetectedMs) >= 3000.0 &&
 			(nowMs-ent.LastHandoverProbeMs) >= 4000.0 {
 			ent.HandoverDrainActive = true
-			ent.HandoverDrainUntil = nowMs + math.Max(40.0, 1.5*ent.SRTTMs)
+			ent.HandoverDrainStartMs = nowMs
+			ent.HandoverDrainUntil = nowMs + math.Max(60.0, 2.5*ent.SRTTMs)
 			ent.HandoverDrainMinRTT = math.Inf(1)
 			ent.HandoverDrainMaxRTT = 0.0
 			ent.HandoverDrainMinOWD = math.Inf(1)
@@ -921,6 +940,6 @@ func (g *ScaleFreeInterfaceGraph) EstimateMemoryBytes() int {
 		sz += 64 + r.MemBytes()
 	}
 	sz += len(g.PairSBD) * 512
-	sz += len(g.BWObsLog) * 128
+	sz += len(g.BWObsByPID) * 128
 	return sz
 }

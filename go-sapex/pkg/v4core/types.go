@@ -250,7 +250,6 @@ type TrafficProfile struct {
 	MaxKCap          int
 	LedbatSlowdown   bool
 	MediaSmoothAlpha float64
-	CircuitBreaker   bool
 }
 
 // GetTrafficProfile returns the canonical TrafficProfile for tc.
@@ -258,17 +257,17 @@ func GetTrafficProfile(tc TrafficClass) TrafficProfile {
 	inf := math.Inf(1)
 	switch tc {
 	case TrafficInteractive:
-		return TrafficProfile{"interactive", 3.0, 1.5, inf, DeliveryReliableOrdered, 2, false, 0.0, false}
+		return TrafficProfile{"interactive", 3.0, 1.5, inf, DeliveryReliableOrdered, 2, false, 0.0}
 	case TrafficRealtimeMedia:
-		return TrafficProfile{"realtime_media", 2.5, 4.0, 25.0, DeliveryDeadlinePartial, 2, false, 0.18, false}
+		return TrafficProfile{"realtime_media", 2.5, 4.0, 25.0, DeliveryDeadlinePartial, 2, false, 0.18}
 	case TrafficScavenger:
-		return TrafficProfile{"scavenger", 1.0, 0.5, 25.0, DeliveryReliableOrdered, 3, true, 0.0, false}
+		return TrafficProfile{"scavenger", 1.0, 0.5, 25.0, DeliveryReliableOrdered, 3, true, 0.0}
 	case TrafficConstantRate:
-		return TrafficProfile{"constant_rate", 0.25, 2.5, inf, DeliveryUnreliableEqualized, 4, false, 0.0, true}
+		return TrafficProfile{"constant_rate", 0.25, 2.5, inf, DeliveryUnreliableEqualized, 4, false, 0.0}
 	case TrafficBulk, TrafficAuto:
 		fallthrough
 	default:
-		return TrafficProfile{"bulk", 1.0, 0.5, inf, DeliveryReliableOrdered, 4, false, 0.0, false}
+		return TrafficProfile{"bulk", 1.0, 0.5, inf, DeliveryReliableOrdered, 4, false, 0.0}
 	}
 }
 

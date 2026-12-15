@@ -27,6 +27,11 @@ static CcEngineType MapEngine(int code) {
         case 1: return CcEngineType::SapexV4_ExtOlia;
         case 2: return CcEngineType::MPQUIC_OLIA;
         case 3: return CcEngineType::MP_BBRv3_Uncoupled;
+        case 4: return CcEngineType::MP_BALIA;
+        case 5: return CcEngineType::MP_WVegas;
+        case 6: return CcEngineType::Prague_MP;
+        case 7: return CcEngineType::Draft_BBRv3_SP;
+        case 8: return CcEngineType::LeoCC_SP;
         default: return CcEngineType::SapexV4_Cluster;
     }
 }
@@ -114,6 +119,9 @@ int main() {
             }
             last_probes = ctrl->SelectPathWeights(now_ms, is_cbr != 0, has_dl != 0, cbr_demand,
                                                   rwnd_pkts, pkt_bytes, sent_pkts, rem_pkts, shadow_bytes, sfs);
+            if (is_cbr != 0) {
+                (void)ctrl->GetCbrRateScale(now_ms, true, has_dl != 0);
+            }
         } else if (cmd == "ACK") {
             int pid, ecn, is_sh, is_cbr, has_dl, n_sfs;
             double now_ms, rtt_ms, pair_bw, tx_ms;
@@ -171,12 +179,18 @@ int main() {
             for (size_t i = 0; i < ckeys.size(); ++i) {
                 if (i) std::cout << ",";
                 const auto& st = ctrl->cc_state[ckeys[i]];
+                double shift_ms = -1.0;
+                auto pit = ctrl->graph.path_stats.find(ckeys[i]);
+                if (pit != ctrl->graph.path_stats.end() && pit->second.shift_detected_ms > 0.0) {
+                    shift_ms = pit->second.shift_detected_ms;
+                }
                 std::cout << "\"" << ckeys[i] << "\":[";
                 PrintNum(st.cwnd); std::cout << ",";
                 PrintNum(st.rate_b_ms); std::cout << ",";
                 std::cout << (st.l4s_fallback ? 1 : 0) << ",";
                 std::cout << (st.p3_guard.exonerated ? 1 : 0) << ",";
-                PrintNum(ctrl->GetPacingModFactor(ckeys[i], now_ms));
+                PrintNum(ctrl->GetPacingModFactor(ckeys[i], now_ms)); std::cout << ",";
+                PrintNum(shift_ms);
                 std::cout << "]";
             }
             std::cout << "},\"probes\":[";
@@ -184,12 +198,33 @@ int main() {
                 if (i) std::cout << ",";
                 std::cout << "[" << last_probes[i].path_id << "," << (last_probes[i].packet_pair ? 1 : 0) << "]";
             }
+            double mp_pas_max = 0.0;
+            for (const auto& kv : ctrl->graph.pair_sbd) {
+                double w = kv.second.mp_pas.Wealth();
+                if (w > mp_pas_max) mp_pas_max = w;
+            }
+            size_t bw_upper_cnt = 0;
+            for (const auto& kv : ctrl->graph.edge_beliefs) {
+                if (std::isfinite(kv.second.bw_upper)) ++bw_upper_cnt;
+            }
             std::cout << "],\"sbd\":[" << ctrl->graph.lockin_epochs_run
                       << "," << ctrl->graph.lockin_confirmed_pairs
                       << "," << ctrl->graph.passive_confirmed_pairs
                       << "," << ctrl->graph.exonerated_disjoint_pairs
                       << "," << ctrl->graph.sbd_sbl_avoidances
-                      << "],\"silence\":" << last_silence << "}\n";
+                      << "," << ctrl->graph.passive_evals
+                      << "],\"mp_pas_max\":";
+            PrintNum(mp_pas_max);
+            std::cout << ",\"bw_upper_cnt\":" << bw_upper_cnt
+                      << ",\"cbr_scale\":";
+            PrintNum(ctrl->cb_scale);
+            std::cout << ",\"strat_n\":" << ctrl->stratified_ids.size() << ",\"strat_head\":[";
+            size_t sh_n = std::min<size_t>(16, ctrl->stratified_ids.size());
+            for (size_t i = 0; i < sh_n; ++i) {
+                if (i) std::cout << ",";
+                std::cout << ctrl->stratified_ids[i];
+            }
+            std::cout << "],\"silence\":" << last_silence << "}\n";
         }
     }
     return 0;

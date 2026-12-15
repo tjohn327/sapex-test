@@ -574,10 +574,11 @@ address = "127.0.0.1:30255"
 
 
 def main():
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=["up", "down", "profile", "cut", "restore"])
-    p.add_argument("--workdir", default="/home/tony/sapex-scratch/scion_100p")
-    p.add_argument("--bin-dir", default="/home/tony/sapex-scratch/bin")
+    p.add_argument("--workdir", default=os.environ.get("SAPEX_WORKDIR", "/tmp/sapex_scion_100p"))
+    p.add_argument("--bin-dir", default=os.environ.get("SAPEX_BIN_DIR", os.path.join(repo_root, "bin")))
     p.add_argument("--profile", default="hidden_gems")
     p.add_argument("--link", default="112_122")
     args = p.parse_args()

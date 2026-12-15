@@ -234,7 +234,7 @@ func (v *V4Controller) OnAck(
 	v.core.OnAck(pid, nowMs, rttMs, relOWDMs, ecnMarked, pktBytes, pairBWMbps, txTimeMs,
 		isShadow, isCBR, hasDeadline, rwndPkts, sentPkts, remPkts, sf, allSFs, ackedPkts)
 	if ce, ok := v.core.CCState[pid]; ok {
-		return ce.Cwnd, ce.RateBMs, ce.TargetMediaBps
+		return ce.Cwnd, ce.RateBMs, 0.0
 	}
 	return 0, 0, 0
 }

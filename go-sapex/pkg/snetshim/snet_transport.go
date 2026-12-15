@@ -818,34 +818,40 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
 		v4cfg.Core.RK.EnablePeeling = false
 		v4cfg.Core.RK.EnableWrxGate = false
+		v4cfg.Core.RK.EnableP2Handover = false
 		isStaticBaseline = true
 	case "mpquic-olia", "olia-mp", "mpquic-olia-firstk":
 		v4cfg.Core.CcEngine = v4core.EngineMPQUICOLIA
 		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
 		v4cfg.Core.RK.EnablePeeling = false
 		v4cfg.Core.RK.EnableWrxGate = false
+		v4cfg.Core.RK.EnableP2Handover = false
 		isStaticBaseline = true
 	case "mp-balia":
 		v4cfg.Core.CcEngine = v4core.EngineMPBALIA
 		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
 		v4cfg.Core.RK.EnablePeeling = false
 		v4cfg.Core.RK.EnableWrxGate = false
+		v4cfg.Core.RK.EnableP2Handover = false
 		isStaticBaseline = true
 	case "mp-wvegas":
 		v4cfg.Core.CcEngine = v4core.EngineMPWVegas
 		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
 		v4cfg.Core.RK.EnablePeeling = false
 		v4cfg.Core.RK.EnableWrxGate = false
+		v4cfg.Core.RK.EnableP2Handover = false
 		isStaticBaseline = true
 	case "single-path":
 		v4cfg.Core.KMax = 1
 		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
+		v4cfg.Core.RK.EnableP2Handover = false
 	case "static-ecmp":
 		// Genuine probe-free static edge-disjoint ECMP (equal round-robin across ready subflows)
 		v4cfg.Core.CcEngine = v4core.EngineMPQUICOLIA
 		v4cfg.Core.SbdAlgo = v4core.SbdDisabled
 		v4cfg.Core.RK.EnablePeeling = false
 		v4cfg.Core.RK.EnableWrxGate = false
+		v4cfg.Core.RK.EnableP2Handover = false
 		v4cfg.Core.AllowPeerCoop = false
 		isStaticBaseline = true
 	}
@@ -1140,13 +1146,41 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		return m
 	}
 
+	remFlowPktsLocked := func() uint64 {
+		if numPktsU64 == 0 {
+			return 0
+		}
+		if txWin.AckedCount >= numPktsU64 {
+			return 1
+		}
+		return numPktsU64 - txWin.AckedCount
+	}
+
+	syncClusterCCLocked := func(tNow float64) {
+		if isCBR {
+			return
+		}
+		for _, ad := range activeAdmitted {
+			if sf2, ok := sfs[ad.ID]; ok {
+				cCwnd, cRate, _, _ := ctrl.CCStateSnapshot(ad.ID, tNow)
+				if cCwnd > 0 {
+					sf2.cwnd = cCwnd
+				}
+				if cRate > 0 {
+					sf2.pacingRateBms = cRate
+				}
+				sf2.modFactor = ctrl.GetPacingModFactor(ad.ID, tNow)
+			}
+		}
+	}
+
 	runTickLocked := func(tNow float64) {
 		sfsMap := buildSFsMapLocked()
 		t0 := time.Now()
 		tr := ctrl.Tick(
 			tNow, isCBR, hasDeadline, opts.CBRMbps,
 			uint32(opts.RwndPackets), uint32(opts.PacketSize),
-			uint64(sentDataPkts), uint64(txWin.RemainingUnsent(numPktsU64)),
+			uint64(sentDataPkts), remFlowPktsLocked(),
 			uint64(probeBytesSent), sfsMap,
 		)
 		dtUs := float64(time.Since(t0).Nanoseconds()) / 1e3
@@ -1244,7 +1278,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 					sfsMap := buildSFsMapLocked()
 					ctrl.OnAck(pp.desc.ID, tNow, rttMs, relOWDMs, ecn, uint32(pp.pairSize), pairBW, tNow-rttMs,
 						true, isCBR, hasDeadline, uint32(opts.RwndPackets), uint64(sentDataPkts),
-						uint64(txWin.RemainingUnsent(numPktsU64)), v4core.SubflowRuntime{}, sfsMap, 1)
+						remFlowPktsLocked(), v4core.SubflowRuntime{}, sfsMap, 1)
 				}
 				mu.Unlock()
 				continue
@@ -1370,7 +1404,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				}
 				lCwnd, lRate := ctrl.OnLoss(
 					desc.ID, tNow, rec.txMs, uint32(opts.PacketSize),
-					isCBR, hasDeadline, uint64(sentDataPkts), uint64(txWin.RemainingUnsent(numPktsU64)),
+					isCBR, hasDeadline, uint64(sentDataPkts), remFlowPktsLocked(),
 				)
 				if !isCBR && lCwnd > 0 {
 					sf.cwnd = lCwnd
@@ -1378,6 +1412,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 						sf.pacingRateBms = lRate
 					}
 				}
+				syncClusterCCLocked(tNow)
 			}
 			if minRemPN > 0 && minRemPN-1 > sf.finalizedFloor {
 				sf.finalizedFloor = minRemPN - 1
@@ -1393,7 +1428,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				newCwnd, newRate, _ := ctrl.OnAck(
 					desc.ID, tNow, rttMs, relOWDMs, ecn, uint32(opts.PacketSize), -1.0, txMs,
 					false, isCBR, hasDeadline, uint32(opts.RwndPackets), uint64(sentDataPkts),
-					uint64(txWin.RemainingUnsent(numPktsU64)), sfsMap[desc.ID], sfsMap, ackedHere,
+					remFlowPktsLocked(), sfsMap[desc.ID], sfsMap, ackedHere,
 				)
 				if !isCBR && newCwnd > 0 {
 					sf.cwnd = newCwnd
@@ -1402,6 +1437,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 					}
 					sf.modFactor = ctrl.GetPacingModFactor(desc.ID, tNow)
 				}
+				syncClusterCCLocked(tNow)
 				if opts.L4SCapable && !l4sSocketDropped {
 					if _, _, l4sFb, _ := ctrl.CCStateSnapshot(desc.ID, tNow); l4sFb {
 						if underlayUDP == nil || SetSocketECN(underlayUDP, ECNECT0) == nil {
@@ -1562,11 +1598,11 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 						if reportN > 16 {
 							reportN = 16
 						}
-						remUnsent := uint64(txWin.RemainingUnsent(numPktsU64))
+						remFlow := remFlowPktsLocked()
 						for i := 0; i < reportN; i++ {
 							lCwnd, lRate := ctrl.OnLoss(
 								sf.desc.ID, tNow, sampleTxMs, uint32(opts.PacketSize),
-								isCBR, hasDeadline, uint64(sentDataPkts), remUnsent,
+								isCBR, hasDeadline, uint64(sentDataPkts), remFlow,
 							)
 							if !isCBR && lCwnd > 0 {
 								sf.cwnd = lCwnd
@@ -1575,6 +1611,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 								}
 							}
 						}
+						syncClusterCCLocked(tNow)
 					}
 					if activeSet[id] {
 						trulySilent := (sf.totalAcked == 0 && (tNow-oldest) >= pto) || (sf.totalAcked > 0 && (tNow-sf.lastAckMs) >= pto)
@@ -1751,17 +1788,11 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			}
 
 			tNow := nowMs()
-			var views []controller.SubflowView
 			var readyIDs []string
 			for _, d := range activeAdmitted {
 				sf := ensureSF(d)
 				sf.modFactor = ctrl.GetPacingModFactor(d.ID, tNow)
 				effW := sf.cwnd * math.Max(1.0, math.Min(1.5, sf.modFactor))
-				views = append(views, controller.SubflowView{
-					PathID: d.ID, Cwnd: effW, Inflight: len(sf.inflight),
-					SRTTMs: sf.srttMs, MinRTTMs: sf.minRttMs, FwdQueueMs: sf.fwdQueueMs,
-					DeliveryRateBms: sf.deliveryRateBms, TotalAcked: int64(sf.totalAcked),
-				})
 				if float64(len(sf.inflight)) < effW && tNow >= sf.nextSendMs {
 					readyIDs = append(readyIDs, d.ID)
 				}
@@ -1809,12 +1840,49 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				continue
 			}
 
-			chosenID, offset, wait := readyIDs[0], 0, false
+			chosenID, offset, wait := "", 0, false
 			if opts.Algo == "static-ecmp" {
 				chosenID = readyIDs[ecmpRRIdx%len(readyIDs)]
 				ecmpRRIdx++
 			} else if isSAPEXNG {
-				chosenID, offset, wait = controller.ChooseSubflowAndOffset(tNow, views, readyIDs, rem, rwndAvail, opts.PacketSize)
+				// Canonical SAPEX-NG v4.0 in-order BLEST + Min-RTT scheduler (exact parity with ns-3 PumpReliable!)
+				minSRTT := math.Inf(1)
+				for _, d := range activeAdmitted {
+					if sf := sfs[d.ID]; sf != nil && sf.srttMs < minSRTT {
+						minSRTT = sf.srttMs
+					}
+				}
+				bestScore := math.Inf(1)
+				pktB := math.Max(1.0, float64(opts.PacketSize))
+				for _, id := range readyIDs {
+					sf := sfs[id]
+					if !hasRetx && opts.RwndPackets > 0 && len(activeAdmitted) >= 2 && sf.srttMs > 1.15*minSRTT {
+						fastRatePktsMs := 0.0
+						for _, d2 := range activeAdmitted {
+							if d2.ID == id {
+								continue
+							}
+							if sf2 := sfs[d2.ID]; sf2 != nil {
+								fastRatePktsMs += sf2.pacingRateBms / pktB
+							}
+						}
+						estFastPkts := fastRatePktsMs * sf.srttMs
+						if estFastPkts > v4cfg.Core.RK.WrxSafety*float64(rwndAvail) {
+							continue
+						}
+					}
+					estArr := 0.5 * sf.srttMs
+					if !hasRetx {
+						estArr += float64(len(sf.inflight)) * 0.05
+					}
+					if estArr < bestScore {
+						bestScore = estArr
+						chosenID = id
+					}
+				}
+				if chosenID == "" {
+					wait = true
+				}
 			} else {
 				bestRTT := math.Inf(1)
 				for _, id := range readyIDs {

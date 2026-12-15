@@ -93,6 +93,23 @@ func ComputeV4EValue(
 	nuisanceRows []int,
 	sigFloor float64,
 ) float64 {
+	return ComputeV4EValueShifted(y, mask, H, targetRow, targetSign, poolRows, nuisanceRows, sigFloor, -1, 0)
+}
+
+// ComputeV4EValueShifted extends ComputeV4EValue with CE-1(b) shifted self-modulation nuisance projection
+// at nonzero half-chip/full-chip shifts (preserving exact E_H0[E] == 1.0!).
+func ComputeV4EValueShifted(
+	y []float64,
+	mask []bool,
+	H [][]int,
+	targetRow int,
+	targetSign float64,
+	poolRows []int,
+	nuisanceRows []int,
+	sigFloor float64,
+	selfRow int,
+	lagHalfChips int,
+) float64 {
 	if sigFloor <= 0 {
 		sigFloor = 0.08
 	}
@@ -124,7 +141,7 @@ func ComputeV4EValue(
 		tObs[i] = float64(k) - tMean
 	}
 
-	nuis := make([][]float64, 0, 2+len(nuisanceRows))
+	nuis := make([][]float64, 0, 3+len(nuisanceRows))
 	nuis = append(nuis, ones, tObs)
 	for _, nr := range nuisanceRows {
 		nv := make([]float64, lObs)
@@ -132,6 +149,21 @@ func ComputeV4EValue(
 			nv[i] = float64(H[nr][k])
 		}
 		nuis = append(nuis, nv)
+	}
+	if selfRow >= 0 && lagHalfChips != 0 && len(nuis)+2 < lObs {
+		dir := -1
+		if lagHalfChips > 0 {
+			dir = 1
+		}
+		hLen := len(H[selfRow])
+		nvSh := make([]float64, lObs)
+		for i, k := range idx {
+			pos := k + dir
+			if pos >= 0 && pos < hLen {
+				nvSh[i] = float64(H[selfRow][pos])
+			}
+		}
+		nuis = append(nuis, nvSh)
 	}
 	qN := GramSchmidt(nuis)
 
@@ -579,7 +611,9 @@ func PasSubgroupEValues(rng *SplitMix64, siRaw, sjRaw []float64, lags []int, use
 					}
 					zC := math.Atanh(clampFloat(cPk, -0.999, 0.999))
 					zF := math.Atanh(clampFloat(fPk, 0.0, 0.999))
-					if fPk >= 0.25 && (zC-zF) < 0.18 {
+					// Invariant #3: strong common-period oscillation (fPk >= 0.30) is fundamentally
+					// confounded for passive observational SBD -> abstain cleanly and defer to Active Lock-In!
+					if fPk >= 0.25 && (fPk >= 0.30 || (zC-zF) < 0.35) {
 						farPeriodicVeto = true
 					}
 				}

@@ -1,87 +1,92 @@
-# SAPEX-NG v3.2 Artifact Evaluation & Reproducibility Guide
+# SAPEX-NG v4.0 Artifact Evaluation & Reproducibility Guide
 
-This repository contains the complete frozen `v3.2-paper-frozen` artifact for **SAPEX-NG v3.2**: C++20 `ns-3.49` core & shootout harness, production Go v3.2 SCION library (`go-sapex`), reference Python core (`sapex_v3_core.py`), 11-trace cross-language golden-vector parity suite, live 19-AS Linux 7.0 SCION v0.11 testbed harness, formal proofs, and all frozen experimental JSON archives.
+This repository contains the complete frozen **SAPEX-NG v4.0** artifact: canonical C++20 `ns-3.49` core & shootout harness, production Go v4.0 SCION library (`go-sapex/pkg/v4core`, `pkg/snetshim`, `cmd/sapex-ng`), 22-snapshot C++20 <-> Go bit-consistent parity suite, automated scientific gate checker, live 19-AS Linux/SCION testbed harness, theory-to-code assumption ledger, cryptographic freeze manifest, and all frozen experimental JSON archives.
 
 ---
 
-## 1. One-Command Artifact Verification (No Root / No `ns-3` Required, ~20 s)
+## 1. One-Command Artifact Verification (No Root / No `ns-3` Required)
 
-Runs all Go unit & race-detector tests, compiles and executes the 11-trace C++20 ↔ Go ↔ Python golden-vector parity suite (`0.000e+00` C++↔Go, `< 1e-11` C++↔Python), and validates completeness of all frozen experimental JSON archives:
+Verifies C++20 `-Wall -Wextra -Werror` header compilation, all Go `-race` unit tests, the 22-snapshot C++20 <-> Go golden-vector parity suite (`tol <= 1e-6`), all mechanical scientific gates (`scripts/scientific_gate_check.py`), and JSON completeness of all frozen v4.0 archives:
 
 ```bash
 ./scripts/verify_artifact.sh
 ```
 
-Requirements: `go >= 1.22`, `g++ >= 11` (`-std=c++20`), `python3 >= 3.10` (`pytest` optional).
+Requirements: `go >= 1.26.4` (see `go-sapex/go.mod`), `g++ >= 11` (`-std=c++20`), `python3 >= 3.10` (`pytest` optional).
 
 ---
 
-## 2. Reproducing the `ns-3.49` Tier-2 Evaluation (`4,575` Total Packet-Level Runs)
+## 2. Reproducing the `ns-3.49` Evaluation Suites
 
-All `ns-3.49` runners support environment-variable overrides (`SAPEX_NS3_BIN`, `SAPEX_NS3_LIB`, `SAPEX_OUT_JSON`, `SAPEX_CPU_OUT_JSON`, `SAPEX_ABL_OUT_JSON`) as well as CLI flags (`--bin`, `--lib`, `--workers`, `--out`).
+All `ns-3.49` runners support environment-variable overrides (`SAPEX_V4_BIN`, `SAPEX_NS3_BIN`, `SAPEX_NS3_LIB`) and CLI flags (`--bin` / `--ns3-bin`, `--lib`, `--workers`, `--out`).
 
-### Build `sapex_v3_shootout` inside `ns-3.49`
+### Build `sapex_v4_shootout` inside `ns-3.49`
 
 ```bash
-mkdir -p /path/to/ns-3.49/scratch/sapex_v3
-cp ns3/sapex_v3_core.h ns3/sapex_v3_shootout.cc /path/to/ns-3.49/scratch/sapex_v3/
+mkdir -p /path/to/ns-3.49/scratch/sapex_v4
+cp ns3/sapex_v4_core.h ns3/sapex_v4_shootout.cc /path/to/ns-3.49/scratch/sapex_v4/
 cd /path/to/ns-3.49
 ./ns3 configure --build-profile=optimized --enable-examples=false
-./ns3 build sapex_v3_shootout
+./ns3 build sapex_v4_shootout
 ```
 
-### Run All Three `ns-3.49` Suites
+### Run DEV, Sensitivity, and Strictly Unseen Post-Freeze Held-Out Suites
 
 ```bash
-export SAPEX_NS3_BIN=/path/to/ns-3.49/build/scratch/sapex_v3/ns3.49-sapex_v3_shootout-optimized
+export SAPEX_V4_BIN=/path/to/ns-3.49/build/scratch/sapex_v4/ns3.49-sapex_v4_shootout-optimized
+export SAPEX_NS3_BIN="$SAPEX_V4_BIN"
 export SAPEX_NS3_LIB=/path/to/ns-3.49/build/lib
 
-# (A) Full 2,730-run Tier-2 matrix (T2-1..T2-10, 9 algorithms, n=10-20 seeds/cell)
-python3 experiments/v3_shootout/run_ns3_tier2_shootout.py \
-    --workers 128 --out experiments/v3_shootout/ns3_tier2_shootout_results.json
+# (A) DEV baselines & unbundled single-factor ablations
+python3 experiments/v4_eval/run_dev_ablation_suite.py \
+    --mode dev --seeds 5 --workers 128 --out experiments/v4_eval/dev_ablation_v4.json
 
-# (B) 35-run sequential single-process isolated CPU & RAM benchmark (workers=1)
-python3 experiments/v3_shootout/run_ns3_cpu_isolated.py \
-    --out experiments/v3_shootout/ns3_tier2_cpu_isolated.json
+# (B) +/-25% dimensionless parameter sensitivity sweep on DEV
+python3 experiments/v4_eval/run_dev_ablation_suite.py \
+    --mode sensitivity --seeds 5 --workers 128 --out experiments/v4_eval/dev_sensitivity_v4.json
 
-# (C) 1,810-run LOO mechanism ablations (9x9), +/-25%/+/-50% sensitivity sweeps & Lock-In SNR frontier
-python3 experiments/v3_shootout/run_ns3_ablations_and_sensitivity.py \
-    --workers 128 --seeds 10 --out experiments/v3_shootout/ns3_v32_ablations_sensitivity.json
+# (C) Post-freeze strictly unseen held-out, M=1..100 scale, simultaneous combined impairments,
+#     true 300s lifetime SBD FWER, and T2-1..T2-10 publication suite (reads CLEAN HELDOUT_MANIFEST.json)
+python3 experiments/v4_eval/run_heldout_suite.py \
+    --manifest experiments/HELDOUT_MANIFEST.json \
+    --parts heldout,scale,comb,sbdlife,t2 \
+    --workers 128 --out experiments/v4_eval/heldout_v4.json
 ```
 
 ---
 
-## 3. Reproducing the Live 19-AS Linux 7.0 SCION v0.11 Testbed (`L1–L12`)
+## 3. Reproducing the Live 19-AS Linux/SCION Emulation Testbed (`RECONCILE` & `L1–L12`)
 
-Requires Linux kernel with `ip netns`, `tc` (`netem`, `tbf`, `fq_codel`, `codel`, `dualpi2`), `iperf3`, passwordless `sudo`, and SCION v0.11 binaries (`scion-pki`, `scion-dispatcher`, `scion-border-router`, `scion-control-service`, `sciond`, `scion`) in `BIN_DIR`.
+Requires Linux kernel with `ip netns`, `tc` (`netem`, `tbf`, `fq`, `fq_codel`, `codel`, `dualpi2`), `iperf3`, passwordless `sudo`, and SCION v0.11/v0.12 daemons (`scion-pki`, `scion-dispatcher`, `scion-border-router`, `scion-control-service`, `sciond`, `scion`) in `SAPEX_BIN_DIR`.
 
 ```bash
-# Build unified Go v3.2 SCION binary
-go -C go-sapex build -o /path/to/bin/sapex-ng ./cmd/sapex-ng
+export SAPEX_BIN_DIR=/path/to/bin
+export SAPEX_NS3_BIN=/path/to/ns-3.49/build/scratch/sapex_v4/ns3.49-sapex_v4_shootout-optimized
+export SAPEX_WORKDIR=/tmp/sapex_scion_100p
+export SAPEX_OUT_JSON=experiments/v4_eval/live_testbed_v4.json
+export SAPEX_RECON_DIR=experiments/v4_eval/reconcile
 
-# Provision 19-AS SCION topology (77 daemons across 21 Linux netns, 2,880+ paths)
-python3 testbed/setup_scion_100paths.py up --bin-dir /path/to/bin --workdir /tmp/scion_100p
+# Build production Go v4.0 SCION binary
+go -C go-sapex build -o "$SAPEX_BIN_DIR/sapex-ng" ./cmd/sapex-ng
 
-# Execute full unified single-binary suite (L1-L12)
-python3 testbed/run_v32_testbed_eval.py --fresh --part all \
-    --bin-dir /path/to/bin --setup-py testbed/setup_scion_100paths.py \
-    --workdir /tmp/scion_100p --out experiments/phase4_testbed/testbed_v32_results.json
+# Provision 19-AS SCION topology (77 daemons across Linux namespaces, 2,880+ paths)
+python3 testbed/setup_scion_100paths.py up --bin-dir "$SAPEX_BIN_DIR" --workdir "$SAPEX_WORKDIR"
+
+# (1) Parameter-matched ns-3 vs. Linux emulation reconciliation (7 pairs)
+python3 testbed/run_v4_testbed_eval.py --only RECONCILE --fresh
+
+# (2) Full live 19-AS evaluation (L1-L12)
+python3 testbed/run_v4_testbed_eval.py --part live1
+python3 testbed/run_v4_testbed_eval.py --part live2
 
 # Tear down all SCION daemons and Linux namespaces cleanly
-python3 testbed/setup_scion_100paths.py down --workdir /tmp/scion_100p
+python3 testbed/setup_scion_100paths.py down --workdir "$SAPEX_WORKDIR"
 ```
 
 ---
 
-## 4. Go Microbenchmarks
+## 4. Go Unit & Race Tests
 
 ```bash
 go -C go-sapex test -race -count=1 ./...
-go -C go-sapex test -bench='BenchmarkTick|BenchmarkOnAck' -benchmem ./pkg/v3core
 ```
-
----
-
-## 5. Frozen Manuscript Companion Repository
-
-The IEEE Transactions double-column LaTeX manuscript and plotting pipeline are maintained in the companion repository: [`https://github.com/tjohn327/sapex-paper`](https://github.com/tjohn327/sapex-paper).

@@ -932,9 +932,9 @@ class SapexSenderApp : public Application {
         for (int pid : ctrl->all_candidate_ids) {
             auto& pt = paths[pid];
             pt.rt.pkt_bytes = pkt_bytes;
-            pt.rt.srtt_ms = 100.0;  // Strict causal initial RTT (zero topology oracle!)
-            pt.rt.min_rtt_ms = 100.0;
-            pt.rt.latest_rtt_ms = 100.0;
+            pt.rt.srtt_ms = 40.0;  // Strict causal initial RTT (zero topology oracle; matches Go snet_transport.go!)
+            pt.rt.min_rtt_ms = 40.0;
+            pt.rt.latest_rtt_ms = 40.0;
         }
 
         if (is_interactive_rpc) {
@@ -1271,7 +1271,7 @@ class SapexSenderApp : public Application {
                       ctrl->cfg.cc_engine != CcEngineType::MPQUIC_OLIA) ||
                      ctrl->cfg.sched_algo == SchedAlgo::BlestOnly);
                 if (use_blest_chk && !have_retx && rwnd_pkts > 0 && ctrl->weights.size() >= 2 &&
-                    pt.rt.srtt_ms > min_srtt + 15.0) {
+                    pt.rt.srtt_ms > 1.15 * min_srtt) {
                     double fast_rate_pkts_ms = 0.0;
                     for (const auto& kv2 : ctrl->weights) {
                         if (kv2.first == pid) continue;
@@ -1279,7 +1279,7 @@ class SapexSenderApp : public Application {
                         if (cit2 != ctrl->cc_state.end()) fast_rate_pkts_ms += cit2->second.rate_b_ms / std::max<uint32_t>(pkt_bytes, 1);
                     }
                     double est_fast_pkts = fast_rate_pkts_ms * pt.rt.srtt_ms;
-                    if (est_fast_pkts > 0.85 * static_cast<double>(peer_rwnd_free)) continue;
+                    if (est_fast_pkts > ctrl->cfg.rk.wrx_safety * static_cast<double>(peer_rwnd_free)) continue;
                 }
 
                 // Lim et al. CoNEXT 2017 Earliest Completion First (ECF) baseline
@@ -1567,7 +1567,7 @@ class SapexSenderApp : public Application {
                 peer_rwnd_free = hdr.ack_rwnd_free;
                 pt.consec_ptos = 0;
                 pt.rt.latest_rtt_ms = rtt_ms;
-                pt.rt.min_rtt_ms = std::min(pt.rt.min_rtt_ms, rtt_ms);
+                pt.rt.min_rtt_ms = (pt.rt.total_acked == 0) ? rtt_ms : std::min(pt.rt.min_rtt_ms, rtt_ms);
                 pt.rttvar_ms = (pt.rt.total_acked == 0) ? (0.25 * rtt_ms)
                                                         : (0.75 * pt.rttvar_ms + 0.25 * std::abs(pt.rt.srtt_ms - rtt_ms));
                 pt.rt.srtt_ms = (pt.rt.total_acked == 0) ? rtt_ms : (0.875 * pt.rt.srtt_ms + 0.125 * rtt_ms);
@@ -1656,13 +1656,15 @@ class SapexSenderApp : public Application {
             }
             all_sfs[pid] = pt.rt;  // Include late in-flight ACKs for recently evicted paths (matches Go buildSFsMapLocked)
 
-            auto a0 = std::chrono::steady_clock::now();
-            ctrl->OnAck(pid, now_ms, rtt_ms, rel_owd, ecn_echo, is_shadow ? 64u : pkt_bytes,
-                        pair_bw, static_cast<double>(hdr.tx_ns) / 1e6, is_shadow, is_cbr, is_media,
-                        rwnd_pkts, stats ? stats->pkts_sent : 0, rem, pt.rt, all_sfs, newly_acked_pkts);
-            auto a1 = std::chrono::steady_clock::now();
-            if (stats && !is_shadow && stats->ack_ns.size() < 200000) {
-                stats->ack_ns.push_back(std::chrono::duration<double, std::nano>(a1 - a0).count());
+            if (is_shadow || newly_acked_pkts > 0) {
+                auto a0 = std::chrono::steady_clock::now();
+                ctrl->OnAck(pid, now_ms, rtt_ms, rel_owd, ecn_echo, is_shadow ? 64u : pkt_bytes,
+                            pair_bw, static_cast<double>(hdr.tx_ns) / 1e6, is_shadow, is_cbr, is_media,
+                            rwnd_pkts, stats ? stats->pkts_sent : 0, rem, pt.rt, all_sfs, newly_acked_pkts);
+                auto a1 = std::chrono::steady_clock::now();
+                if (stats && !is_shadow && stats->ack_ns.size() < 200000) {
+                    stats->ack_ns.push_back(std::chrono::duration<double, std::nano>(a1 - a0).count());
+                }
             }
 
             if (!is_cbr) PumpReliable();
@@ -1693,28 +1695,34 @@ inline void ApplyAlgoConfig(const std::string& algo, ControllerConfig& ccfg) {
     } else if (algo == "mp_bbrv3_uncoupled") {
         ccfg.cc_engine = CcEngineType::MP_BBRv3_Uncoupled;
         ccfg.sbd_algo = SbdAlgo::Disabled;
+        ccfg.rk.enable_p2_handover = false;
     } else if (algo == "mpquic_olia") {
         ccfg.cc_engine = CcEngineType::MPQUIC_OLIA;
         ccfg.sbd_algo = SbdAlgo::Disabled;
         ccfg.sched_algo = SchedAlgo::MinRtt;
+        ccfg.rk.enable_p2_handover = false;
     } else if (algo == "mp_balia") {
         ccfg.cc_engine = CcEngineType::MP_BALIA;
         ccfg.sbd_algo = SbdAlgo::Disabled;
         ccfg.sched_algo = SchedAlgo::MinRtt;
+        ccfg.rk.enable_p2_handover = false;
     } else if (algo == "mp_wvegas") {
         ccfg.cc_engine = CcEngineType::MP_WVegas;
         ccfg.sbd_algo = SbdAlgo::Disabled;
         ccfg.sched_algo = SchedAlgo::MinRtt;
+        ccfg.rk.enable_p2_handover = false;
     } else if (algo == "prague_mp") {
         ccfg.cc_engine = CcEngineType::Prague_MP;
         ccfg.l4s_capable = true;
+        ccfg.rk.enable_p2_handover = false;
     } else if (algo == "bbrv3_sp") {
         ccfg.cc_engine = CcEngineType::Draft_BBRv3_SP;
         ccfg.sbd_algo = SbdAlgo::Disabled;
+        ccfg.rk.enable_p2_handover = false;
     } else if (algo == "leocc_sp") {
         ccfg.cc_engine = CcEngineType::LeoCC_SP;
         ccfg.sbd_algo = SbdAlgo::Disabled;
-        ccfg.rk.enable_p2_handover = true;
+        ccfg.rk.enable_p2_handover = false;
     } else if (algo == "rfc8382_sbd") {
         ccfg.sbd_algo = SbdAlgo::Rfc8382;
     } else if (algo == "umcc_sbd") {
@@ -1949,6 +1957,9 @@ void FillBasicSapexMetrics(std::map<std::string, double>& out,
     out["reassembly_p95_ms"] = Percentile(h.stats->reassembly_delays_ms, 95.0);
     out["rx_rwnd_drops"] = static_cast<double>(h.stats->rx_rwnd_drops);
     out["sbd_epochs"] = static_cast<double>(h.ctrl->graph.lockin_epochs_run);
+    out["sbd_passive_evals"] = static_cast<double>(h.ctrl->graph.passive_evals);
+    out["sbd_eligible"] = (h.ctrl->graph.lockin_epochs_run > 0 || h.ctrl->graph.passive_evals > 0 ||
+                           (h.ctrl->cfg.sbd_algo == SbdAlgo::OracleSbd && h.ctrl->working_set.size() >= 2)) ? 1.0 : 0.0;
     out["sbd_active_confirmed"] = static_cast<double>(h.ctrl->graph.lockin_confirmed_pairs);
     out["sbd_passive_confirmed"] = static_cast<double>(h.ctrl->graph.passive_confirmed_pairs);
     out["sbd_confirmed"] = static_cast<double>(h.ctrl->graph.lockin_confirmed_pairs + h.ctrl->graph.passive_confirmed_pairs);
@@ -2765,11 +2776,18 @@ void RunT2_8(const std::string& subcase, const std::string& algo, uint32_t seed,
     double comp_start = SeedUniform(rng, 0.05, 0.40);
     double burst_t0 = SeedUniform(rng, 0.15, 0.50);
 
-    bool unilateral = (subcase.rfind("rttonly_", 0) == 0);
-    ccfg.allow_rx_ts = !unilateral;
-    ccfg.allow_ecn = !unilateral;
-    ccfg.allow_peer_coop = !unilateral;
-    std::string mode = subcase.substr(subcase.find('_') + 1);
+    bool is_tier_case = (subcase.rfind("tier", 0) == 0);
+    std::string mode = "clean";
+    if (!is_tier_case) {
+        bool unilateral = (subcase.rfind("rttonly_", 0) == 0);
+        ccfg.allow_rx_ts = !unilateral;
+        ccfg.allow_ecn = !unilateral;
+        ccfg.allow_peer_coop = !unilateral;
+        mode = subcase.substr(subcase.find('_') + 1);
+    } else {
+        // Respect CLI --rx_ts, --ecn, --coop flags on unified multi-signal tier ladder (CoDel-ECN + reverse ACK storm)!
+        mode = "tier_unified";
+    }
     double sim_s = 14.0, meas_s = 3.0;
     std::map<std::string, double> out;
 
@@ -2793,21 +2811,26 @@ void RunT2_8(const std::string& subcase, const std::string& algo, uint32_t seed,
     auto s = net.CreateNode(), d = net.CreateNode();
     std::vector<ScionPathInfo> sps;
     std::unordered_map<int, MultiHopScionNetwork::PathEndpoints> eps;
-    for (int i = 0; i < 2; ++i) {
+    int np_t8 = (mode == "tier_unified") ? 4 : 2;
+    if (mode == "tier_unified") ccfg.k_max = 2;
+    for (int i = 0; i < np_t8; ++i) {
         auto c1 = net.CreateNode(), c2 = net.CreateNode();
         double fwd_err = (mode == "wire1") ? 0.01 : 0.0;
-        double rev_err = (mode == "revstorm" && i == 0) ? 0.05 : 0.0;
-        double cap = (mode == "i3a") ? 25.0 : 40.0;
+        double rev_err = ((mode == "revstorm" || mode == "tier_unified") && i == 0) ? 0.05 : 0.0;
+        double cap = (mode == "i3a") ? 25.0 : ((mode == "tier_unified") ? ((i < 2) ? 12.0 : 50.0) : 40.0);
+        double owd_i = (mode == "tier_unified") ? ((i < 2) ? (10.0 + i) : (15.0 + i)) : 10.0;
+        std::string qk = (mode == "tier_unified") ? "codel_ecn" : "fifo";
         auto l0 = net.AddLink(s, c1, 500.0, 4.0);
-        auto l1 = net.AddLink(c1, c2, cap, 10.0 + SeedUniform(rng, -0.4, 0.4), "fifo", 150, fwd_err, false, "fifo", 100, rev_err);
+        auto l1 = net.AddLink(c1, c2, cap, owd_i + SeedUniform(rng, -0.4, 0.4), qk, 150, fwd_err, false, "fifo", 100, rev_err);
         auto l2 = net.AddLink(c2, d, 500.0, 4.0);
         eps[i] = net.RegisterScionPath(s, d, i, {s, c1, c2, d}, {l0, l1, l2});
         ScionPathInfo sp; sp.path_id = i; sp.dst_as = 99;
+        sp.static_latency_ms = 2.0 * (8.0 + owd_i);
         sp.dir_edges = {{1, static_cast<uint16_t>(1 + i), static_cast<uint32_t>(20 + i), 1},
                         {static_cast<uint32_t>(20 + i), 2, 99, static_cast<uint16_t>(1 + i)}};
         sps.push_back(sp);
 
-        if (mode == "revstorm" && i == 0) {
+        if ((mode == "revstorm" || mode == "tier_unified") && i == 0) {
             // Heavy reverse-path cross-traffic congesting ACK return on path 0!
             auto xs = net.CreateNode(), xd = net.CreateNode();
             auto xl0 = net.AddLink(xs, c2, 500.0, 1.0);
@@ -3359,10 +3382,11 @@ void RunSbdLifetime(const std::string& subcase, const std::string& algo, uint32_
     MultiHopScionNetwork net;
 
     if (subcase == "healthy_overlap_opaque") {
-        // M2 Critical Test: p0 & p1 share a HEALTHY visible edge (1:1->10:1) AND a CONGESTED opaque intra-AS bottleneck,
-        // while p2 shares ONLY the HEALTHY visible edge (1:1->10:1) and routes around the opaque bottleneck!
-        // Blanket blacklisting penalizes p2; M2 per-edge suspicion + exoneration preserves p2!
-        double sim_s = 18.0, meas_s = 5.0;
+        // M2 Critical Test: p0 & p1 share a HEALTHY visible edge (1:1->10:1) AND a CONGESTED opaque intra-AS bottleneck (30M),
+        // while p2 shares ONLY the HEALTHY visible edge (1:1->10:1) and routes around the opaque bottleneck (45M).
+        // Four disjoint-ingress alternatives p3..p6 (26M, 25M, 24.5M, 24M) share (1:9->40:1) so (1:1->10:1) is not a universal
+        // bridge, {p0, p3, p1, p2} all enter the K=4 working set, (p0,p1) confirm shared SBD, and ablate=edge_exon evicts p2!
+        double sim_s = 22.0, meas_s = 8.0;
         ccfg.k_max = 4;
         auto s = net.CreateNode(), d = net.CreateNode();
         auto va = net.CreateNode(), vb = net.CreateNode();
@@ -3371,26 +3395,33 @@ void RunSbdLifetime(const std::string& subcase, const std::string& algo, uint32_
         auto l_sv = net.AddLink(s, va, 500.0, 2.0);
         auto l_vis = net.AddLink(va, vb, 500.0, 2.0, "fifo", 200);
         auto l_vo = net.AddLink(vb, oa, 500.0, 3.0);
-        auto l_op = net.AddLink(oa, ob, 30.0, 8.0, "fifo", 140);
+        auto l_op = net.AddLink(oa, ob, 60.0, 8.0, "fifo", 180);
         auto l_od = net.AddLink(ob, d, 500.0, 3.0);
         auto l_vc = net.AddLink(vb, ca, 500.0, 4.0);
-        auto l_cl = net.AddLink(ca, cb, 40.0, 10.0, "fifo", 160);
+        auto l_cl = net.AddLink(ca, cb, 50.0, 10.0, "fifo", 180);
         auto l_cd = net.AddLink(cb, d, 500.0, 4.0);
         std::unordered_map<int, MultiHopScionNetwork::PathEndpoints> eps;
         eps[0] = net.RegisterScionPath(s, d, 0, {s, va, vb, oa, ob, d}, {l_sv, l_vis, l_vo, l_op, l_od});
         eps[1] = net.RegisterScionPath(s, d, 1, {s, va, vb, oa, ob, d}, {l_sv, l_vis, l_vo, l_op, l_od});
         eps[2] = net.RegisterScionPath(s, d, 2, {s, va, vb, ca, cb, d}, {l_sv, l_vis, l_vc, l_cl, l_cd});
-        ScionPathInfo p0; p0.path_id = 0; p0.dst_as = 99; p0.dir_edges = {{1, 1, 10, 1}, {10, 2, 20, 1}, {20, 2, 99, 1}};
-        ScionPathInfo p1; p1.path_id = 1; p1.dst_as = 99; p1.dir_edges = {{1, 1, 10, 1}, {10, 3, 20, 2}, {20, 3, 99, 2}};
-        ScionPathInfo p2; p2.path_id = 2; p2.dst_as = 99; p2.dir_edges = {{1, 1, 10, 1}, {10, 4, 30, 1}, {30, 2, 99, 3}};
-        // Add a 4th decoy path p3 that avoids (1:1->10:1) so (1:1->10:1) is NOT a universal bridge!
-        auto da = net.CreateNode(), db = net.CreateNode();
-        auto dl0 = net.AddLink(s, da, 500.0, 12.0);
-        auto dl1 = net.AddLink(da, db, 6.0, 15.0, "fifo", 60);
-        auto dl2 = net.AddLink(db, d, 500.0, 12.0);
-        eps[3] = net.RegisterScionPath(s, d, 3, {s, da, db, d}, {dl0, dl1, dl2});
-        ScionPathInfo p3; p3.path_id = 3; p3.dst_as = 99; p3.dir_edges = {{1, 9, 40, 1}, {40, 2, 99, 9}};
-        auto h = InstallSapexFlow(s, d, ccfg, {p0, p1, p2, p3}, eps, 1, 9000, 9100, t_start, sim_s, meas_s);
+        ScionPathInfo p0; p0.path_id = 0; p0.dst_as = 99; p0.static_latency_ms = 36.0; p0.dir_edges = {{1, 1, 10, 1}, {10, 2, 20, 1}, {20, 2, 99, 1}};
+        ScionPathInfo p1; p1.path_id = 1; p1.dst_as = 99; p1.static_latency_ms = 36.5; p1.dir_edges = {{1, 1, 10, 1}, {10, 3, 20, 2}, {20, 3, 99, 2}};
+        ScionPathInfo p2; p2.path_id = 2; p2.dst_as = 99; p2.static_latency_ms = 40.0; p2.dir_edges = {{1, 1, 10, 1}, {10, 4, 30, 1}, {30, 2, 99, 3}};
+        std::vector<ScionPathInfo> sps = {p0, p1, p2};
+        const double alt_bw[4] = {28.0, 27.0, 26.0, 25.5};
+        const double alt_lat[4] = {52.0, 56.0, 58.0, 60.0};
+        for (int a = 0; a < 4; ++a) {
+            int pid = 3 + a;
+            auto ea = net.CreateNode(), eb = net.CreateNode();
+            auto la0 = net.AddLink(s, ea, 500.0, 8.0 + a);
+            auto la1 = net.AddLink(ea, eb, alt_bw[a], 12.0, "fifo", 120);
+            auto la2 = net.AddLink(eb, d, 500.0, 8.0 + a);
+            eps[pid] = net.RegisterScionPath(s, d, pid, {s, ea, eb, d}, {la0, la1, la2});
+            ScionPathInfo pa; pa.path_id = pid; pa.dst_as = 99; pa.static_latency_ms = alt_lat[a];
+            pa.dir_edges = {{1, 9, 40, 1}, {40, static_cast<uint16_t>(2 + a), 99, static_cast<uint16_t>(7 + a)}};
+            sps.push_back(pa);
+        }
+        auto h = InstallSapexFlow(s, d, ccfg, sps, eps, 1, 9000, 9100, t_start, sim_s, meas_s);
         Simulator::Stop(Seconds(sim_s + 0.5));
         Simulator::Run();
         FillBasicSapexMetrics(out, h, sim_s - meas_s);
@@ -3403,7 +3434,7 @@ void RunSbdLifetime(const std::string& subcase, const std::string& algo, uint32_
     }
 
     bool is_shared = (subcase == "shared_opaque_120s");
-    double sim_s = is_shared ? 60.0 : 120.0;
+    double sim_s = is_shared ? 120.0 : 300.0;
     double meas_s = 5.0;
     if (is_shared) {
         OpaqueBottleneckTopo t;
@@ -3445,7 +3476,7 @@ void RunSbdLifetime(const std::string& subcase, const std::string& algo, uint32_
     Simulator::Run();
     FillBasicSapexMetrics(out, h, sim_s - meas_s);
     out["lifetime_fp"] = ((h.ctrl->graph.lockin_confirmed_pairs + h.ctrl->graph.passive_confirmed_pairs) > 0) ? 1.0 : 0.0;
-    out["eligible_disjoint_opp"] = 1.0;
+    out["eligible_disjoint_opp"] = (h.ctrl->graph.lockin_epochs_run > 0 || h.ctrl->graph.passive_evals > 0) ? 1.0 : 0.0;
     Simulator::Destroy();
     PrintJsonMetrics("S-SBD-LIFE", subcase, algo, seed, out);
 }
@@ -3491,6 +3522,7 @@ void RunHeldoutSuite(const std::string& subcase, const std::string& algo, uint32
         out["share_pct"] = (pg + cg > 0.01) ? (100.0 * pg / (pg + cg)) : 0.0;
         out["util_pct"] = 100.0 * (pg + cg) / rate;
         out["true_rate_mbps"] = rate;
+        out["is_fq_codel"] = (qkind == "fq_codel") ? 1.0 : 0.0;
         Simulator::Destroy();
         PrintJsonMetrics("S-HELDOUT", subcase, algo, seed, out);
         return;
@@ -3687,7 +3719,7 @@ void RunReconcile(const std::string& subcase, const std::string& algo, uint32_t 
         double sapex_dur = is_sf ? 25.5 : ((subcase == "cubic_fifo_45m_iso" || subcase == "cubic_fifo_45m_iso_mss1200" || is_simul) ? 25.0 : 10.0);
         double sapex_end = sapex_start + sapex_dur;
         double comp_end = is_iso ? sapex_end : 14.0;
-        double meas_start = is_sf ? 5.0 : (is_iso ? 2.0 : sapex_start);
+        double meas_start = (is_sf || subcase == "cubic_fifo_45m_iso" || subcase == "cubic_fifo_45m_iso_mss1200") ? 5.0 : (is_iso ? 2.0 : sapex_start);
         auto comp = net.AddTcpFlow(cs, cd, {cs, r1, r2, cd}, {cl0, bl, cl1},
                                    is_bbr ? "TcpBbr" : "TcpCubic", 5001, comp_start, comp_end, meas_start, use_ecn);
         auto h = InstallSapexFlow(s, d, ccfg, {sp}, eps, 1, 9000, 9100, sapex_start, sapex_end, meas_start, 1024);
@@ -3706,7 +3738,7 @@ void RunReconcile(const std::string& subcase, const std::string& algo, uint32_t 
     if (subcase == "mp_2path_shared_20m" || subcase == "mp_2path_shared_20m_iso") {
         // Matches live bridge_lockin_20m (20 Mbps shared access bridge, 12ms+16ms=28ms OWD -> 56ms RTT, 200p FIFO, K=2, 16s).
         // Isolation subcase accounts for real 6-hop SCION+Ethernet wire framing measured by tcpdump (1334B vs ns-3 1290B ->
-        // 19.34 Mbps payload-equivalent link) plus N=144 shared-bridge candidate catalog generating real shadow probes!
+        // 19.34 Mbps payload-equivalent link) plus N=512 (capped from 720) shared-bridge catalog generating real shadow probes!
         bool is_iso = (subcase == "mp_2path_shared_20m_iso");
         ccfg.k_max = 2;
         ccfg.allow_ecn = false;
@@ -3714,13 +3746,13 @@ void RunReconcile(const std::string& subcase, const std::string& algo, uint32_t 
         OpaqueBottleneckTopo t;
         BuildOpaqueBottleneckTopo(t, 2, "src", eff_rate, 28.0, "fifo", 200, 28.0, 0.0, 12.0);
         if (is_iso) {
-            // Expose 142 additional catalog paths sharing the same universal access bridge (matching 19-AS sciond N=144)
-            for (int pid = 2; pid < 144; ++pid) {
+            // Expose 510 additional catalog paths sharing the same universal access bridge (matching 19-AS sciond cap=512)
+            for (int pid = 2; pid < 512; ++pid) {
                 t.eps[pid] = t.eps[pid % 2];
                 ScionPathInfo sp = t.spaths[pid % 2];
                 sp.path_id = pid;
-                sp.dir_edges.push_back({static_cast<uint32_t>(30 + (pid % 12)), static_cast<uint16_t>(1 + (pid % 4)),
-                                        static_cast<uint32_t>(50 + (pid / 12)), static_cast<uint16_t>(1 + ((pid / 4) % 4))});
+                sp.dir_edges.push_back({static_cast<uint32_t>(30 + (pid % 16)), static_cast<uint16_t>(1 + (pid % 4)),
+                                        static_cast<uint32_t>(50 + (pid / 16)), static_cast<uint16_t>(1 + ((pid / 4) % 4))});
                 sp.Finalize();
                 t.spaths.push_back(std::move(sp));
             }

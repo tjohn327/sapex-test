@@ -1,32 +1,32 @@
-# SAPEX-NG v3.2 — Path-Count-Agnostic Adaptive Multipath Path Selection, Traffic Splitting & Congestion Control for SCION
+# SAPEX-NG v4.0 — Path-Count-Agnostic Multipath Selection, Anytime-Valid Causal SBD, and Cluster-Unified Congestion Control for SCION
 
-**SAPEX-NG v3.2** is a general-purpose, zero-config-by-default multipath path-selection, traffic-splitting, shared-bottleneck-detection, and congestion-control engine designed for **SCION path-aware inter-domain networks** spanning **$N = 1$ to $N = 2{,}880+$ paths per destination**.
+**SAPEX-NG v4.0** is an endpoint-only, zero-config-by-default multipath path-selection, shared-bottleneck detection, and cluster-unified congestion-control framework for **SCION path-aware inter-domain networks** spanning **$N = 1$ to $N = 2{,}880+$ candidate paths per destination**.
 
-It ships with **three bit-exact cross-language implementations** verified to `0.000e+00` (C++20 ↔ Go) and `3.966e-12` (C++20 ↔ Python) across 11 multi-thousand-event golden-vector traces:
-1. **Canonical C++20 `ns-3.49` core:** [`ns3/sapex_v3_core.h`](ns3/sapex_v3_core.h) & [`ns3/sapex_v3_shootout.cc`](ns3/sapex_v3_shootout.cc)
-2. **Production Go v3.2 library & real SCION binary:** [`go-sapex/`](go-sapex/) (`pkg/v3core`, `pkg/controller`, `pkg/snetshim`, `pkg/mpquic`, `cmd/sapex-ng`)
-3. **Clean Python 3 reference implementation:** [`sapex_v3_core.py`](sapex_v3_core.py)
+It ships with **two bit-consistent cross-language production cores** verified to `tol <= 1e-6` across 22 multi-regime golden-vector snapshots (`tests/parity/test_v4_parity.py`):
+1. **Canonical C++20 `ns-3.49` core & shootout harness:** [`ns3/sapex_v4_core.h`](ns3/sapex_v4_core.h) & [`ns3/sapex_v4_shootout.cc`](ns3/sapex_v4_shootout.cc)
+2. **Production Go v4.0 library & live SCION binary:** [`go-sapex/`](go-sapex/) (`pkg/v4core`, `pkg/controller`, `pkg/snetshim`, `pkg/mpquic`, `cmd/sapex-ng`)
 
 ---
 
-## Core Architectural Pillars
+## Core 4-Plane Architecture (`Plane A > Plane B > Plane C > Plane D`)
 
-- **Path-Count-Agnostic Scaling ($N = 1 \dots 2{,}880+$):** True $O(1)$ fast path at $N=1$ (`0.12 µs/tick`, `0%` probes, `13.7 KB`), stratified $C_{\max}=512$ candidate capping + unit-normalized **Quality-Scaled Hypergraph Log-Det (DPP)** curation (Theorem 2: $\ge 1-(1-1/(K-1))^{K-1}$ submodular guarantee) + **edge-factorized unit-propagation hidden-gem discovery** ($\le |E|$ probes under structural identifiability, strictly independent of $N$) + lock-free async copy-on-write background curation in Go.
-- **Causal Walsh–Hadamard Lock-In Shared-Bottleneck Detection (SBD):** Detects both visible inter-AS bottlenecks and **opaque intra-AS bottlenecks** (source, transit, or destination AS) without router modifications, with multi-pair Bonferroni FWER control (`+0.15·ln(C(K,2))`), 5-grid asymmetric pre-bottleneck lag alignment, and SCION Visibility Boundary classification (`E_bridge` vs. avoidable `sbl_edges`).
-- **Unified Flagship Transport (`P1+ MP-BBRv3-Q+`) + Clean External-CC Seam (`V3_ExtOliaAdapter`):**
-  - SBD-coupled RFC 6356 + RFC 8312 CUBIC envelope for TCP fairness across $n_c = 1 \dots 4$ subflows.
-  - Scale-free **Starvation-Ratchet** (`ny_hold`) for non-starvation against BBRv1/BBRv3 on deep FIFOs & AQMs (zero false triggers on CUBIC).
-  - Empty-pipe + post-cut **Causal Loss-Elasticity Filter** separating random wireless loss (`3%` i.i.d., Gilbert–Elliott, 802.11ax) from shallow wired drop-tail queues and zero-queue token-bucket ISP policers.
-  - **LeoCC** 1-RTT drain-probe handover reset for $\pm 30\text{--}35\text{ ms}$ LEO satellite shifts.
-  - Two-clause **RFC 9331 L4S DualPI2 / Classic CoDel fallback** validated on real Linux 7.0 `tc qdisc dualpi2` and `codel`.
-- **Five Native Traffic Classes + Zero-Config `Auto` Inference:** `C1 Interactive`, `C2 RealtimeMedia` (SCReAMv2-style cap + PR-SCTP `CumFwdTSN` deadline skipping), `C3 Bulk`, `C4 Scavenger` (LEDBAT++), and `C5 ConstantRate` (exponentiated-gradient splitting + adaptive TV slew bound + RFC 8084 circuit breaker).
-- **Zero-Trust Security & Progressive Enhancement:** `EnableSCMP = false` by default (immune to forged unauthenticated SCMP floods; 0%-SCMP causal failover + proactive `ExpiryDrain`), and 4-tier graceful degradation down to unmodified non-cooperative RFC 9000 peers (RTT-only mode retains `97.8%–100.1%` of full performance).
+- **Plane A — Scheduling & Safety (`P1`):** Scale-free receive-window HoL admission gate ($\tau_b > 1.15\,\tau_a$) with 64-byte verification probes for unverified secondary working-set members, in-order BLEST + Min-RTT scheduling (`ns-3` & Go parity), and RFC 8084 sustained-loss circuit breaking for `C5` constant-rate streams.
+- **Plane B — Zero-Trust Physical Failover & Handover (`P2`):** `EnableSCMP = false` by default (immune to forged unauthenticated SCMP floods), causal sibling-ACK-aware silence failover (`OnPathSilence`), proactive path-expiry draining, and bidirectional drain-confirmed LEO handover baseline resets (`2.5 * srtt_ms` post-drain filtering) strictly preempting Plane C probes.
+- **Plane C — Cluster-Unified Congestion Control (`P3 -> P4 -> P5`):**
+  - **P3 (`MinimalWirelessGuard`):** Fail-closed, finite-lease (`15 s` lease, `17.5 s` hard cap) scale-free empty-pipe causal wireless loss exoneration (`EmptyPipeThreshMs = max(0.25, 2*pkt_ser, 5*sigma_med)`), unconditionally cutting on non-empty standing-queue drops and entering `PROBE_BW_UP` (`1.25x`) on affirmative empty-pipe exoneration.
+  - **P4 (Exact RFC 9438 Cluster CUBIC & RFC 9331 L4S Prague):** Zero empirical $n_c$ exponents ($C_0 = 0.4, \beta_0 = 0.7$ per SBD cluster), single-flow-equivalent cluster merges, and DualPI2 / Classic CoDel ECN fallback.
+  - **P5 (IETF Draft BBRv3 Cluster CC):** Single shared cluster pacer/estimator per SBD bottleneck cluster with `1%` Cruise margin and loss-aware `inflight_hi`/`bw_lo`.
+- **Plane D — Scalable Path Discovery, Peeling & Hybrid SBD:**
+  - $O(1)$ fast path at $N = 1$ (`0%` probe overhead); deterministic $O(N + \sum |E|)$ radix stratification (`<= 512` candidates) at large $N$.
+  - Synchronous fixed-point 2-witness directed-edge **Min-Plus Peeling** over a per-path 12 s TTL observation map.
+  - Single-start tier-pruned SBD/SBL-aware greedy edge-disjoint curation (`CurateWorkingSet`, with `0.85x` same-tier RTT hysteresis; DPP deleted per Occam's razor and retained strictly as the `DppV32` ablation baseline).
+  - **Hybrid Anytime-Valid SBD:** Trend-orthogonal Walsh–Hadamard ($\mathcal{W}_{16}$) Active Lock-In $e$-processes (with shifted self-modulation nuisance projection and exact null $\mathbb{E}_{H_0}[E] \equiv 1.000000$) + disjoint-stride Passive $\mathbb{Z}_{17}$ fallback (`>= 2560 ms` stride) + fail-closed two-sided power-parity exoneration + undirected fractional edge suspicion with concurrent-throughput-gated sibling exoneration.
 
 ---
 
 ## Quick Verification (One Command)
 
-Run Go `-race` tests, the 11-trace C++20 ↔ Go ↔ Python golden-vector parity suite, and frozen dataset integrity checks:
+Run strict C++20 header checks, Go `-race` tests, the 22-snapshot C++20 <-> Go parity suite, automated scientific gate checks (`scripts/scientific_gate_check.py`), and frozen v4.0 dataset integrity checks:
 
 ```bash
 ./scripts/verify_artifact.sh
@@ -38,18 +38,15 @@ Run Go `-race` tests, the 11-trace C++20 ↔ Go ↔ Python golden-vector parity 
 
 | Path | Description |
 | :--- | :--- |
-| [`ns3/sapex_v3_core.h`](ns3/sapex_v3_core.h) | Canonical C++20 SAPEX-NG v3.2 core |
-| [`ns3/sapex_v3_shootout.cc`](ns3/sapex_v3_shootout.cc) | High-fidelity `ns-3.49` Tier-2 & LOO/Sensitivity/SNR evaluation harness |
-| [`go-sapex/`](go-sapex/) | Production Go v3.2 library, `snet`/`sciond` transport, `quic-go` v0.60 migration & CLI |
-| [`sapex_v3_core.py`](sapex_v3_core.py) | Reference Python v3.2 implementation (parity-locked to C++20 & Go) |
-| [`tests/parity/test_cross_lang_parity.py`](tests/parity/test_cross_lang_parity.py) | 11-trace C++20 ↔ Go ↔ Python golden-vector parity suite |
-| [`experiments/v3_shootout/`](experiments/v3_shootout/) | Frozen `ns-3.49` runners & JSON archives (`2,730` Tier-2 + `35` CPU + `1,810` ablation/sensitivity/SNR) |
-| [`testbed/`](testbed/) | 19-AS live Linux 7.0 SCION v0.11 testbed provisioner (`77` daemons, `2,880` paths) & `L1–L12` runner |
-| [`experiments/phase4_testbed/`](experiments/phase4_testbed/) | Unified single-binary live Linux 7.0 SCION dataset (`testbed_v32_results.json`) |
-| [`docs/THEORY_AND_PROOFS.md`](docs/THEORY_AND_PROOFS.md) | Formal proofs of Theorems 1–4 quantitatively validated against frozen data |
-| [`docs/PHASE1_RESEARCH_AND_DESIGN.md`](docs/PHASE1_RESEARCH_AND_DESIGN.md) | Phase 1 literature review, design architecture, and Gold Evaluation Matrix |
-| [`docs/PHASE2_SHOOTOUT_REPORT.md`](docs/PHASE2_SHOOTOUT_REPORT.md) | Phase 2 frozen `2,730`-run `ns-3.49` shootout + `1,810`-run ablations/sensitivity/SNR |
-| [`docs/PHASE3_IMPLEMENTATION_REPORT.md`](docs/PHASE3_IMPLEMENTATION_REPORT.md) | Phase 3 Go/Python/C++ parity, `-race` verification & Go benchmarks |
-| [`docs/PHASE4_TESTBED_REPORT.md`](docs/PHASE4_TESTBED_REPORT.md) | Phase 4 live 19-AS Linux 7.0 SCION v0.11 testbed report (`L1–L12`) |
+| [`ns3/sapex_v4_core.h`](ns3/sapex_v4_core.h) | Canonical C++20 SAPEX-NG v4.0 4-plane core |
+| [`ns3/sapex_v4_shootout.cc`](ns3/sapex_v4_shootout.cc) | Packet-level `ns-3.49` DEV, Held-Out, Scale (`M=1..100`), Combined-Impairment, Lifetime SBD & Reconciliation harness |
+| [`go-sapex/`](go-sapex/) | Production Go v4.0 library (`pkg/v4core`), `snet`/`sciond` transport, `quic-go` migration & `cmd/sapex-ng` |
+| [`tests/parity/test_v4_parity.py`](tests/parity/test_v4_parity.py) | 22-snapshot C++20 <-> Go bit-consistent parity suite (`tol <= 1e-6`) |
+| [`scripts/scientific_gate_check.py`](scripts/scientific_gate_check.py) | Automated ledger, cryptographic freeze manifest, core-guard & sim-to-live reconciliation checker |
+| [`docs/THEORY_ASSUMPTION_LEDGER.md`](docs/THEORY_ASSUMPTION_LEDGER.md) | Formal adversarial falsification log & 1-to-1 theory-to-code assumption ledger |
+| [`experiments/HELDOUT_MANIFEST.json`](experiments/HELDOUT_MANIFEST.json) | Cryptographic pre-freeze manifest (`git_commit`, `heldout_seed`, SHA-256 hashes of frozen cores & harnesses) |
+| [`experiments/SIM_LIVE_RECONCILIATION.json`](experiments/SIM_LIVE_RECONCILIATION.json) | Parameter-matched `ns-3.49` vs. live 19-AS Linux/SCION reconciliation manifest (`<= 10%` across all 7 pairs) |
+| [`experiments/v4_eval/`](experiments/v4_eval/) | Frozen DEV ablation/sensitivity, strictly unseen post-freeze held-out, live testbed, and raw reconciliation JSON archives |
+| [`testbed/`](testbed/) | 19-AS live Linux/SCION testbed provisioner (`setup_scion_100paths.py`) & `RECONCILE` / `L1–L12` runner (`run_v4_testbed_eval.py`) |
 
-See [`README_REPRODUCE.md`](README_REPRODUCE.md) for full artifact reproduction instructions and [`go-sapex/README.md`](go-sapex/README.md) for Go library usage.
+See [`README_REPRODUCE.md`](README_REPRODUCE.md) for complete build and artifact reproduction instructions.

@@ -21,13 +21,17 @@ import subprocess
 import sys
 import time
 
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 DEFAULT_BIN = os.environ.get(
     "SAPEX_V4_BIN",
-    "/home/tony/sapex-scratch/ns3/ns-3.49/build/scratch/sapex_v4/ns3.49-sapex_v4_shootout-optimized",
+    os.environ.get(
+        "SAPEX_NS3_BIN",
+        os.path.join(REPO_ROOT, "ns3", "build", "scratch", "sapex_v4", "ns3.49-sapex_v4_shootout-optimized"),
+    ),
 )
 DEFAULT_LIB = os.environ.get(
     "SAPEX_NS3_LIB",
-    "/home/tony/sapex-scratch/ns3/ns-3.49/build/lib",
+    os.path.join(REPO_ROOT, "ns3", "build", "lib"),
 )
 
 
@@ -38,6 +42,26 @@ def build_jobs(mode: str, n_seeds: int):
         for algo in algos:
             for s in range(1, seeds + 1):
                 jobs.append((scenario, subcase, algo, s, list(extra or []), tag))
+
+    if mode == "fast-smoke":
+        # ~10-second canary suite: all 7 RECONCILE subcases + key DEV failure-mode sentinels!
+        for sc in ["n1_clean_45m", "n1_wire3_45m", "n1_policer_25m", "cubic_fifo_45m_iso",
+                   "cubic_fqcodel_45m", "bbr_fifo_45m_iso", "mp_2path_shared_20m_iso"]:
+            add("RECONCILE", sc, ["sapex_v4"], max(1, min(n_seeds, 3)))
+        add("T2-2", "deep_fifo", ["sapex_v4"], max(1, min(n_seeds, 3)))
+        add("T2-2", "l4s_codel", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-3", "vs_bbr_codel", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-3", "vs_bbr3_fifo", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-4", "iid_3pct", ["sapex_v4"], max(1, min(n_seeds, 3)))
+        add("T2-4", "leo_handover", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-5", "tp_transit", ["sapex_v4"], max(1, min(n_seeds, 3)))
+        add("T2-5", "fp_i3a_sync", ["sapex_v4"], max(1, min(n_seeds, 3)))
+        add("T2-6", "n500_gem", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-7", "c2_vs_cubic", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-7", "mixed_c1_c3_c4", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-10", "wrx_128_skew10", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("S-SCALE", "m10_cubic", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        return jobs
 
     if mode == "smoke":
         # 1-seed diagnostic sweep across every core regime
@@ -89,6 +113,7 @@ def build_jobs(mode: str, n_seeds: int):
             ("T2-6", "n500_gem", "peeling"),
             ("T2-5", "tp_transit", "active_sbd"),
             ("T2-5", "fp_i3a_sync", "active_sbd"),
+            ("S-SBD-LIFE", "disjoint_sync_burst_300s", "active_sbd"),
             ("S-SCALE", "m10_cubic", "passive_sbd"),
             ("S-SCALE", "m10_cubic", "null_power"),
             ("S-SBD-LIFE", "healthy_overlap_opaque", "edge_exon"),
@@ -126,7 +151,9 @@ def build_jobs(mode: str, n_seeds: int):
             ("T2-5", "tp_transit"),
             ("T2-5", "fp_i3a_sync"),
             ("T2-6", "n500_gem"),
+            ("T2-7", "c5_cb55"),
             ("T2-10", "wrx_128_skew10"),
+            ("T2-10", "wrx_256_skew10"),
             ("S-SCALE", "m10_cubic"),
         ]
         for sc, sub in probe_cases:
@@ -186,7 +213,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=DEFAULT_BIN)
     ap.add_argument("--lib", default=DEFAULT_LIB)
-    ap.add_argument("--mode", choices=["smoke", "dev", "sensitivity"], default="smoke")
+    ap.add_argument("--mode", choices=["fast-smoke", "smoke", "dev", "sensitivity"], default="smoke")
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--workers", type=int, default=160)
     ap.add_argument("--out", default="dev_v4_results.json")
@@ -219,6 +246,8 @@ def main():
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
     print(f"[DONE] Saved {args.out} ({len(records)}/{len(jobs)} ok, {len(errors)} errors, {time.time() - t0:.1f}s)", flush=True)
+    if errors:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

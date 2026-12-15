@@ -36,6 +36,16 @@ func mapEngine(code int) v4core.CcEngineType {
 		return v4core.EngineMPQUICOLIA
 	case 3:
 		return v4core.EngineMPBBRv3Uncoupled
+	case 4:
+		return v4core.EngineMPBALIA
+	case 5:
+		return v4core.EngineMPWVegas
+	case 6:
+		return v4core.EnginePragueMP
+	case 7:
+		return v4core.EngineDraftBBRv3SP
+	case 8:
+		return v4core.EngineLeoCCSP
 	default:
 		return v4core.EngineSapexV4Cluster
 	}
@@ -157,6 +167,9 @@ func main() {
 				idx += 9
 			}
 			lastProbes = ctrl.SelectPathWeights(nowMs, isCBR, hasDL, cbrDemand, rwndPkts, pktBytes, sentPkts, remPkts, shadowBytes, sfs)
+			if isCBR {
+				_ = ctrl.GetCbrRateScale(nowMs, true, hasDL)
+			}
 		case "ACK":
 			pid := parseInt(toks[1])
 			nowMs := parseFloat(toks[2])
@@ -251,8 +264,12 @@ func main() {
 				if st.P3Guard.Exonerated {
 					p3Ex = 1
 				}
-				fmt.Fprintf(out, `"%d":[%s,%s,%d,%d,%s]`,
-					k, fmtNum(st.Cwnd), fmtNum(st.RateBMs), l4sFb, p3Ex, fmtNum(ctrl.GetPacingModFactor(k, nowMs)))
+				shiftMs := -1.0
+				if ps, ok := ctrl.Graph.PathStats[k]; ok && ps.ShiftDetectedMs > 0.0 {
+					shiftMs = ps.ShiftDetectedMs
+				}
+				fmt.Fprintf(out, `"%d":[%s,%s,%d,%d,%s,%s]`,
+					k, fmtNum(st.Cwnd), fmtNum(st.RateBMs), l4sFb, p3Ex, fmtNum(ctrl.GetPacingModFactor(k, nowMs)), fmtNum(shiftMs))
 			}
 			out.WriteString(`},"probes":[`)
 			for i, pr := range lastProbes {
@@ -265,13 +282,40 @@ func main() {
 				}
 				fmt.Fprintf(out, "[%d,%d]", pr.PathID, pp)
 			}
-			fmt.Fprintf(out, `],"sbd":[%d,%d,%d,%d,%d],"silence":%d}`+"\n",
+			mpPasMax := 0.0
+			for _, ps := range ctrl.Graph.PairSBD {
+				if w := ps.MpPas.Wealth(); w > mpPasMax {
+					mpPasMax = w
+				}
+			}
+			bwUpperCnt := 0
+			for _, eb := range ctrl.Graph.EdgeBeliefs {
+				if !math.IsInf(eb.BWUpper, 0) && !math.IsNaN(eb.BWUpper) {
+					bwUpperCnt++
+				}
+			}
+			fmt.Fprintf(out, `],"sbd":[%d,%d,%d,%d,%d,%d],"mp_pas_max":%s,"bw_upper_cnt":%d,"cbr_scale":%s,"strat_n":%d,"strat_head":[`,
 				ctrl.Graph.LockInEpochsRun,
 				ctrl.Graph.LockInConfirmedPairs,
 				ctrl.Graph.PassiveConfirmedPairs,
 				ctrl.Graph.ExoneratedDisjointPairs,
 				ctrl.Graph.SBDSBLAvoidances,
-				lastSilence)
+				ctrl.Graph.PassiveEvals,
+				fmtNum(mpPasMax),
+				bwUpperCnt,
+				fmtNum(ctrl.CBScale),
+				len(ctrl.StratifiedIDs))
+			shN := len(ctrl.StratifiedIDs)
+			if shN > 16 {
+				shN = 16
+			}
+			for i := 0; i < shN; i++ {
+				if i > 0 {
+					out.WriteByte(',')
+				}
+				fmt.Fprintf(out, "%d", ctrl.StratifiedIDs[i])
+			}
+			fmt.Fprintf(out, `],"silence":%d}`+"\n", lastSilence)
 		}
 	}
 }
