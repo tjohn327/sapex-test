@@ -55,7 +55,8 @@ enum SapexPktFlags : uint16_t {
     FLAG_PAIR1 = 1u << 3,
     FLAG_PAIR2 = 1u << 4,
     FLAG_FWD_TSN = 1u << 5,
-    FLAG_SCMP_SPOOF = 1u << 6
+    FLAG_SCMP_SPOOF = 1u << 6,
+    FLAG_PAIR_PAD = 1u << 7
 };
 
 class SapexPacketHeader : public Header {
@@ -595,9 +596,11 @@ class SapexReceiverApp : public Application {
     uint64_t rx_clock_offset_ns = 150000000000000ULL;
     struct Pair1Info {
         uint32_t probe_id = 0;
-        uint64_t rx_ns = 0;
+        uint64_t first_ns = 0;
+        uint64_t last_ns = 0;
+        std::vector<double> gaps;
     };
-    std::unordered_map<int, Pair1Info> pair1_rx;  // path_id -> {probe_id, arrival ns}
+    std::unordered_map<int, Pair1Info> pair1_rx;  // path_id -> Pathrate 4-packet train tracker
     struct PerPathAckTracker {
         uint32_t largest_rx_pseq = 0;
         uint64_t rx_mask = 0;  // RFC 9000 backward ACK bitmap: bit k (0..63) == 1 iff (largest_rx_pseq - 1 - k) received
@@ -684,18 +687,36 @@ class SapexReceiverApp : public Application {
                 AdvanceFwdTsn(hdr.rx_ns, now_ms);
             }
 
-            // Packet-pair dispersion measurement with probe-ID matching & consume-on-use (zero stale poisoning!)
+            // Symmetric 4-packet Pathrate dispersion train (max(mean_gap, median_gap) across 3 gaps, matching Go!)
             uint32_t disp_ns = 0;
             if (hdr.flags & FLAG_PAIR1) {
-                pair1_rx[hdr.path_id] = {hdr.path_seq, now_ns};
+                pair1_rx[hdr.path_id] = {hdr.path_seq, now_ns, now_ns, {}};
                 continue;  // Echo dispersion on PAIR2!
+            }
+            if (hdr.flags & FLAG_PAIR_PAD) {
+                auto it = pair1_rx.find(hdr.path_id);
+                if (it != pair1_rx.end() && hdr.path_seq == it->second.probe_id && now_ns > it->second.last_ns) {
+                    it->second.gaps.push_back(static_cast<double>(now_ns - it->second.last_ns));
+                    it->second.last_ns = now_ns;
+                }
+                continue;
             }
             if (hdr.flags & FLAG_PAIR2) {
                 auto it = pair1_rx.find(hdr.path_id);
                 if (it != pair1_rx.end()) {
-                    if (hdr.path_seq == it->second.probe_id && now_ns > it->second.rx_ns) {
-                        uint64_t d = now_ns - it->second.rx_ns;
-                        disp_ns = static_cast<uint32_t>(std::min<uint64_t>(d, 0xFFFFFFFFULL));
+                    if (hdr.path_seq == it->second.probe_id && now_ns > it->second.first_ns) {
+                        if (now_ns > it->second.last_ns) {
+                            it->second.gaps.push_back(static_cast<double>(now_ns - it->second.last_ns));
+                        }
+                        size_t n_gaps = std::max<size_t>(1, it->second.gaps.size());
+                        double eff = static_cast<double>(now_ns - it->second.first_ns) / static_cast<double>(n_gaps);
+                        if (it->second.gaps.size() >= 3) {
+                            std::sort(it->second.gaps.begin(), it->second.gaps.end());
+                            eff = std::max(eff, it->second.gaps[it->second.gaps.size() / 2]);
+                        } else if (it->second.gaps.size() == 2) {
+                            eff = std::max(eff, 0.75 * std::max(it->second.gaps[0], it->second.gaps[1]));
+                        }
+                        disp_ns = static_cast<uint32_t>(std::min<double>(eff, 4.29e9));
                     }
                     pair1_rx.erase(it);
                 }
@@ -1047,13 +1068,14 @@ class SapexSenderApp : public Application {
         uint64_t now_ns = Simulator::Now().GetNanoSeconds();
         if (po.packet_pair) {
             uint32_t pid_nonce = next_probe_id++;
-            for (int k = 0; k < 2; ++k) {
+            for (int k = 0; k < 4; ++k) {
                 SapexPacketHeader hdr;
                 hdr.flow_id = flow_id;
                 hdr.path_id = static_cast<int16_t>(po.path_id);
                 hdr.reply_path_id = static_cast<int16_t>(po.path_id);
-                hdr.flags = static_cast<uint16_t>(FLAG_PROBE | (k == 0 ? FLAG_PAIR1 : FLAG_PAIR2));
-                hdr.path_seq = pid_nonce;  // Nonce links exact PAIR1 & PAIR2 (zero stale poisoning!)
+                uint16_t pflag = (k == 0) ? FLAG_PAIR1 : ((k == 3) ? FLAG_PAIR2 : FLAG_PAIR_PAD);
+                hdr.flags = static_cast<uint16_t>(FLAG_PROBE | pflag);
+                hdr.path_seq = pid_nonce;  // Nonce links exact 4-packet Pathrate train (zero stale poisoning!)
                 hdr.tx_ns = now_ns;
                 uint32_t pay = (po.pair_size > hdr.GetSerializedSize()) ? (po.pair_size - hdr.GetSerializedSize()) : 12;
                 Ptr<Packet> p = Create<Packet>(pay);
@@ -1274,7 +1296,7 @@ class SapexSenderApp : public Application {
                     pt.rt.srtt_ms > 1.15 * min_srtt) {
                     double fast_rate_pkts_ms = 0.0;
                     for (const auto& kv2 : ctrl->weights) {
-                        if (kv2.first == pid) continue;
+                        if (kv2.first == pid || paths[kv2.first].rt.srtt_ms >= pt.rt.srtt_ms) continue;
                         auto cit2 = ctrl->cc_state.find(kv2.first);
                         if (cit2 != ctrl->cc_state.end()) fast_rate_pkts_ms += cit2->second.rate_b_ms / std::max<uint32_t>(pkt_bytes, 1);
                     }
@@ -1555,8 +1577,8 @@ class SapexSenderApp : public Application {
             bool ecn_echo = ctrl->cfg.allow_ecn && hdr.GetEcnEcho();
             double pair_bw = -1.0;
             if ((hdr.flags & FLAG_PAIR2) && ctrl->cfg.allow_peer_coop && hdr.pair_disp_ns > 1000u) {
-                // pair_size = 512 bytes -> Mbps = (512 * 8) / (disp_ns / 1000)
-                pair_bw = (512.0 * 8.0 * 1000.0) / static_cast<double>(hdr.pair_disp_ns);
+                // Exact wire bytes for 1024B UDP payload + 28B IP/UDP + 2B PPP = 1054B
+                pair_bw = (1054.0 * 8.0 * 1000.0) / static_cast<double>(hdr.pair_disp_ns);
             }
 
             bool is_shadow = (hdr.flags & FLAG_PROBE) != 0;
@@ -2191,9 +2213,9 @@ void RunT2_3(const std::string& subcase, const std::string& algo, uint32_t seed,
         auto bs = t.net.CreateNode(), bd = t.net.CreateNode();
         auto bl0 = t.net.AddLink(bs, t.bottleneck_link.u, 500.0, 7.5);
         auto bl1 = t.net.AddLink(t.bottleneck_link.v, bd, 500.0, 7.5);
-        comp_tcp2 = t.net.AddTcpFlow(bs, bd, {bs, t.bottleneck_link.u, t.bottleneck_link.v, bd}, {bl0, t.bottleneck_link, bl1}, "TcpBbr", 5002, comp2_start, sim_s, meas_s, use_ecn);
+        comp_tcp2 = t.net.AddTcpFlow(bs, bd, {bs, t.bottleneck_link.u, t.bottleneck_link.v, bd}, {bl0, t.bottleneck_link, bl1}, "TcpBbr", 5002, comp2_start, sim_s, meas_s, false);
     } else {
-        comp_tcp1 = t.net.AddTcpFlow(t.comp_src, t.comp_dst, t.comp_nodes, t.comp_links, "TcpBbr", 5001, comp1_start, sim_s, meas_s, use_ecn);
+        comp_tcp1 = t.net.AddTcpFlow(t.comp_src, t.comp_dst, t.comp_nodes, t.comp_links, "TcpBbr", 5001, comp1_start, sim_s, meas_s, false);
     }
 
     auto h = InstallSapexFlow(t.sapex_src, t.sapex_dst, ccfg, t.spaths, t.eps, 1, 9000, 9100, sapex_start, sim_s, meas_s);
@@ -3155,7 +3177,9 @@ void RunScaleSuite(const std::string& subcase, const std::string& algo, uint32_t
     Simulator::Run();
     double s_tot = 0.0, c_tot = 0.0;
     int sbd_act = 0, sbd_pas = 0, sbd_ex = 0;
-    std::vector<double> all_rates;
+    uint64_t sum_data_b = 0, sum_shadow_b = 0;
+    std::vector<double> all_rates, all_tick_us, all_ack_ns;
+    double sum_mem_kb = 0.0;
     for (const auto& h : sapex_flows) {
         double g = (static_cast<double>(h.stats->unique_bytes_meas) * 8.0) / ((sim_s - meas_s) * 1e6);
         s_tot += g;
@@ -3163,6 +3187,15 @@ void RunScaleSuite(const std::string& subcase, const std::string& algo, uint32_t
         sbd_act += h.ctrl->graph.lockin_confirmed_pairs;
         sbd_pas += h.ctrl->graph.passive_confirmed_pairs;
         sbd_ex += h.ctrl->graph.exonerated_disjoint_pairs;
+        sum_data_b += h.stats->data_bytes_tx;
+        sum_shadow_b += h.stats->shadow_bytes_tx;
+        sum_mem_kb += static_cast<double>(h.ctrl->EstimateMemoryBytes()) / 1024.0;
+        for (double tu : h.stats->tick_us) {
+            if (all_tick_us.size() < 20000) all_tick_us.push_back(tu);
+        }
+        for (double an : h.stats->ack_ns) {
+            if (all_ack_ns.size() < 50000) all_ack_ns.push_back(an);
+        }
     }
     for (const auto& tf : tcp_flows) {
         double g = tf->GetGoodputMbps();
@@ -3181,6 +3214,12 @@ void RunScaleSuite(const std::string& subcase, const std::string& algo, uint32_t
     out["sbd_active_hits"] = static_cast<double>(sbd_act);
     out["sbd_passive_hits"] = static_cast<double>(sbd_pas);
     out["sbd_false_exons"] = static_cast<double>(sbd_ex);
+    out["probe_pct"] = (sum_data_b > 0) ? (100.0 * static_cast<double>(sum_shadow_b) / sum_data_b) : 0.0;
+    out["tick_us_mean"] = all_tick_us.empty() ? 0.0 : (std::accumulate(all_tick_us.begin(), all_tick_us.end(), 0.0) / all_tick_us.size());
+    out["tick_us_p95"] = Percentile(all_tick_us, 95.0);
+    out["ack_ns_mean"] = all_ack_ns.empty() ? 0.0 : (std::accumulate(all_ack_ns.begin(), all_ack_ns.end(), 0.0) / all_ack_ns.size());
+    out["ack_ns_p95"] = Percentile(all_ack_ns, 95.0);
+    out["mem_kb"] = sapex_flows.empty() ? 0.0 : (sum_mem_kb / static_cast<double>(sapex_flows.size()));
     Simulator::Destroy();
     PrintJsonMetrics("S-SCALE", subcase, algo, seed, out);
 }
@@ -3360,7 +3399,7 @@ void RunCombinedImpairments(const std::string& subcase, const std::string& algo,
     auto bs = t.net.CreateNode(), bd = t.net.CreateNode();
     auto bl0 = t.net.AddLink(bs, t.bottleneck_link.u, 500.0, 7.5);
     auto bl1 = t.net.AddLink(t.bottleneck_link.v, bd, 500.0, 7.5);
-    auto comp_b = t.net.AddTcpFlow(bs, bd, {bs, t.bottleneck_link.u, t.bottleneck_link.v, bd}, {bl0, t.bottleneck_link, bl1}, "TcpBbr", 5002, 0.2, sim_s, meas_s, true);
+    auto comp_b = t.net.AddTcpFlow(bs, bd, {bs, t.bottleneck_link.u, t.bottleneck_link.v, bd}, {bl0, t.bottleneck_link, bl1}, "TcpBbr", 5002, 0.2, sim_s, meas_s, false);
     auto h = InstallSapexFlow(t.sapex_src, t.sapex_dst, ccfg, t.spaths, t.eps, 1, 9000, 9100, t_start, sim_s, meas_s);
     Simulator::Stop(Seconds(sim_s + 0.5));
     Simulator::Run();
@@ -3427,14 +3466,15 @@ void RunSbdLifetime(const std::string& subcase, const std::string& algo, uint32_
         FillBasicSapexMetrics(out, h, sim_s - meas_s);
         uint64_t tot_m = std::max<uint64_t>(1, h.stats->unique_bytes_meas);
         out["p2_clean_share_pct"] = 100.0 * static_cast<double>(h.stats->bytes_by_path_meas[2]) / tot_m;
-        out["healthy_vis_suspicion"] = h.ctrl->graph.EdgeSuspicionNow(UndirectedEdge({1, 1, 10, 1}), sim_s * 1000.0);
+        out["healthy_vis_suspicion"] = h.ctrl->graph.EdgeSuspicionNow({1, 1, 10, 1}, sim_s * 1000.0);
         Simulator::Destroy();
         PrintJsonMetrics("S-SBD-LIFE", subcase, algo, seed, out);
         return;
     }
 
     bool is_shared = (subcase == "shared_opaque_120s");
-    double sim_s = is_shared ? 120.0 : 300.0;
+    bool is_300ep = (subcase == "disjoint_sync_burst_300ep");
+    double sim_s = is_shared ? 120.0 : (is_300ep ? 900.0 : 300.0);
     double meas_s = 5.0;
     if (is_shared) {
         OpaqueBottleneckTopo t;
@@ -3464,7 +3504,7 @@ void RunSbdLifetime(const std::string& subcase, const std::string& algo, uint32_
         sp.dir_edges = {{1, static_cast<uint16_t>(1 + i), static_cast<uint32_t>(20 + i), 1},
                         {static_cast<uint32_t>(20 + i), 2, 99, static_cast<uint16_t>(1 + i)}};
         sps.push_back(sp);
-        if (subcase == "disjoint_sync_burst_300s") {
+        if (subcase == "disjoint_sync_burst_300s" || is_300ep) {
             auto xs = net.CreateNode(), xd = net.CreateNode();
             auto xl0 = net.AddLink(xs, c1, 500.0, 1.0);
             auto xl1 = net.AddLink(c2, xd, 500.0, 1.0);
@@ -3472,9 +3512,21 @@ void RunSbdLifetime(const std::string& subcase, const std::string& algo, uint32_
         }
     }
     auto h = InstallSapexFlow(s, d, ccfg, sps, eps, 1, 9000, 9100, t_start, sim_s, meas_s);
+    if (is_300ep) {
+        for (double tc = 15.0; tc < sim_s; tc += 5.0) {
+            Simulator::Schedule(Seconds(tc), [h]() {
+                if (h.ctrl->graph.lockin_epochs_run >= 300 ||
+                    (!h.ctrl->cfg.rk.enable_active_sbd && h.ctrl->graph.passive_evals >= 300)) {
+                    Simulator::Stop();
+                }
+            });
+        }
+    }
     Simulator::Stop(Seconds(sim_s + 0.5));
     Simulator::Run();
-    FillBasicSapexMetrics(out, h, sim_s - meas_s);
+    double actual_s = std::min(sim_s, Simulator::Now().GetSeconds());
+    FillBasicSapexMetrics(out, h, std::max(1.0, actual_s - meas_s));
+    out["actual_sim_s"] = actual_s;
     out["lifetime_fp"] = ((h.ctrl->graph.lockin_confirmed_pairs + h.ctrl->graph.passive_confirmed_pairs) > 0) ? 1.0 : 0.0;
     out["eligible_disjoint_opp"] = (h.ctrl->graph.lockin_epochs_run > 0 || h.ctrl->graph.passive_evals > 0) ? 1.0 : 0.0;
     Simulator::Destroy();
@@ -3507,7 +3559,7 @@ void RunHeldoutSuite(const std::string& subcase, const std::string& algo, uint32
         BuildOpaqueBottleneckTopo(t, np, loc, rate, base_owd, qkind, qp, comp_owd, asym_pre);
         bool vs_bbr = (rng() % 2 == 1);
         auto comp = t.net.AddTcpFlow(t.comp_src, t.comp_dst, t.comp_nodes, t.comp_links, vs_bbr ? "TcpBbr" : "TcpCubic",
-                                     5001, SeedUniform(rng, 0.05, 0.5), sim_s, meas_s, use_ecn);
+                                     5001, SeedUniform(rng, 0.05, 0.5), sim_s, meas_s, vs_bbr ? false : use_ecn);
         auto h = InstallSapexFlow(t.sapex_src, t.sapex_dst, ccfg, t.spaths, t.eps, 1, 9000, 9100, SeedUniform(rng, 0.05, 0.5), sim_s, meas_s);
         if (ccfg.sbd_algo == SbdAlgo::OracleSbd) {
             for (int i = 0; i < np; ++i)
@@ -3689,8 +3741,8 @@ void RunReconcile(const std::string& subcase, const std::string& algo, uint32_t 
                        subcase == "cubic_fifo_45m_iso_mss1200" || is_simul || is_sf);
         uint32_t tcp_mss = (subcase == "cubic_fifo_45m_mss1200" || subcase == "cubic_fifo_45m_iso_mss1200") ? 1200u : 1448u;
         Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(tcp_mss));
-        if (is_iso) {
-            // Match Linux GRO-off per-segment quickack (ns-3 default DelAckCount=2 throttles TcpBbr & skews TcpCubic)
+        if (is_iso && is_bbr) {
+            // BBR isolation only; CUBIC uses standard RFC 5681 DelAckCount=2 matching real Linux ss -ti (6788 data / 3878 ACKs)
             Config::SetDefault("ns3::TcpSocket::DelAckCount", UintegerValue(1));
         }
         std::string qkind = is_fq ? "fq_codel" : "fifo";
@@ -3713,11 +3765,13 @@ void RunReconcile(const std::string& subcase, const std::string& algo, uint32_t 
         eps[0] = net.RegisterScionPath(s, d, 0, {s, r1, r2, d}, {l0, bl, l1});
         ScionPathInfo sp; sp.path_id = 0; sp.dst_as = 112; sp.dir_edges = {{102, 1, 112, 1}};
 
-        // Align first data packet: TCP completes 1-RTT (30ms) 3-way handshake before sending data!
+        // Align exact steady-state overlap windows symmetrically with Linux run_v4_testbed_eval.py:
+        //   cubic_fifo_45m_iso: [5.0, 26.0]s (21s) | bbr_fifo_45m_iso: [2.0, 11.0]s (9s)
         double comp_start = is_sf ? (0.45 + SeedUniform(rng, -0.02, 0.02)) : (is_simul ? 0.02 : 0.01);
         double sapex_start = is_sf ? 0.05 : (is_simul ? (0.05 + SeedUniform(rng, -0.01, 0.01)) : (1.5 + SeedUniform(rng, -0.05, 0.05)));
-        double sapex_dur = is_sf ? 25.5 : ((subcase == "cubic_fifo_45m_iso" || subcase == "cubic_fifo_45m_iso_mss1200" || is_simul) ? 25.0 : 10.0);
-        double sapex_end = sapex_start + sapex_dur;
+        double sapex_end = is_sf ? 26.0
+                           : ((subcase == "cubic_fifo_45m_iso" || subcase == "cubic_fifo_45m_iso_mss1200" || is_simul) ? 26.0
+                              : (subcase == "bbr_fifo_45m_iso" ? 11.0 : (sapex_start + 10.0)));
         double comp_end = is_iso ? sapex_end : 14.0;
         double meas_start = (is_sf || subcase == "cubic_fifo_45m_iso" || subcase == "cubic_fifo_45m_iso_mss1200") ? 5.0 : (is_iso ? 2.0 : sapex_start);
         auto comp = net.AddTcpFlow(cs, cd, {cs, r1, r2, cd}, {cl0, bl, cl1},
@@ -3788,7 +3842,7 @@ int main(int argc, char* argv[]) {
     std::string ablate = "none";
     double sbd_alpha = 0.01;
     double lockin_eps = 0.16;
-    double p4_deep_q = 0.75;
+    double p4_deep_q = 1.00;
     double wrx_safety = 0.80;
     double t_curate = 1500.0;
     double b_slew = 0.22;
@@ -3805,26 +3859,26 @@ int main(int argc, char* argv[]) {
     cmd.AddValue("ecn", "Allow ECN", ecn);
     cmd.AddValue("coop", "Allow peer cooperation", coop);
     cmd.AddValue("l4s", "Enable L4S ECT(1)", l4s);
-    cmd.AddValue("ablate", "Single-factor ablation (none|curation_ablation|peeling|active_sbd|passive_sbd|null_power|edge_exon|cluster_cc|p3_wireless|p2_handover|wrx_gate|l4s_fallback)", ablate);
+    cmd.AddValue("ablate", "Single-factor ablation (none|curation_ablation|peeling|active_sbd|null_power|edge_exon|cluster_cc|p3_wireless|p2_handover|wrx_gate|l4s_fallback)", ablate);
     cmd.AddValue("sbd_alpha", "Sensitivity override for SBD lifetime FWER alpha (default 0.01)", sbd_alpha);
     cmd.AddValue("lockin_eps", "Sensitivity override for Lock-In modulation eps (default 0.16)", lockin_eps);
-    cmd.AddValue("p4_deep_q", "Sensitivity override for P5->P4 deep queue ratio (default 0.75)", p4_deep_q);
+    cmd.AddValue("p4_deep_q", "Sensitivity override for P5->P4 deep queue ratio (default 1.00)", p4_deep_q);
     cmd.AddValue("wrx_safety", "Sensitivity override for W_rx gate safety factor (default 0.80)", wrx_safety);
     cmd.AddValue("t_curate", "Sensitivity override for T_curate_ms (default 1500)", t_curate);
     cmd.AddValue("b_slew", "Sensitivity override for slew bound b_slew (default 0.22)", b_slew);
     cmd.AddValue("snr_rtt_ratio", "T2-SNR competing TCP RTT ratio", snr_rtt_ratio);
     cmd.AddValue("snr_bg_frac", "T2-SNR background UDP cross-traffic fraction", snr_bg_frac);
-    cmd.Parse(argc, argv);
-
-    RngSeedManager::SetSeed(12345);
-    RngSeedManager::SetRun(seed);
-
     Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(1400));
     Config::SetDefault("ns3::TcpSocket::RcvBufSize", UintegerValue(6291456));
     Config::SetDefault("ns3::TcpSocket::SndBufSize", UintegerValue(6291456));
     Config::SetDefault("ns3::TcpSocketBase::Sack", BooleanValue(true));
     Config::SetDefault("ns3::TcpSocketBase::Timestamp", BooleanValue(true));
     Config::SetDefault("ns3::TcpSocketState::EnablePacing", BooleanValue(true));
+
+    cmd.Parse(argc, argv);
+
+    RngSeedManager::SetSeed(12345);
+    RngSeedManager::SetRun(seed);
 
     ControllerConfig ccfg;
     ApplyAlgoConfig(algo, ccfg);
@@ -3843,7 +3897,6 @@ int main(int argc, char* argv[]) {
     if (ablate == "curation_ablation") ccfg.curation_algo = CurationAlgo::NaiveTopK;
     else if (ablate == "peeling") ccfg.rk.enable_peeling = false;
     else if (ablate == "active_sbd") ccfg.rk.enable_active_sbd = false;
-    else if (ablate == "passive_sbd") ccfg.rk.enable_passive_sbd = false;
     else if (ablate == "null_power") ccfg.rk.enable_null_power_coupling = false;
     else if (ablate == "edge_exon") ccfg.rk.enable_edge_exon = false;
     else if (ablate == "cluster_cc") ccfg.rk.enable_cluster_cubic_p4 = false;

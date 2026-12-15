@@ -106,28 +106,34 @@ def build_jobs(mode: str, n_seeds: int):
         for sc in ["comb_wire_rev_leo", "comb_cubic_opaque_m10", "comb_wire_cubic_wrx", "comb_policer_cut_expiry", "comb_l4s_classic_bbr"]:
             add("S-COMB", sc, ["sapex_v4", "mp_bbrv3_uncoupled", "mpquic_olia"], n_seeds)
         add("S-SBD-LIFE", "healthy_overlap_opaque", ["sapex_v4", "rfc8382_sbd"], max(n_seeds, 6))
+        add("S-SBD-LIFE", "disjoint_sync_burst_300s", ["sapex_v4", "rfc8382_sbd"], n_seeds)
+        add("S-SBD-LIFE", "disjoint_sync_burst_300ep", ["sapex_v4"], n_seeds)
+        for bg in (0.50, 0.70):
+            add("T2-SNR", "shared_bg_frac", ["sapex_v4", "rfc8382_sbd"], n_seeds, [f"--snr_bg_frac={bg}"], f"bg={bg}")
+            add("T2-SNR", "shared_bg_frac", ["sapex_v4"], n_seeds, [f"--snr_bg_frac={bg}", "--ablate=null_power"], f"bg={bg},ablate=null_power")
 
-        # 2. Unbundled Single-Factor Deletion Ablations (Occam's Razor Test!)
+        # 2. Unbundled Single-Factor Deletion Ablations (Occam's Razor Test! Symmetric seeds with base!)
+        s_t25 = max(n_seeds, 10)
+        s_ho = max(n_seeds, 6)
         abl_matrix = [
-            ("T2-6", "n500_gem", "curation_ablation"),
-            ("T2-6", "n500_gem", "peeling"),
-            ("T2-5", "tp_transit", "active_sbd"),
-            ("T2-5", "fp_i3a_sync", "active_sbd"),
-            ("S-SBD-LIFE", "disjoint_sync_burst_300s", "active_sbd"),
-            ("S-SCALE", "m10_cubic", "passive_sbd"),
-            ("S-SCALE", "m10_cubic", "null_power"),
-            ("S-SBD-LIFE", "healthy_overlap_opaque", "edge_exon"),
-            ("T2-2", "deep_fifo", "cluster_cc"),
-            ("T2-2", "codel_ecn", "cluster_cc"),
-            ("T2-4", "iid_3pct", "p3_wireless"),
-            ("T2-4", "ge_fading", "p3_wireless"),
-            ("T2-2", "deep_fifo", "p3_wireless"),
-            ("T2-4", "leo_handover", "p2_handover"),
-            ("T2-10", "wrx_128_skew10", "wrx_gate"),
-            ("T2-2", "l4s_codel", "l4s_fallback"),
+            ("T2-6", "n500_gem", "curation_ablation", n_seeds),
+            ("T2-6", "n500_gem", "peeling", n_seeds),
+            ("T2-5", "tp_transit", "active_sbd", s_t25),
+            ("T2-5", "fp_i3a_sync", "active_sbd", s_t25),
+            ("S-SBD-LIFE", "disjoint_sync_burst_300s", "active_sbd", n_seeds),
+            ("S-SCALE", "m10_cubic", "null_power", n_seeds),
+            ("S-SBD-LIFE", "healthy_overlap_opaque", "edge_exon", s_ho),
+            ("T2-2", "deep_fifo", "cluster_cc", n_seeds),
+            ("T2-2", "codel_ecn", "cluster_cc", n_seeds),
+            ("T2-4", "iid_3pct", "p3_wireless", n_seeds),
+            ("T2-4", "ge_fading", "p3_wireless", n_seeds),
+            ("T2-2", "deep_fifo", "p3_wireless", n_seeds),
+            ("T2-4", "leo_handover", "p2_handover", n_seeds),
+            ("T2-10", "wrx_128_skew10", "wrx_gate", n_seeds),
+            ("T2-2", "l4s_codel", "l4s_fallback", n_seeds),
         ]
-        for sc, sub, ab in abl_matrix:
-            add(sc, sub, ["sapex_v4"], n_seeds, [f"--ablate={ab}"], f"ablate={ab}")
+        for sc, sub, ab, ab_seeds in abl_matrix:
+            add(sc, sub, ["sapex_v4"], ab_seeds, [f"--ablate={ab}"], f"ablate={ab}")
         return jobs
 
     if mode == "sensitivity":
@@ -137,8 +143,8 @@ def build_jobs(mode: str, n_seeds: int):
             ("sbd_alpha=0.02", ["--sbd_alpha=0.02"]),
             ("lockin_eps=0.12", ["--lockin_eps=0.12"]),
             ("lockin_eps=0.20", ["--lockin_eps=0.20"]),
-            ("p4_deep_q=0.55", ["--p4_deep_q=0.55"]),
-            ("p4_deep_q=0.95", ["--p4_deep_q=0.95"]),
+            ("p4_deep_q=0.75", ["--p4_deep_q=0.75"]),
+            ("p4_deep_q=1.25", ["--p4_deep_q=1.25"]),
             ("wrx_safety=0.65", ["--wrx_safety=0.65"]),
             ("wrx_safety=0.95", ["--wrx_safety=0.95"]),
             ("b_slew=0.16", ["--b_slew=0.16"]),
@@ -189,11 +195,71 @@ def run_one(bin_path, lib_path, job):
     raise RuntimeError(f"No JSON output for {job}: stdout={proc.stdout[:400]}")
 
 
+def exact_cp_ub95(k: int, n: int, alpha: float = 0.05) -> float:
+    if n <= 0 or k >= n:
+        return 1.0
+    if k <= 0:
+        return 1.0 - (alpha ** (1.0 / n))
+
+    def binom_cdf(p: float) -> float:
+        if p <= 0.0:
+            return 1.0
+        if p >= 1.0:
+            return 0.0
+        lp = math.log(p)
+        lq = math.log1p(-p)
+        log_nf = math.lgamma(n + 1)
+        tot = 0.0
+        for i in range(k + 1):
+            tot += math.exp(log_nf - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * lp + (n - i) * lq)
+        return tot
+
+    lo, hi = k / n, 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if binom_cdf(mid) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def mean_ci95(vals):
+    n = len(vals)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    m = sum(vals) / n
+    if n < 2:
+        return m, 0.0, 0.0
+    sd = math.sqrt(sum((x - m) ** 2 for x in vals) / (n - 1))
+    _t975 = {
+        1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
+        6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
+        11: 2.2010, 12: 2.1788, 13: 2.1604, 14: 2.1448, 15: 2.1314,
+        16: 2.1199, 17: 2.1098, 18: 2.1009, 19: 2.0930, 20: 2.0860,
+    }
+    df = n - 1
+    if df in _t975:
+        t_crit = _t975[df]
+    else:
+        z = 1.959964
+        t_crit = z + (z**3 + z) / (4.0 * df) + (5.0 * z**5 + 16.0 * z**3 + 3.0 * z) / (96.0 * df * df)
+    return m, sd, t_crit * sd / math.sqrt(n)
+
+
+def git_head_commit() -> str:
+    try:
+        return subprocess.check_output(["git", "-C", REPO_ROOT, "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return "unknown"
+
+
 def summarize(records):
     grouped = {}
     for rec in records:
         grouped.setdefault((rec["scenario"], rec["subcase"], rec["algo"]), []).append(rec["metrics"])
     summary = {}
+    bin_keys = {"lifetime_fp", "false_pos", "sbd_confirmed", "sbd_active_confirmed", "sbd_passive_confirmed", "sbd_exonerated", "lifetime_tp"}
     for (sc, sub, algo), mlist in sorted(grouped.items()):
         keys = sorted({k for m in mlist for k in m.keys()})
         agg = {"n": len(mlist)}
@@ -201,10 +267,31 @@ def summarize(records):
             vals = [m[k] for m in mlist if k in m and isinstance(m[k], (int, float)) and math.isfinite(m[k])]
             if not vals:
                 continue
-            n = len(vals)
-            mean = sum(vals) / n
-            sd = math.sqrt(sum((v - mean) ** 2 for v in vals) / max(1, n - 1)) if n > 1 else 0.0
-            agg[k] = {"mean": round(mean, 3), "sd": round(sd, 3), "min": round(min(vals), 3), "max": round(max(vals), 3)}
+            if k in bin_keys:
+                elig_list = [
+                    mv for mv in mlist
+                    if k in mv and isinstance(mv[k], (int, float)) and math.isfinite(mv[k])
+                    and (mv.get("sbd_eligible", 1.0) > 0.5)
+                    and (mv.get("eligible_disjoint_opp", 1.0) > 0.5)
+                    and not (k in ("sbd_confirmed", "sbd_active_confirmed", "sbd_passive_confirmed", "lifetime_tp") and mv.get("is_fq_codel", 0.0) > 0.5)
+                ]
+                bvals = [1.0 if mv[k] > 0.5 else 0.0 for mv in elig_list]
+                k_cnt = sum(1 for v in bvals if v > 0.5)
+                n_elig = len(elig_list)
+                mean, sd, ci = mean_ci95(bvals)
+                agg[k] = {
+                    "mean": round(mean, 4),
+                    "sd": round(sd, 4),
+                    "ci95": round(ci, 4),
+                    "min": round(min(bvals), 3) if bvals else 0.0,
+                    "max": round(max(bvals), 3) if bvals else 0.0,
+                    "count": k_cnt,
+                    "eligible_n": n_elig,
+                    "cp_ub95": round(exact_cp_ub95(k_cnt, n_elig), 5) if n_elig > 0 else 1.0,
+                }
+            else:
+                mean, sd, ci = mean_ci95(vals)
+                agg[k] = {"mean": round(mean, 3), "sd": round(sd, 3), "ci95": round(ci, 3), "min": round(min(vals), 3), "max": round(max(vals), 3)}
         summary.setdefault(sc, {}).setdefault(sub, {})[algo] = agg
     return summary
 
@@ -239,7 +326,14 @@ def main():
 
     summary = summarize(records)
     payload = {
-        "meta": {"mode": args.mode, "total_jobs": len(jobs), "completed": len(records), "errors": len(errors), "elapsed_s": round(time.time() - t0, 2)},
+        "meta": {
+            "mode": args.mode,
+            "git_commit": git_head_commit(),
+            "total_jobs": len(jobs),
+            "completed": len(records),
+            "errors": len(errors),
+            "elapsed_s": round(time.time() - t0, 2),
+        },
         "summary": summary,
         "errors": errors[:20],
     }

@@ -89,32 +89,6 @@ func TestStartTimeMixtureVilleBound(t *testing.T) {
 	}
 }
 
-func TestPassivePeriodicCombVeto(t *testing.T) {
-	rng := NewSplitMix64(99)
-	n := 400
-	si := make([]float64, n)
-	sj := make([]float64, n)
-	// Synchronized periodic square wave (period 100 ticks = 1 s) on two disjoint paths
-	for i := 0; i < n; i++ {
-		phase := i % 100
-		v := 0.0
-		if phase < 50 {
-			v = 20.0
-		}
-		si[i] = v + 0.1*rng.Uniform(-1, 1)
-		sj[i] = v + 0.1*rng.Uniform(-1, 1)
-	}
-	res := PasSubgroupEValues(&rng, si, sj, []int{-10, -5, 0, 5, 10}, true)
-	if !res.Valid {
-		t.Fatalf("expected valid passive evaluation")
-	}
-	for li, ev := range res.EVals {
-		if ev > 0.801 {
-			t.Fatalf("periodic comb veto failed at lag idx %d: e=%.3f > 0.80", li, ev)
-		}
-	}
-}
-
 func TestMinPlusPeelingAndEdgeExoneration(t *testing.T) {
 	cfg := DefaultControllerConfig()
 	ctrl := NewSapexV4Controller(cfg)
@@ -164,16 +138,27 @@ func TestMinPlusPeelingAndEdgeExoneration(t *testing.T) {
 		t.Fatalf("expected eCommon lower bound >= 90 Mbps, got %.2f", ebCommon.BWLower)
 	}
 
-	// M2 fractional suspicion + exoneration (including 2-edge corridor delta=0.50 >= 0.25)
-	ue := UndirectedEdge(eFast)
-	ue2 := UndirectedEdge(eDst2)
-	ctrl.Graph.UpdateEdgeSuspicion([]ScionEdge{ue, ue2}, 200.0)
-	if ctrl.Graph.EdgeSuspicionNow(ue, 200.0) < 0.45 {
-		t.Fatalf("expected 2-edge corridor suspicion >= 0.45, got %.2f", ctrl.Graph.EdgeSuspicionNow(ue, 200.0))
+	// M2 fractional suspicion + exoneration on directed edges (CE-5, including m=10 corridor with no 0.25 cliff!)
+	ctrl.Graph.UpdateEdgeSuspicion([]ScionEdge{eFast, eDst2}, 200.0)
+	if ctrl.Graph.EdgeSuspicionNow(eFast, 200.0) < 0.45 {
+		t.Fatalf("expected 2-edge corridor suspicion >= 0.45, got %.2f", ctrl.Graph.EdgeSuspicionNow(eFast, 200.0))
 	}
-	ctrl.Graph.ExonerateEdge(ue, 210.0, 0.30)
-	if ctrl.Graph.EdgeSuspicionNow(ue, 210.0) > 0.0 {
-		t.Fatalf("expected edge exonerated below threshold, got %.2f", ctrl.Graph.EdgeSuspicionNow(ue, 210.0))
+	ctrl.Graph.ExonerateEdge(eFast, 210.0, 0.30)
+	if ctrl.Graph.EdgeSuspicionNow(eFast, 210.0) >= 0.20 {
+		t.Fatalf("expected first exoneration step to decay suspicion < 0.20, got %.2f", ctrl.Graph.EdgeSuspicionNow(eFast, 210.0))
+	}
+	ctrl.Graph.ExonerateEdge(eFast, 220.0, 0.30)
+	if ctrl.Graph.EdgeSuspicionNow(eFast, 220.0) > 0.0 {
+		t.Fatalf("expected second exoneration step to clear suspicion to 0.0, got %.3f", ctrl.Graph.EdgeSuspicionNow(eFast, 220.0))
+	}
+	// Verify m=10 directed corridor retains non-zero fractional suspicion (0.10)
+	longCorr := make([]ScionEdge, 10)
+	for i := 0; i < 10; i++ {
+		longCorr[i] = ScionEdge{ASU: uint32(10 + i), IFU: 1, ASV: uint32(11 + i), IFV: 1}
+	}
+	ctrl.Graph.UpdateEdgeSuspicion(longCorr, 250.0)
+	if s := ctrl.Graph.EdgeSuspicionNow(longCorr[0], 250.0); math.Abs(s-0.10) > 1e-6 {
+		t.Fatalf("expected 10-edge corridor suspicion=0.10 (no 0.25 cliff), got %.4f", s)
 	}
 }
 
@@ -285,19 +270,8 @@ func TestWrxSecondaryVerificationAndWirelessNonEmptyCut(t *testing.T) {
 		t.Fatalf("MinimalWirelessGuard suppressed congestion loss on non-empty 1.5 ms shallow wired queue!")
 	}
 
-	// 3. MpPas lag grid must match C++ {-10,-5,0,5,10} (exact kHalfW=2 partition of [-120,+120] ms)
-	//    and MpIJ/MpJI must match C++ {-2,-1,0,1,2} (half-chip shifts with exact adjacent-chip self projection).
+	// 3. MpIJ/MpJI lag grid must match C++ {-2,-1,0,1,2} (half-chip shifts with exact adjacent-chip self projection).
 	trk := newPairSbdTracker()
-	wantPas := []int{-10, -5, 0, 5, 10}
-	gotPas := trk.MpPas.Lags()
-	if len(gotPas) != len(wantPas) {
-		t.Fatalf("MpPas lag grid mismatch: got %v want %v", gotPas, wantPas)
-	}
-	for i := range wantPas {
-		if gotPas[i] != wantPas[i] {
-			t.Fatalf("MpPas lag grid mismatch: got %v want %v", gotPas, wantPas)
-		}
-	}
 	wantAct := []int{-2, -1, 0, 1, 2}
 	gotAct := trk.MpIJ.Lags()
 	if len(gotAct) != len(wantAct) {
@@ -394,7 +368,7 @@ func TestAuditBugFixesRegressions(t *testing.T) {
 		t.Fatalf("expected standing queue across 3 RTTs to revoke lease, got ex=%v revokes=%d", gP3.Exonerated, gP3.RevokeCount)
 	}
 
-	// 6. P3 affirmative exoneration during BbrStartup transitions cluster cleanly to BbrProbeBWUp when queue is empty
+	// 6. P3 affirmative exoneration preserves BbrStartup (protects 1 Gbps slow start) and promotes Cruise -> ProbeBWUp
 	wCtrl := NewSapexV4Controller(DefaultControllerConfig())
 	wCtrl.SetPaths([]ScionPathInfo{p0})
 	sfW := SubflowRuntime{SRTTMs: 30.0, MinRTTMs: 30.0, LatestRTTMs: 30.0, PktBytes: 1200, MaxCwnd: 200000}
@@ -403,7 +377,158 @@ func TestAuditBugFixesRegressions(t *testing.T) {
 	wCtrl.CCState[0].P3Guard.LeaseEndMs = 20000.0
 	wCtrl.CCState[0].P3Guard.LeaseHardCapMs = 22500.0
 	wCtrl.OnAck(0, 130.0, 30.0, 15.0, false, 1200, -1, 100.0, false, false, false, 1024, 2, 999, sfW, map[int]SubflowRuntime{0: sfW}, 1)
+	if wCtrl.Clusters[0].BbrMode != BbrStartup {
+		t.Fatalf("expected P3 exoneration during STARTUP to preserve BbrStartup, got %d", wCtrl.Clusters[0].BbrMode)
+	}
+	wCtrl.Clusters[0].P3ExActive = false
+	wCtrl.Clusters[0].BbrMode = BbrProbeBWCruise
+	wCtrl.OnAck(0, 160.0, 30.0, 15.0, false, 1200, -1, 130.0, false, false, false, 1024, 3, 998, sfW, map[int]SubflowRuntime{0: sfW}, 1)
 	if wCtrl.Clusters[0].BbrMode != BbrProbeBWUp {
-		t.Fatalf("expected P3 exoneration during STARTUP to enter BbrProbeBWUp, got %d", wCtrl.Clusters[0].BbrMode)
+		t.Fatalf("expected P3 exoneration during CRUISE to enter BbrProbeBWUp, got %d", wCtrl.Clusters[0].BbrMode)
+	}
+}
+
+func TestPhaseBRootCauseStructuralFixes(t *testing.T) {
+	// 1. K=3 shifted nuisance projection: exact E_H0[E] == 1.0 & strong power under 3rd-path 10x interference
+	H := SylvesterHadamard(16)
+	W := TrendOrthogonalIndices(16)
+	mask := make([]bool, 16)
+	for i := range mask {
+		mask[i] = true
+	}
+	selfRow, thirdRow := W[0], W[1]
+	nuis := []int{selfRow, thirdRow}
+	pool := W[2:]
+	yNull := make([]float64, 16)
+	for k := 0; k < 16; k++ {
+		s1, s3 := 0.0, 0.0
+		if k+1 < 16 {
+			s1 = float64(H[selfRow][k+1])
+			s3 = float64(H[thirdRow][k+1])
+		}
+		yNull[k] = 8.0*s1 + 12.0*s3 + 0.3*float64(k)
+	}
+	sumE := 0.0
+	for _, r := range pool {
+		sumE += ComputeV4EValueShifted(yNull, mask, H, r, 1.0, pool, nuis, 0.08, selfRow, 2)
+		sumE += ComputeV4EValueShifted(yNull, mask, H, r, -1.0, pool, nuis, 0.08, selfRow, 2)
+	}
+	if meanE := sumE / float64(2*len(pool)); math.Abs(meanE-1.0) > 1e-12 {
+		t.Fatalf("K=3 shifted nuisance null E_H0[E] drifted: %.15f", meanE)
+	}
+	tgtRow := pool[2]
+	ySig := make([]float64, 16)
+	for k := 0; k < 16; k++ {
+		ySig[k] = yNull[k] + 1.5*float64(H[tgtRow][k])
+	}
+	if ev := ComputeV4EValueShifted(ySig, mask, H, tgtRow, 1.0, pool, nuis, 0.08, selfRow, 2); ev < 5.0 {
+		t.Fatalf("K=3 shifted nuisance power too low: %.3f", ev)
+	}
+
+	// 2. HasOogSkewPeak catches 160 ms (16-tick) OOG shared burst and passes white noise
+	rng := NewSplitMix64(777)
+	nOog := 400
+	base := make([]float64, nOog)
+	for i := 1; i < nOog; i++ {
+		base[i] = 0.85*base[i-1] + rng.Uniform(-2.0, 2.0)
+	}
+	siOog := make([]float64, nOog)
+	sjOog := make([]float64, nOog)
+	sjDisj := make([]float64, nOog)
+	for i := 0; i < nOog; i++ {
+		siOog[i] = base[i] + 0.15*rng.Uniform(-1, 1)
+		if i >= 16 {
+			sjOog[i] = base[i-16] + 0.15*rng.Uniform(-1, 1)
+		}
+		sjDisj[i] = 2.0 * rng.Uniform(-1, 1)
+	}
+	if !HasOogSkewPeak(siOog, sjOog, 0.04, 0.02) {
+		t.Fatalf("HasOogSkewPeak missed 160 ms OOG shared signal")
+	}
+	if HasOogSkewPeak(siOog, sjDisj, 0.04, 0.02) {
+		t.Fatalf("HasOogSkewPeak false-triggered on independent noise")
+	}
+
+	// 3. Two-tier coupling: ComputeUnknownCouplingFactor yields exact 1/n^2 scaling & 1.0 when ExoneratedDisjoint
+	cfg := DefaultControllerConfig()
+	ctrl := NewSapexV4Controller(cfg)
+	p0 := ScionPathInfo{PathID: 0, DstAS: 9, DirEdges: []ScionEdge{{1, 1, 9, 1}}, ExpiryMs: math.Inf(1)}
+	p1 := ScionPathInfo{PathID: 1, DstAS: 9, DirEdges: []ScionEdge{{1, 2, 9, 2}}, ExpiryMs: math.Inf(1)}
+	ctrl.SetPaths([]ScionPathInfo{p0, p1})
+	ctrl.Weights = map[int]float64{0: 0.5, 1: 0.5}
+	cl0 := ctrl.syncClusterFor([]int{0}, 100.0, 1400)
+	cl1 := ctrl.syncClusterFor([]int{1}, 100.0, 1400)
+	cl0.Mode, cl0.Cwnd = ClusterP4Cubic, 40.0
+	cl1.Mode, cl1.Cwnd = ClusterP4Cubic, 40.0
+	if fc := ctrl.ComputeUnknownCouplingFactor(0, []int{0}, cl0, 40.0, 200.0); math.Abs(fc-0.25) > 1e-6 {
+		t.Fatalf("expected 2-peer unknown f_c=0.25, got %.6f", fc)
+	}
+	trk01 := ctrl.Graph.getPairSBD(MakePathPairKey(0, 1))
+	trk01.State = SbdExoneratedDisjoint
+	trk01.StateExpiryMs = 20000.0
+	if fc := ctrl.ComputeUnknownCouplingFactor(0, []int{0}, cl0, 40.0, 200.0); math.Abs(fc-1.0) > 1e-6 {
+		t.Fatalf("expected exonerated peer f_c=1.0, got %.6f", fc)
+	}
+
+	// 4. Split/merge preserves P4_CUBIC & never respawns BbrStartup on running subflows
+	cl0.BbrMode = BbrProbeBWCruise
+	cl1.Mode = ClusterP4Cubic
+	merged := ctrl.syncClusterFor([]int{0, 1}, 300.0, 1400)
+	if merged.Mode != ClusterP4Cubic {
+		t.Fatalf("merge lost P4_CUBIC mode from member cluster")
+	}
+	split1 := ctrl.syncClusterFor([]int{1}, 400.0, 1400)
+	if split1.Mode != ClusterP4Cubic || split1.BbrMode == BbrStartup {
+		t.Fatalf("split failed to preserve P4_CUBIC or respawned STARTUP: mode=%d bbr=%d", split1.Mode, split1.BbrMode)
+	}
+
+	// 5. HasBwDifferentiation triggers even when 3/4 paths are fast (max/min >= 1.8x)
+	gBw := NewScaleFreeInterfaceGraph(42, true, true, true)
+	for pid, bw := range []float64{100.0, 100.0, 100.0, 10.0} {
+		ps := gBw.GetPath(pid, 10.0)
+		ps.BWMeasured = true
+		ps.BWMbps = bw
+		ps.LastTs = 100.0
+	}
+	if !gBw.HasBwDifferentiation(150.0, nil) {
+		t.Fatalf("HasBwDifferentiation missed 3-fast/1-slow spread")
+	}
+
+	// 6. PassesRwndGate sums rates over ALL faster admitted paths (a0 + a1)
+	rCtrl := NewSapexV4Controller(DefaultControllerConfig())
+	rp0 := ScionPathInfo{PathID: 0, DstAS: 9, DirEdges: []ScionEdge{{1, 1, 9, 1}}, ExpiryMs: math.Inf(1)}
+	rp1 := ScionPathInfo{PathID: 1, DstAS: 9, DirEdges: []ScionEdge{{1, 2, 9, 2}}, ExpiryMs: math.Inf(1)}
+	rp2 := ScionPathInfo{PathID: 2, DstAS: 9, DirEdges: []ScionEdge{{1, 3, 9, 3}}, ExpiryMs: math.Inf(1)}
+	rCtrl.SetPaths([]ScionPathInfo{rp0, rp1, rp2})
+	rCtrl.Graph.Observe(&rp0, 50.0, false, 20.0, 10.0, false, 1400, 10.0, 40.0, false, 10.0, 1)
+	rCtrl.Graph.Observe(&rp1, 50.0, false, 20.0, 10.0, false, 1400, 10.0, 40.0, false, 10.0, 1)
+	rCtrl.Graph.Observe(&rp2, 50.0, false, 200.0, 100.0, false, 1400, 10.0, 40.0, false, 100.0, 1)
+	// Each fast path: 10 Mbps -> 0.893 pkt/ms * 200 ms = 178.6 pkts. Two fast paths -> 357.1 pkts.
+	// With rwnd=300 (0.8*300 = 240): single fast path passes (178.6 <= 240), aggregate two fast paths MUST block (357.1 > 240)!
+	if !rCtrl.passesRwndGate(2, []int{0}, false, 300, 1400, nil) {
+		t.Fatalf("expected single fast path to pass rwnd=300")
+	}
+	if rCtrl.passesRwndGate(2, []int{0, 1}, false, 300, 1400, nil) {
+		t.Fatalf("expected aggregate 2 fast paths to block slow path at rwnd=300")
+	}
+
+	// 7. LEDBAT++ modified slow start recovers quickly after periodic slowdown
+	ceL := newSubflowCcState(20.0, 1400, false)
+	ceL.Cwnd = 80.0
+	sfL := SubflowRuntime{SRTTMs: 20.0, MinRTTMs: 20.0, LatestRTTMs: 20.0, PktBytes: 1400, MaxCwnd: 200000}
+	ceL.LedbatNextSlowdown = 100.0
+	LedbatOnAck(ceL, sfL, nil, 100.0, 1400, false, 25.0, 1)
+	if ceL.Cwnd != 2.0 || math.Abs(ceL.SSThresh-60.0) > 1e-6 {
+		t.Fatalf("LEDBAT++ slowdown did not save ssthresh=60: cwnd=%.2f ssthresh=%.2f", ceL.Cwnd, ceL.SSThresh)
+	}
+	LedbatOnAck(ceL, sfL, nil, 200.0, 1400, false, 25.0, 5)
+	if math.Abs(ceL.Cwnd-7.0) > 1e-6 {
+		t.Fatalf("LEDBAT++ modified slow start failed: cwnd=%.2f want 7.0", ceL.Cwnd)
+	}
+
+	// 8. RFC 9331 L4S Prague initializes alpha=1.0
+	clL4 := newClusterCcState(1, []int{0}, 20.0, 1000.0, 0.0, true, &rng)
+	if clL4.PragueAlpha != 1.0 {
+		t.Fatalf("expected RFC 9331 initial PragueAlpha=1.0, got %.3f", clL4.PragueAlpha)
 	}
 }

@@ -1127,11 +1127,18 @@ def check_gate2_heldout(repo_root: Path, rep: GateReport) -> None:
         else:
             rep.fail(gate, f"Active Go core directory missing: {go_dir}")
 
-        # Also bind active ns-3 evaluation harness, Go bridge, and Go transport scheduler to the cryptographic freeze!
+        # Also bind active ns-3 evaluation harness, Go bridge, transport shim, CLI, and runners to the cryptographic freeze!
         for extra_rel in (
             "ns3/sapex_v4_shootout.cc",
             "go-sapex/pkg/controller/v4bridge.go",
             "go-sapex/pkg/snetshim/snet_transport.go",
+            "go-sapex/pkg/snetshim/window.go",
+            "go-sapex/pkg/snetshim/wire.go",
+            "go-sapex/pkg/snetshim/ecn_linux.go",
+            "go-sapex/pkg/mpquic/mpquic.go",
+            "go-sapex/cmd/sapex-ng/main.go",
+            "experiments/v4_eval/run_heldout_suite.py",
+            "testbed/run_v4_testbed_eval.py",
         ):
             if (repo_root / extra_rel).is_file():
                 required_files.append(extra_rel)
@@ -1236,7 +1243,7 @@ def check_gate2_heldout(repo_root: Path, rep: GateReport) -> None:
         if "curation_ablation" not in ablations and "dpp_vs_disjoint" not in ablations:
             rep.fail(gate, "HELDOUT_MANIFEST.json missing curation single-factor ablation ('curation_ablation' / 'dpp_vs_disjoint').")
 
-    # Verify heldout_v4.json (when present) matches this exact CLEAN manifest commit & heldout_seed!
+    # Verify heldout_v4.json (when present) matches this exact CLEAN manifest commit, seed, completeness, and coverage!
     ho_path = repo_root / "experiments" / "v4_eval" / "heldout_v4.json"
     if ho_path.is_file():
         try:
@@ -1244,13 +1251,63 @@ def check_gate2_heldout(repo_root: Path, rep: GateReport) -> None:
             ho_commit = str(ho.get("manifest_git_commit", "")).strip()
             ho_seed = ho.get("heldout_seed")
             man_seed = data.get("heldout_seed")
+            ho_errs = ho.get("errors", -1)
+            ho_tot = ho.get("total_jobs", 0)
+            ho_comp = ho.get("completed", -1)
+            ho_recs = ho.get("records")
+            ho_sum = ho.get("summary")
+            ho_issues: list[str] = []
             if ho_commit != recorded_commit or ho_seed != man_seed:
-                rep.fail(
-                    gate,
-                    f"heldout_v4.json provenance mismatch (commit={ho_commit[:10]}/seed={ho_seed} vs manifest commit={recorded_commit[:10]}/seed={man_seed}).",
+                ho_issues.append(
+                    f"provenance mismatch (commit={ho_commit[:10]}/seed={ho_seed} vs manifest commit={recorded_commit[:10]}/seed={man_seed})"
                 )
+            if ho_errs != 0 or not isinstance(ho_tot, int) or ho_tot <= 0 or ho_comp != ho_tot:
+                ho_issues.append(f"incomplete run (completed={ho_comp}, total_jobs={ho_tot}, errors={ho_errs})")
+            if not isinstance(ho_recs, list) or len(ho_recs) != ho_comp:
+                ho_issues.append(f"records length mismatch (len={len(ho_recs) if isinstance(ho_recs, list) else 'NA'} vs completed={ho_comp})")
+            if isinstance(ho_sum, dict):
+                s_keys = list(ho_sum.keys())
+                if isinstance(unseen, list):
+                    miss_u = [u for u in unseen if not any(f"|{u}|" in k for k in s_keys)]
+                    if miss_u:
+                        ho_issues.append(f"missing unseen_topologies in summary: {miss_u}")
+                if isinstance(combined, list):
+                    miss_c = [c for c in combined if not any(f"|{c}|" in k for k in s_keys)]
+                    if miss_c:
+                        ho_issues.append(f"missing combined_impairments in summary: {miss_c}")
+                if isinstance(scale_flows, list):
+                    miss_s = [m for m in scale_flows if not any(f"S-SCALE|m{m}_" in k for k in s_keys)]
+                    if miss_s:
+                        ho_issues.append(f"missing scale_flows in summary: {miss_s}")
+                if isinstance(baselines_raw, list):
+                    miss_b = [b for b in baselines_raw if not any(k.endswith(f"|{b}") or f"|{b}|" in k for k in s_keys)]
+                    if miss_b:
+                        ho_issues.append(f"missing baselines in summary: {miss_b}")
             else:
-                rep.ok(gate, f"heldout_v4.json matches manifest commit {recorded_commit[:10]} & heldout_seed={man_seed}.")
+                ho_issues.append("missing summary object")
+            try:
+                ho_rel = ho_path.relative_to(repo_root).as_posix()
+                rc_ho_head = subprocess.run(
+                    ["git", "-C", str(repo_root), "cat-file", "-e", f"HEAD:{ho_rel}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                st_ho = subprocess.check_output(
+                    ["git", "-C", str(repo_root), "status", "--porcelain", "--", ho_rel],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+                if rc_ho_head != 0 or st_ho:
+                    ho_issues.append("heldout_v4.json has uncommitted/untracked git state")
+            except Exception as exc:
+                ho_issues.append(f"git state check failed: {exc}")
+            if ho_issues:
+                rep.fail(gate, "heldout_v4.json verification failed: " + "; ".join(ho_issues))
+            else:
+                rep.ok(
+                    gate,
+                    f"heldout_v4.json verified ({ho_comp}/{ho_tot} ok, 0 errors, commit {recorded_commit[:10]}, seed={man_seed}, full manifest coverage, clean git state).",
+                )
         except Exception as exc:
             rep.fail(gate, f"Failed to inspect heldout_v4.json provenance: {exc}")
 
@@ -2184,7 +2241,7 @@ def _scan_core_code(
     else:
         rep.ok(gate, f"[M5] {label}: No empirical fractional n_c power-law exponents in executable code.")
 
-    # M6 guard (conservative-dead): Unconditional executable self-power witness + passive SBD invocation!
+    # M6 guard (conservative-dead): Unconditional executable self-power witness + fail-closed UnderpoweredUnknown coupling!
     has_self_pwr = bool(
         re.search(
             r"\b(?:ComputeSelfPower|computeSelfPower|ComputeSelfZ|UpdateSelfPower|updateSelfPower)\s*\("
@@ -2192,17 +2249,25 @@ def _scan_core_code(
             code_req,
         )
     )
-    has_passive_sbd = bool(
+    has_unknown_coupling = bool(
         re.search(
-            r"\b(?:EvaluatePassiveSbd|evaluatePassiveSbd|RunPassiveSbd|runPassiveSbd|PasSubgroupEValues|pasSubgroupEValues|BlockShiftEValue)\s*\("
-            r"|\b(?:passive_sbd|passiveSbd|PassiveSbd)\s*\.\s*(?:Update|update|Evaluate|evaluate)\s*\(",
+            r"\b(?:ComputeUnknownCouplingFactor|computeUnknownCouplingFactor)\s*\(",
+            code_req,
+        )
+    ) and bool(
+        re.search(
+            r"\b(?:UnderpoweredUnknown|SbdUnderpoweredUnknown)\b",
             code_req,
         )
     )
-    if not (has_self_pwr and has_passive_sbd):
-        rep.fail(gate, f"[M6] {label}: Missing unconditional executable self-power witness ({has_self_pwr}) and/or passive SBD handoff ({has_passive_sbd}).")
+    if not (has_self_pwr and has_unknown_coupling):
+        rep.fail(
+            gate,
+            f"[M6] {label}: Missing unconditional executable self-power witness ({has_self_pwr}) "
+            f"and/or fail-closed UnderpoweredUnknown coupling ({has_unknown_coupling}).",
+        )
     else:
-        rep.ok(gate, f"[M6] {label}: Executable self-power witness and passive SBD handoff present.")
+        rep.ok(gate, f"[M6] {label}: Executable self-power witness and fail-closed UnderpoweredUnknown coupling present.")
 
 
 def check_gate3_core_code(repo_root: Path, core_override: Path | None, rep: GateReport) -> None:
@@ -2323,8 +2388,19 @@ def check_gate4_reconciliation(repo_root: Path, rep: GateReport) -> None:
         if abs(as_v - sim_v) > max(1e-6, 1e-4 * abs(sim_v)) or abs(al_v - live_v) > max(1e-6, 1e-4 * abs(live_v)):
             unexplained.append(f"{name} (artifact values sim={as_v}/live={al_v} do not match manifest sim={sim_v}/live={live_v})")
             continue
+        def _extract_trial_metric(tr: object, mkey: str) -> float | None:
+            if not isinstance(tr, dict):
+                return None
+            if mkey in tr and _is_finite_real(tr[mkey]):
+                return float(tr[mkey])
+            sub_m = tr.get("metrics")
+            if isinstance(sub_m, dict) and mkey in sub_m and _is_finite_real(sub_m[mkey]):
+                return float(sub_m[mkey])
+            return None
+
+        metric_name = str(art_data.get("metric") or item.get("metric") or "").strip()
         arr_failed = False
-        for arr_key, scalar_v in (("sim_vals", as_v), ("live_vals", al_v)):
+        for arr_key, tr_key, scalar_v in (("sim_vals", "sim_trials", as_v), ("live_vals", "live_trials", al_v)):
             arr = art_data.get(arr_key)
             if not (isinstance(arr, list) and arr and all(_is_finite_real(x) for x in arr)):
                 unexplained.append(f"{name} (missing or invalid raw array {arr_key} in {art!r})")
@@ -2335,6 +2411,20 @@ def check_gate4_reconciliation(repo_root: Path, rep: GateReport) -> None:
                 unexplained.append(f"{name} (raw {arr_key} mean={arr_mean:.3f} != {scalar_v:.3f})")
                 arr_failed = True
                 break
+            trials = art_data.get(tr_key)
+            if not isinstance(trials, list) or len(trials) != len(arr):
+                unexplained.append(f"{name} (missing or length-mismatched raw {tr_key} in {art!r})")
+                arr_failed = True
+                break
+            if metric_name:
+                for ti, (tv, tr_obj) in enumerate(zip(arr, trials)):
+                    ext = _extract_trial_metric(tr_obj, metric_name)
+                    if ext is None or abs(ext - float(tv)) > max(0.05, 5e-3 * abs(float(tv))):
+                        unexplained.append(f"{name} ({tr_key}[{ti}].{metric_name}={ext} != {arr_key}[{ti}]={tv})")
+                        arr_failed = True
+                        break
+                if arr_failed:
+                    break
         if arr_failed:
             continue
 
@@ -2348,7 +2438,7 @@ def check_gate4_reconciliation(repo_root: Path, rep: GateReport) -> None:
                 ps, pl = float(p_sim), float(p_live)
                 recomp_pct = 100.0 * abs(ps - pl) / max(abs(ps), abs(pl), 1e-9)
                 arr_ok = True
-                for arr_key, scalar_v in (("post_sim_vals", ps), ("post_live_vals", pl)):
+                for arr_key, tr_key, scalar_v in (("post_sim_vals", "post_sim_trials", ps), ("post_live_vals", "post_live_trials", pl)):
                     arr = art_data.get(arr_key)
                     if not (isinstance(arr, list) and arr and all(_is_finite_real(x) for x in arr)):
                         arr_ok = False
@@ -2357,6 +2447,18 @@ def check_gate4_reconciliation(repo_root: Path, rep: GateReport) -> None:
                     if abs(arr_mean - scalar_v) > max(0.05, 5e-3 * abs(scalar_v)):
                         arr_ok = False
                         break
+                    trials = art_data.get(tr_key)
+                    if not isinstance(trials, list) or len(trials) != len(arr):
+                        arr_ok = False
+                        break
+                    if metric_name:
+                        for tv, tr_obj in zip(arr, trials):
+                            ext = _extract_trial_metric(tr_obj, metric_name)
+                            if ext is None or abs(ext - float(tv)) > max(0.05, 5e-3 * abs(float(tv))):
+                                arr_ok = False
+                                break
+                        if not arr_ok:
+                            break
                 art_verified = arr_ok and (0.0 <= recomp_pct <= 10.0) and math.isfinite(post_diff) and abs(recomp_pct - post_diff) <= 0.15
             if not (art_verified and math.isfinite(post_diff) and (0.0 <= post_diff <= 10.0)):
                 unexplained.append(

@@ -146,8 +146,8 @@ type WindowedMaxRate struct {
 
 // NewWindowedMaxRate constructs a windowed max filter over windowRounds rounds.
 func NewWindowedMaxRate(windowRounds int) WindowedMaxRate {
-	if windowRounds < 2 {
-		windowRounds = 2
+	if windowRounds < 1 {
+		windowRounds = 1
 	}
 	return WindowedMaxRate{win: windowRounds}
 }
@@ -195,6 +195,7 @@ type deliveryBucket struct {
 	pkts       uint32
 	firstMs    float64
 	lastMs     float64
+	firstRxMs  float64
 }
 
 // TimeBucketDeliveryEstimator estimates delivery rate in Mbps with O(1) memory (10 Gbps+ safe).
@@ -223,6 +224,17 @@ func (e *TimeBucketDeliveryEstimator) Reset() { e.buckets = e.buckets[:0] }
 
 // OnAck records delivered bytes and returns current delivery rate in Mbps (or 0 before warmup).
 func (e *TimeBucketDeliveryEstimator) OnAck(nowMs float64, pktBytes uint32, minRttMs float64, ackedPkts uint32) float64 {
+	return e.OnAckWithRx(nowMs, pktBytes, minRttMs, ackedPkts, math.NaN())
+}
+
+// OnAckWithRx uses exact receiver-side arrival timestamps when available (immune to return-path ACK compression and drain bias).
+func (e *TimeBucketDeliveryEstimator) OnAckWithRx(
+	nowMs float64,
+	pktBytes uint32,
+	minRttMs float64,
+	ackedPkts uint32,
+	rxMs float64,
+) float64 {
 	if ackedPkts < 1 {
 		ackedPkts = 1
 	}
@@ -236,6 +248,7 @@ func (e *TimeBucketDeliveryEstimator) OnAck(nowMs float64, pktBytes uint32, minR
 	} else {
 		e.buckets = append(e.buckets, deliveryBucket{
 			bid: bid, bytes: bytes, firstBytes: bytes, pkts: ackedPkts, firstMs: nowMs, lastMs: nowMs,
+			firstRxMs: rxMs,
 		})
 		for len(e.buckets) > e.maxBuckets {
 			e.buckets = e.buckets[1:]
@@ -248,17 +261,26 @@ func (e *TimeBucketDeliveryEstimator) OnAck(nowMs float64, pktBytes uint32, minR
 	var sumB uint64
 	var sumP uint32
 	oldestMs := nowMs
+	oldestRxMs := math.NaN()
 	var oldestFirstB uint64
 	for i := len(e.buckets) - 1; i >= 0; i-- {
 		sumB += e.buckets[i].bytes
 		sumP += e.buckets[i].pkts
 		oldestMs = e.buckets[i].firstMs
+		oldestRxMs = e.buckets[i].firstRxMs
 		oldestFirstB = e.buckets[i].firstBytes
 		if (nowMs-oldestMs) >= targetSpan && sumP >= 6 {
 			break
 		}
 	}
-	spanMs := nowMs - oldestMs
+	ackSpan := nowMs - oldestMs
+	spanMs := ackSpan
+	if !math.IsNaN(rxMs) && !math.IsInf(rxMs, 0) && !math.IsNaN(oldestRxMs) && !math.IsInf(oldestRxMs, 0) {
+		rxSpan := rxMs - oldestRxMs
+		if rxSpan >= 20.0 && rxSpan >= 0.5*ackSpan && rxSpan <= 2.0*ackSpan {
+			spanMs = rxSpan
+		}
+	}
 	if sumP < 4 || spanMs < 20.0 {
 		return 0.0
 	}
@@ -361,10 +383,11 @@ func (r *LockInBucketRing) Buckets() []LockInBucket { return r.buckets }
 // MemBytes estimates footprint in bytes.
 func (r *LockInBucketRing) MemBytes() int { return 48 + len(r.buckets)*40 }
 
-// BlockSample stores one 5-packet block median timestamped at TsMs.
+// BlockSample stores one 5-packet block median and within-block MAD timestamped at TsMs.
 type BlockSample struct {
-	TsMs float64
-	Med  float64
+	TsMs  float64
+	Med   float64
+	MadIn float64
 }
 
 // ScaleFreeOwdTracker is a bounded O(1)-memory scale-free OWD noise and block-median tracker.
@@ -444,9 +467,15 @@ func (t *ScaleFreeOwdTracker) OnSample(nowMs, owdMs float64) float64 {
 		s5 := t.blk5[:]
 		sort.Float64s(s5)
 		m0 := s5[2]
+		var ad [5]float64
+		for k := 0; k < 5; k++ {
+			ad[k] = math.Abs(s5[k] - m0)
+		}
+		sort.Float64s(ad[:])
+		w0 := ad[2]
 		t.blkCnt = 0
 		if len(t.BlockHist) == 0 || (nowMs-t.BlockHist[len(t.BlockHist)-1].TsMs) >= 2.0 {
-			t.BlockHist = append(t.BlockHist, BlockSample{TsMs: nowMs, Med: m0})
+			t.BlockHist = append(t.BlockHist, BlockSample{TsMs: nowMs, Med: m0, MadIn: w0})
 			if len(t.BlockHist) > 256 {
 				t.BlockHist = t.BlockHist[1:]
 			}

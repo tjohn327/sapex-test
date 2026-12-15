@@ -287,7 +287,7 @@ class SlidingMax {
 
 class WindowedMaxRate {
   public:
-    explicit WindowedMaxRate(int window_rounds = 10) : win_(std::max(2, window_rounds)) {}
+    explicit WindowedMaxRate(int window_rounds = 10) : win_(std::max(1, window_rounds)) {}
 
     void Reset() { q_.clear(); }
 
@@ -319,7 +319,11 @@ class TimeBucketDeliveryEstimator {
 
     void Reset() { buckets_.clear(); }
 
-    double OnAck(double now_ms, uint32_t pkt_bytes, double min_rtt_ms, uint32_t acked_pkts = 1) {
+    double OnAck(double now_ms,
+                 uint32_t pkt_bytes,
+                 double min_rtt_ms,
+                 uint32_t acked_pkts = 1,
+                 double rx_ms = std::numeric_limits<double>::quiet_NaN()) {
         int64_t bid = static_cast<int64_t>(std::floor(now_ms / bucket_ms_));
         uint32_t ap = std::max<uint32_t>(1u, acked_pkts);
         uint64_t bytes = static_cast<uint64_t>(pkt_bytes) * ap;
@@ -328,7 +332,7 @@ class TimeBucketDeliveryEstimator {
             buckets_.back().pkts += ap;
             buckets_.back().last_ms = now_ms;
         } else {
-            buckets_.push_back({bid, bytes, bytes, ap, now_ms, now_ms});
+            buckets_.push_back({bid, bytes, bytes, ap, now_ms, now_ms, rx_ms});
             while (buckets_.size() > max_buckets_) buckets_.pop_front();
         }
         double target_span = std::max(60.0, std::min(300.0, 2.0 * std::max(1.0, min_rtt_ms)));
@@ -338,15 +342,25 @@ class TimeBucketDeliveryEstimator {
         uint64_t sum_b = 0;
         uint32_t sum_p = 0;
         double oldest_ms = now_ms;
+        double oldest_rx_ms = std::numeric_limits<double>::quiet_NaN();
         uint64_t oldest_first_b = 0;
         for (auto it = buckets_.rbegin(); it != buckets_.rend(); ++it) {
             sum_b += it->bytes;
             sum_p += it->pkts;
             oldest_ms = it->first_ms;
+            oldest_rx_ms = it->first_rx_ms;
             oldest_first_b = it->first_bytes;
             if ((now_ms - oldest_ms) >= target_span && sum_p >= 6) break;
         }
-        double span_ms = now_ms - oldest_ms;
+        double ack_span = now_ms - oldest_ms;
+        double span_ms = ack_span;
+        // Exact forward-path bottleneck exit interval via cooperative receiver timestamps (immune to ACK compression & drain bias!)
+        if (std::isfinite(rx_ms) && std::isfinite(oldest_rx_ms)) {
+            double rx_span = rx_ms - oldest_rx_ms;
+            if (rx_span >= 20.0 && rx_span >= 0.5 * ack_span && rx_span <= 2.0 * ack_span) {
+                span_ms = rx_span;
+            }
+        }
         if (sum_p < 4 || span_ms < 20.0) return 0.0;
         uint64_t eff_b = (sum_b > oldest_first_b) ? (sum_b - oldest_first_b) : sum_b;
         return (static_cast<double>(eff_b) * 8.0) / (span_ms * 1000.0);  // Mbps
@@ -362,6 +376,7 @@ class TimeBucketDeliveryEstimator {
         uint32_t pkts;
         double first_ms;
         double last_ms;
+        double first_rx_ms;
     };
     double bucket_ms_;
     size_t max_buckets_;
@@ -437,6 +452,7 @@ class ScaleFreeOwdTracker {
     struct BlockSample {
         double ts_ms = 0.0;
         double med = 0.0;
+        double mad_in = 0.0;
     };
     std::deque<BlockSample> block_hist;  // Bounded <= 256 entries, 2-ms strided (>= 512 ms span @ 10G+)
 
@@ -477,14 +493,18 @@ class ScaleFreeOwdTracker {
             min_owd_win.Update(med, now_ms);
         }
 
-        // Non-overlapping 5-pkt block medians -> 2nd-difference MAD sigma + 2-ms strided ring
+        // Non-overlapping 5-pkt block medians + within-block MAD -> 2nd-difference MAD sigma + 2-ms strided ring
         blk5_[blk_cnt_++] = owd_ms;
         if (blk_cnt_ == 5) {
             std::sort(blk5_, blk5_ + 5);
             double m0 = blk5_[2];
+            double ad[5];
+            for (int k = 0; k < 5; ++k) ad[k] = std::abs(blk5_[k] - m0);
+            std::sort(ad, ad + 5);
+            double w0 = ad[2];
             blk_cnt_ = 0;
             if (block_hist.empty() || (now_ms - block_hist.back().ts_ms) >= 2.0) {
-                block_hist.push_back({now_ms, m0});
+                block_hist.push_back({now_ms, m0, w0});
                 if (block_hist.size() > 256) block_hist.pop_front();
             }
             if (has_m1_ && has_m2_) {
@@ -599,7 +619,9 @@ inline double ComputeV4EValue(const std::vector<double>& y,
                               const std::vector<int>& nuisance_rows,
                               double sig_floor = 0.08,
                               int self_row = -1,
-                              int lag_half_chips = 0) {
+                              int lag_half_chips = 0,
+                              double* out_rms = nullptr) {
+    if (out_rms) *out_rms = sig_floor;
     std::vector<size_t> idx;
     idx.reserve(y.size());
     for (size_t i = 0; i < y.size() && i < mask.size(); ++i) {
@@ -623,7 +645,7 @@ inline double ComputeV4EValue(const std::vector<double>& y,
     }
 
     std::vector<std::vector<double>> nuis;
-    nuis.reserve(3 + nuisance_rows.size());
+    nuis.reserve(3 + 2 * nuisance_rows.size());
     nuis.push_back(std::move(ones));
     nuis.push_back(std::move(t_obs));
     for (int nr : nuisance_rows) {
@@ -631,19 +653,26 @@ inline double ComputeV4EValue(const std::vector<double>& y,
         for (size_t i = 0; i < l_obs; ++i) nv[i] = static_cast<double>(H[nr][idx[i]]);
         nuis.push_back(std::move(nv));
     }
-    // CE-1(b): At nonzero half-chip/full-chip shifts, project out the adjacent-chip shifted self-modulation
-    // column H[self_row][k + dir] (fixed prior to drawing target_row from pool_rows -> exact E_H0[E] == 1.0!).
-    if (self_row >= 0 && lag_half_chips != 0 && nuis.size() + 2 < l_obs) {
+    // CE-1(b): At nonzero half-chip/full-chip shifts, project out adjacent-chip shifted columns
+    // H[nr][k + dir] for self_row AND all nuisance_rows (fixed prior to drawing target_row -> exact E_H0[E] == 1.0!).
+    if (lag_half_chips != 0) {
         int dir = (lag_half_chips > 0) ? 1 : -1;
-        const size_t h_len = H[static_cast<size_t>(self_row)].size();
-        std::vector<double> nv_sh(l_obs, 0.0);
-        for (size_t i = 0; i < l_obs; ++i) {
-            int pos = static_cast<int>(idx[i]) + dir;
-            if (pos >= 0 && static_cast<size_t>(pos) < h_len) {
-                nv_sh[i] = static_cast<double>(H[static_cast<size_t>(self_row)][static_cast<size_t>(pos)]);
+        auto add_shifted = [&](int nr) {
+            if (nr < 0 || static_cast<size_t>(nr) >= H.size() || nuis.size() + 2 >= l_obs) return;
+            const size_t h_len = H[static_cast<size_t>(nr)].size();
+            std::vector<double> nv_sh(l_obs, 0.0);
+            for (size_t i = 0; i < l_obs; ++i) {
+                int pos = static_cast<int>(idx[i]) + dir;
+                if (pos >= 0 && static_cast<size_t>(pos) < h_len) {
+                    nv_sh[i] = static_cast<double>(H[static_cast<size_t>(nr)][static_cast<size_t>(pos)]);
+                }
             }
+            nuis.push_back(std::move(nv_sh));
+        };
+        if (self_row >= 0) add_shifted(self_row);
+        for (int nr : nuisance_rows) {
+            if (nr != self_row) add_shifted(nr);
         }
-        nuis.push_back(std::move(nv_sh));
     }
     auto Q_n = GramSchmidt(nuis);
 
@@ -681,6 +710,7 @@ inline double ComputeV4EValue(const std::vector<double>& y,
     for (double a : arr) mean_sq += a * a;
     mean_sq /= static_cast<double>(arr.size());
     double rms = std::sqrt(mean_sq + sig_floor * sig_floor);
+    if (out_rms) *out_rms = rms;
 
     std::vector<double> z_pool(arr.size());
     for (size_t p = 0; p < arr.size(); ++p) z_pool[p] = arr[p] / rms;
@@ -750,6 +780,13 @@ class LagMixtureEProcess {
         return tot / static_cast<double>(procs_.size());
     }
 
+    double MaxLagWealth() const noexcept {
+        if (procs_.empty()) return 1.0;
+        double mx = 0.0;
+        for (const auto& p : procs_) mx = std::max(mx, p.Wealth());
+        return mx;
+    }
+
     uint64_t Steps() const noexcept { return procs_.empty() ? 0 : procs_[0].Steps(); }
     const std::vector<int>& Lags() const noexcept { return lags_; }
 
@@ -759,262 +796,130 @@ class LagMixtureEProcess {
 };
 
 // Untapered exact prime-Z_17 cyclic subgroup shift-permutation passive e-values + causal non-circular PSR
-struct PassiveEvalResult {
-    std::vector<double> e_vals;
-    double max_corr = 0.0;
-    bool valid = false;
-};
-
-inline double ComputeObsAcf1(const std::vector<double>& vals, const std::vector<uint8_t>& obs_cov) {
-    // Lag-1 autocorrelation strictly over observed ticks (never distorted by forward-fill!)
-    double sx = 0.0, sy = 0.0;
-    int n = 0;
-    for (size_t i = 1; i < vals.size() && i < obs_cov.size(); ++i) {
-        if (obs_cov[i] && obs_cov[i - 1]) {
-            sx += vals[i - 1];
-            sy += vals[i];
-            ++n;
+// CE-4: 600-tick Boxcar-4 smoothed + raw Out-of-Grid (OOG) skew guard (blocks equal-RTT opposite pre/post false exon!)
+inline bool HasOogSkewPeak(const std::vector<double>& si,
+                           const std::vector<double>& sj,
+                           double min_std_raw = 0.04,
+                           double min_std_sm = 0.02) {
+    const int n_o = static_cast<int>(std::min(si.size(), sj.size()));
+    if (n_o < 244) return false;
+    // (a) Raw 4-tick diff OOG peak (sharp narrow-queue / L4S spikes)
+    {
+        int ld = n_o - 4;
+        std::vector<double> di(ld), dj(ld);
+        for (int i = 0; i < ld; ++i) {
+            di[i] = si[i + 4] - si[i];
+            dj[i] = sj[i + 4] - sj[i];
         }
-    }
-    if (n < 12) return 0.0;
-    double mx = sx / n, my = sy / n;
-    double num = 0.0, vx = 0.0, vy = 0.0;
-    for (size_t i = 1; i < vals.size() && i < obs_cov.size(); ++i) {
-        if (obs_cov[i] && obs_cov[i - 1]) {
-            double dx = vals[i - 1] - mx;
-            double dy = vals[i] - my;
-            num += dx * dy;
-            vx += dx * dx;
-            vy += dy * dy;
-        }
-    }
-    double den = std::sqrt(vx * vy);
-    return (den > 1e-12) ? (num / den) : 0.0;
-}
-
-inline PassiveEvalResult PasSubgroupEValues(SplitMix64& rng,
-                                            const std::vector<double>& si_raw,
-                                            const std::vector<double>& sj_raw,
-                                            const std::vector<int>& lags,
-                                            bool use_psr = true) {
-    PassiveEvalResult res;
-    res.e_vals.assign(lags.size(), 1.0);
-    constexpr int kBlocks = 17;
-    constexpr int kDiffLag = 4;
-    constexpr int kHalfW = 2;
-    constexpr double kMinEffectR = 0.16;
-
-    const int n = static_cast<int>(std::min(si_raw.size(), sj_raw.size()));
-    if (n < kDiffLag + 68) return res;
-
-    // Take most recent <= 256 ticks for the Z_17 cyclic subgroup test
-    const int n_use = std::min(n, 256);
-    const int off = n - n_use;
-    const int dn = n_use - kDiffLag;
-    const int stride = dn / kBlocks;
-    const int m = stride * kBlocks;
-    if (m < 68) return res;
-
-    std::vector<double> a(m), b(m);
-    double ma = 0.0, mb = 0.0;
-    for (int i = 0; i < m; ++i) {
-        a[i] = si_raw[off + i + kDiffLag] - si_raw[off + i];
-        b[i] = sj_raw[off + i + kDiffLag] - sj_raw[off + i];
-        ma += a[i];
-        mb += b[i];
-    }
-    ma /= m;
-    mb /= m;
-    double va = 0.0, vb = 0.0;
-    for (int i = 0; i < m; ++i) {
-        a[i] -= ma;
-        b[i] -= mb;
-        va += a[i] * a[i];
-        vb += b[i] * b[i];
-    }
-    double sa = std::sqrt(va / m);
-    double sb = std::sqrt(vb / m);
-    if (sa < 0.04 || sb < 0.04) return res;
-
-    // Direct circular cross-correlation over Z_m (m <= 238 -> ~10 us in C++20, zero FFT dependency!)
-    std::vector<double> cc(m, 0.0);
-    const double inv_den = 1.0 / (static_cast<double>(m) * sa * sb);
-    for (int lag = 0; lag < m; ++lag) {
-        double s = 0.0;
-        for (int i = 0; i < m; ++i) {
-            int j = i + lag;
-            if (j >= m) j -= m;
-            s += a[i] * b[j];
-        }
-        cc[lag] = s * inv_den;
-    }
-
-    // Causal trailing non-circular cross-correlation for PSR & periodic-comb rejection
-    int w_nc = 0;
-    std::vector<double> cc_nc;
-    if (use_psr && dn >= 100) {
-        w_nc = std::min(dn / 3, 48);
-        int core = dn - 2 * w_nc;
-        if (core >= 40) {
-            std::vector<double> anc(core);
-            double mac = 0.0;
-            for (int i = 0; i < core; ++i) {
-                anc[i] = si_raw[off + w_nc + i + kDiffLag] - si_raw[off + w_nc + i];
-                mac += anc[i];
+        int wo = std::min(ld / 3, 120);
+        int co = ld - 2 * wo;
+        if (co >= 80) {
+            double ma = 0.0;
+            for (int i = 0; i < co; ++i) ma += di[wo + i];
+            ma /= co;
+            std::vector<double> ao(co);
+            double va = 0.0;
+            for (int i = 0; i < co; ++i) {
+                ao[i] = di[wo + i] - ma;
+                va += ao[i] * ao[i];
             }
-            mac /= core;
-            double vac = 0.0;
-            for (int i = 0; i < core; ++i) {
-                anc[i] -= mac;
-                vac += anc[i] * anc[i];
+            double sao = std::sqrt(va / co);
+            if (sao > min_std_raw) {
+                double in_pk = -2.0, oog_pk = -2.0;
+                for (int sh = -wo; sh <= wo; ++sh) {
+                    int b0 = wo + sh;
+                    double mb = 0.0;
+                    for (int i = 0; i < co; ++i) mb += dj[b0 + i];
+                    mb /= co;
+                    double vb = 0.0, dot = 0.0;
+                    for (int i = 0; i < co; ++i) {
+                        double v = dj[b0 + i] - mb;
+                        vb += v * v;
+                        dot += ao[i] * v;
+                    }
+                    double sbo = std::sqrt(vb / co);
+                    double rv = (sbo > min_std_raw) ? (dot / (co * sao * sbo)) : 0.0;
+                    if (std::abs(sh) <= 12) in_pk = std::max(in_pk, rv);
+                    else if (std::abs(sh) >= 13) oog_pk = std::max(oog_pk, rv);
+                }
+                if (oog_pk >= 0.60 && oog_pk > in_pk + 0.15) return true;
             }
-            double sac = std::sqrt(vac / core);
-            if (sac > 0.04) {
-                cc_nc.assign(2 * w_nc + 1, 0.0);
-                for (int sh = -w_nc; sh <= w_nc; ++sh) {
-                    int b0 = w_nc + sh;
-                    double mbc = 0.0;
-                    for (int i = 0; i < core; ++i) {
-                        mbc += sj_raw[off + b0 + i + kDiffLag] - sj_raw[off + b0 + i];
+        }
+    }
+    // (b) Boxcar-4 (40 ms = 1 chip) smoothed peak-over-sidelobe OOG guard (defeats high-jitter equal-RTT OOG skew!)
+    {
+        int ns = n_o - 3;
+        if (ns < 241) return false;
+        std::vector<double> sis(ns), sjs(ns);
+        for (int i = 0; i < ns; ++i) {
+            sis[i] = 0.25 * (si[i] + si[i + 1] + si[i + 2] + si[i + 3]);
+            sjs[i] = 0.25 * (sj[i] + sj[i + 1] + sj[i + 2] + sj[i + 3]);
+        }
+        int lds = ns - 4;
+        std::vector<double> dis(lds), djs(lds);
+        for (int i = 0; i < lds; ++i) {
+            dis[i] = sis[i + 4] - sis[i];
+            djs[i] = sjs[i + 4] - sjs[i];
+        }
+        int ws = std::min(lds / 3, 120);
+        int cs = lds - 2 * ws;
+        if (cs >= 80) {
+            double ma = 0.0;
+            for (int i = 0; i < cs; ++i) ma += dis[ws + i];
+            ma /= cs;
+            std::vector<double> asm_v(cs);
+            double va = 0.0;
+            for (int i = 0; i < cs; ++i) {
+                asm_v[i] = dis[ws + i] - ma;
+                va += asm_v[i] * asm_v[i];
+            }
+            double sasm = std::sqrt(va / cs);
+            if (sasm > min_std_sm) {
+                std::vector<double> ccs(2 * ws + 1, 0.0);
+                double in_pk = -2.0;
+                double oog_pk = -2.0;
+                int best_lag = 0;
+                bool has_oog = false;
+                for (int sh = -ws; sh <= ws; ++sh) {
+                    int b0 = ws + sh;
+                    double mb = 0.0;
+                    for (int i = 0; i < cs; ++i) mb += djs[b0 + i];
+                    mb /= cs;
+                    double vb = 0.0, dot = 0.0;
+                    for (int i = 0; i < cs; ++i) {
+                        double v = djs[b0 + i] - mb;
+                        vb += v * v;
+                        dot += asm_v[i] * v;
                     }
-                    mbc /= core;
-                    double vbc = 0.0, dot = 0.0;
-                    for (int i = 0; i < core; ++i) {
-                        double v = (sj_raw[off + b0 + i + kDiffLag] - sj_raw[off + b0 + i]) - mbc;
-                        vbc += v * v;
-                        dot += anc[i] * v;
+                    double sbs = std::sqrt(vb / cs);
+                    double rv = (sbs > min_std_sm) ? (dot / (cs * sasm * sbs)) : 0.0;
+                    ccs[sh + ws] = rv;
+                    if (std::abs(sh) <= 12) {
+                        in_pk = std::max(in_pk, rv);
+                    } else if (std::abs(sh) >= 13) {
+                        if (!has_oog || rv > oog_pk) {
+                            has_oog = true;
+                            oog_pk = rv;
+                            best_lag = sh;
+                        }
                     }
-                    double sbc = std::sqrt(vbc / core);
-                    if (sbc > 0.04) cc_nc[sh + w_nc] = dot / (core * sac * sbc);
+                }
+                if (has_oog) {
+                    double side_pk = 0.0;
+                    double in_far_pk = -1.0;
+                    for (int sh = -ws; sh <= ws; ++sh) {
+                        double rv = ccs[sh + ws];
+                        if (std::abs(sh - best_lag) >= 15) side_pk = std::max(side_pk, rv);
+                        if (std::abs(sh) <= 12 && std::abs(sh - best_lag) >= 7) in_far_pk = std::max(in_far_pk, rv);
+                    }
+                    if (oog_pk >= 0.48 && oog_pk >= in_pk && oog_pk > in_far_pk + 0.15 && oog_pk > side_pk + 0.14) {
+                        return true;
+                    }
                 }
             }
         }
     }
-
-    // Far-lag periodic comb veto on trailing ring (rejects disjoint periodic bursts down to 240 ms!)
-    bool far_periodic_veto = false;
-    if (use_psr && n >= kDiffLag + 120) {
-        int df = n - kDiffLag;
-        int w_far = std::min(df / 3, 140);
-        int core_f = df - 2 * w_far;
-        if (core_f >= 40) {
-            std::vector<double> aic(core_f), ajc(core_f);
-            double mai = 0.0, maj = 0.0;
-            for (int i = 0; i < core_f; ++i) {
-                aic[i] = si_raw[w_far + i + kDiffLag] - si_raw[w_far + i];
-                ajc[i] = sj_raw[w_far + i + kDiffLag] - sj_raw[w_far + i];
-                mai += aic[i];
-                maj += ajc[i];
-            }
-            mai /= core_f;
-            maj /= core_f;
-            double vai = 0.0, vaj = 0.0;
-            for (int i = 0; i < core_f; ++i) {
-                aic[i] -= mai;
-                ajc[i] -= maj;
-                vai += aic[i] * aic[i];
-                vaj += ajc[i] * ajc[i];
-            }
-            double sai = std::sqrt(vai / core_f), saj = std::sqrt(vaj / core_f);
-            if (sai > 0.04 && saj > 0.04) {
-                bool common_period = false;
-                for (int p = 24; p <= w_far; p += 2) {
-                    auto ac_at = [&](const std::vector<double>& s, const std::vector<double>& ac, double sc, int lag) {
-                        int b0 = w_far + lag;
-                        double mm = 0.0;
-                        for (int i = 0; i < core_f; ++i) mm += s[b0 + i + kDiffLag] - s[b0 + i];
-                        mm /= core_f;
-                        double vv = 0.0, dd = 0.0;
-                        for (int i = 0; i < core_f; ++i) {
-                            double v = (s[b0 + i + kDiffLag] - s[b0 + i]) - mm;
-                            vv += v * v;
-                            dd += ac[i] * v;
-                        }
-                        double sd = std::sqrt(vv / core_f);
-                        return (sd > 0.04) ? (dd / (core_f * sc * sd)) : 0.0;
-                    };
-                    if (ac_at(si_raw, aic, sai, p) >= 0.28) {
-                        for (int q = std::max(24, p - 4); q <= std::min(w_far, p + 4); q += 2) {
-                            if (ac_at(sj_raw, ajc, saj, q) >= 0.28) {
-                                common_period = true;
-                                break;
-                            }
-                        }
-                        if (common_period) break;
-                    }
-                }
-                if (common_period) {
-                    double c_pk = -1.0, f_pk = 0.0;
-                    for (int sh = -w_far; sh <= w_far; sh += 2) {
-                        if (std::abs(sh) > 12 && std::abs(sh) < 20) continue;
-                        int b0 = w_far + sh;
-                        double mm = 0.0;
-                        for (int i = 0; i < core_f; ++i) mm += sj_raw[b0 + i + kDiffLag] - sj_raw[b0 + i];
-                        mm /= core_f;
-                        double vv = 0.0, dd = 0.0;
-                        for (int i = 0; i < core_f; ++i) {
-                            double v = (sj_raw[b0 + i + kDiffLag] - sj_raw[b0 + i]) - mm;
-                            vv += v * v;
-                            dd += aic[i] * v;
-                        }
-                        double sd = std::sqrt(vv / core_f);
-                        double rv = (sd > 0.04) ? (dd / (core_f * sai * sd)) : 0.0;
-                        if (std::abs(sh) <= 12) c_pk = std::max(c_pk, rv);
-                        else f_pk = std::max(f_pk, rv);
-                    }
-                    double z_c = std::atanh(std::clamp(c_pk, -0.999, 0.999));
-                    double z_f = std::atanh(std::clamp(f_pk, 0.0, 0.999));
-                    // Invariant #3: strong common-period oscillation (f_pk >= 0.30) is fundamentally
-                    // confounded for passive observational SBD -> abstain cleanly and defer to Active Lock-In!
-                    if (f_pk >= 0.25 && (f_pk >= 0.30 || (z_c - z_f) < 0.35)) far_periodic_veto = true;
-                }
-            }
-        }
-    }
-
-    res.valid = true;
-    for (size_t li = 0; li < lags.size(); ++li) {
-        int sh = lags[li];
-        double vals[kBlocks];
-        for (int k = 0; k < kBlocks; ++k) {
-            int c = ((k * stride + sh) % m + m) % m;
-            double mx = -2.0;
-            for (int d = -kHalfW; d <= kHalfW; ++d) {
-                int ii = ((c + d) % m + m) % m;
-                mx = std::max(mx, cc[ii]);
-            }
-            vals[k] = mx;
-        }
-        double t_obs = vals[0];
-        res.max_corr = std::max(res.max_corr, t_obs);
-        int greater = 0, ties = 0;
-        for (int k = 1; k < kBlocks; ++k) {
-            if (vals[k] > t_obs) ++greater;
-            else if (vals[k] == t_obs) ++ties;
-        }
-        int rank = 1 + greater + (ties > 0 ? static_cast<int>(rng.Bounded(static_cast<uint64_t>(ties + 1))) : 0);
-        // Exact uniform expectation: (7 + 2 + 1 + 14 * 0.5) / 17 == 1.000000!
-        double w = (rank == 1) ? 7.0 : (rank == 2 ? 2.0 : (rank == 3 ? 1.0 : 0.5));
-
-        bool is_unique = !far_periodic_veto;
-        if (is_unique && use_psr && !cc_nc.empty()) {
-            int c0 = w_nc + sh;
-            int lo = std::max(0, c0 - kHalfW);
-            int hi = std::min(static_cast<int>(cc_nc.size()) - 1, c0 + kHalfW);
-            double t_nc = -2.0;
-            for (int i = lo; i <= hi; ++i) t_nc = std::max(t_nc, cc_nc[i]);
-            double max_side = 0.0;
-            for (int i = 0; i < static_cast<int>(cc_nc.size()); ++i) {
-                if (std::abs(i - c0) >= 15) max_side = std::max(max_side, cc_nc[i]);
-            }
-            if (t_nc < kMinEffectR || t_nc < std::max(1.10 * max_side, max_side + 0.05)) {
-                is_unique = false;
-            }
-        }
-        if (t_obs < kMinEffectR || !is_unique) w = std::min(w, 0.80);
-        res.e_vals[li] = w;
-    }
-    return res;
+    return false;
 }
 
 // Faithful RFC 8382 (Hayes, Ferlin, Welzl) Sec 3.2-3.3 SBD Baseline (for matched evaluation!)
@@ -1180,14 +1085,13 @@ struct PairSbdTracker {
     double state_expiry_ms = -1e9;
     LagMixtureEProcess mp_ij{std::vector<int>{-2, -1, 0, 1, 2}};
     LagMixtureEProcess mp_ji{std::vector<int>{-2, -1, 0, 1, 2}};
-    LagMixtureEProcess mp_pas{std::vector<int>{-10, -5, 0, 5, 10}};
-    bool use_ecn_next_pas = false;  // Strictly F_{k-1}-predictable channel selector!
-    double last_pas_eval_ms = -1e9;
+    double last_pas_eval_ms = -1e9;  // Used strictly by matched RFC 8382 / UMCC baselines
 };
 
 struct PathSelfPower {
     StartTimeMixtureEProcess mp_self;
     std::deque<double> recent_log_e;  // Bounded <= 24 epochs
+    std::deque<double> recent_rms;    // Bounded <= 12 epochs (symmetric observability parity!)
 };
 
 class ScaleFreeInterfaceGraph {
@@ -1226,6 +1130,7 @@ class ScaleFreeInterfaceGraph {
         double ts_ms = 0.0;
         std::vector<ScionEdge> edges;
         double pbw = 0.0;
+        bool allow_upper = true;
     };
     std::map<int, BwObs> bw_obs_by_pid;
     std::unordered_set<int> opaque_slow_pids;
@@ -1283,19 +1188,19 @@ class ScaleFreeInterfaceGraph {
         }
     }
 
-    double EdgeSuspicionNow(const ScionEdge& ue, double now_ms) const {
-        auto it = edge_beliefs.find(ue);
+    double EdgeSuspicionNow(const ScionEdge& de, double now_ms) const {
+        auto it = edge_beliefs.find(de);
         if (it == edge_beliefs.end() || it->second.suspicion <= 0.0) return 0.0;
         double dt_s = std::max(0.0, (now_ms - it->second.suspicion_ts) * 0.001);
         double v = it->second.suspicion * std::exp(-dt_s / 24.0);
-        return (v >= 0.25) ? std::min(1.0, v) : 0.0;
+        return (v >= 1e-3) ? std::min(1.0, v) : 0.0;
     }
 
     double SblFraction(const ScionPathInfo& p, double now_ms) const {
-        if (p.undir_edges.empty()) return 0.0;
+        if (p.dir_edges.empty()) return 0.0;
         double sum = 0.0;
-        for (const auto& ue : p.undir_edges) sum += EdgeSuspicionNow(ue, now_ms);
-        return sum / static_cast<double>(p.undir_edges.size());
+        for (const auto& de : p.dir_edges) sum += EdgeSuspicionNow(de, now_ms);
+        return sum / static_cast<double>(p.dir_edges.size());
     }
 
     bool IsEdgeQuarantined(const ScionEdge& ue, double now_ms) const {
@@ -1355,6 +1260,19 @@ class ScaleFreeInterfaceGraph {
         return (bws.size() >= 2 && bws[1] >= 0.45 * bws[0]) ? bws[1] : bws[0];
     }
 
+    double MedianBwMbps(double now_ms) const {
+        std::vector<double> bws;
+        bws.reserve(path_stats.size());
+        for (const auto& kv : path_stats) {
+            if (kv.second.bw_measured && kv.second.bw_mbps > 0.01 && (now_ms - kv.second.last_ts) < 20000.0) {
+                bws.push_back(kv.second.bw_mbps);
+            }
+        }
+        if (bws.empty()) return 0.0;
+        std::sort(bws.begin(), bws.end());
+        return bws[bws.size() / 2];
+    }
+
     bool HasBwDifferentiation(double now_ms, const std::vector<int>* cand_ids = nullptr) const {
         std::vector<double> bws;
         if (cand_ids) {
@@ -1374,16 +1292,23 @@ class ScaleFreeInterfaceGraph {
         }
         if (bws.size() < 2) return false;
         std::sort(bws.begin(), bws.end());
-        return bws.back() >= 1.80 * std::max(0.01, bws[bws.size() / 2]);
+        double ref_lo = (bws.size() < 6) ? bws.front() : bws[bws.size() / 2];
+        return bws.back() >= 1.80 * std::max(0.01, ref_lo);
     }
 
-    void RecordBwObs(int path_id, double now_ms, const std::vector<ScionEdge>& edges, double pbw) {
+    void RecordBwObs(int path_id, double now_ms, const std::vector<ScionEdge>& edges, double pbw, bool allow_upper = true) {
         auto it = bw_obs_by_pid.find(path_id);
         if (it != bw_obs_by_pid.end()) {
+            // Never let congested fair-share data overwrite a valid uncongested / packet-pair upper-bound witness downward!
+            if (!allow_upper && it->second.allow_upper && pbw < it->second.pbw) {
+                it->second.ts_ms = now_ms;
+                return;
+            }
             it->second.ts_ms = now_ms;
             it->second.pbw = pbw;
+            it->second.allow_upper = allow_upper;
         } else {
-            bw_obs_by_pid.emplace(path_id, BwObs{path_id, now_ms, edges, pbw});
+            bw_obs_by_pid.emplace(path_id, BwObs{path_id, now_ms, edges, pbw, allow_upper});
         }
     }
 
@@ -1435,7 +1360,7 @@ class ScaleFreeInterfaceGraph {
             strikes.clear();
             for (const auto& kv : bw_obs_by_pid) {
                 const auto& o = kv.second;
-                if (o.pbw >= elim_thresh) continue;
+                if (!o.allow_upper || o.pbw >= elim_thresh) continue;
                 std::vector<ScionEdge> suspects;
                 bool already_explained = false;
                 for (const auto& e : o.edges) {
@@ -1618,23 +1543,30 @@ class ScaleFreeInterfaceGraph {
         // Delivery rate & packet-pair bandwidth observation
         if (!is_shadow) {
             ent.round_delivered += static_cast<int>(std::max<uint32_t>(1u, acked_pkts));
-            double d_mbps = ent.deliv_est.OnAck(now_ms, pkt_bytes, min_rtt_now, acked_pkts);
+            double rx_ms = (tx_time_ms > 0.0 && std::isfinite(rel_owd_ms))
+                               ? (tx_time_ms + rel_owd_ms)
+                               : std::numeric_limits<double>::quiet_NaN();
+            double d_mbps = ent.deliv_est.OnAck(now_ms, pkt_bytes, min_rtt_now, acked_pkts, rx_ms);
             if (d_mbps > 0.01) {
                 ent.bw_cur_mbps = d_mbps;
                 ent.bw_from_data = true;
                 ent.bw_measured = true;
                 ent.bw_mbps = ent.bw_max_filter.Update(ent.round_id, d_mbps);
-                RecordBwObs(pinfo.path_id, now_ms, pinfo.dir_edges, ent.bw_mbps);
+                double tp_e = PktSerMs(std::max(0.1, ent.bw_mbps), pkt_bytes);
+                bool data_cong = (ent.q_stand_ms > std::max(4.0 * tp_e, 2.0 * ent.jitter_ms)) ||
+                                 (ent.ecn_ewma > 0.01) || ((now_ms - ent.last_loss_ms) < 1200.0);
+                RecordBwObs(pinfo.path_id, now_ms, pinfo.dir_edges, ent.bw_mbps, !data_cong);
             }
         }
         if (eff_pair > 0.05) {
+            double bw_med_now = MedianBwMbps(now_ms);
             double bw_ref_now = ReferenceBwMbps(now_ms);
             if (ent.pair_bw_obs == 0) {
                 ent.pair_bw_mbps = eff_pair;
                 ent.pair_bw_obs = 1;
-                if (!ent.bw_from_data && bw_ref_now > 0.01 && eff_pair > 1.50 * bw_ref_now) {
-                    // Anti-compression 2-probe min-filter (M3): confirm high-BW dispersion spikes
-                    // with a 2nd independent probe before certifying or recording in bw_obs_by_pid.
+                if (!ent.bw_from_data && bw_med_now > 0.01 && eff_pair > 1.50 * bw_med_now) {
+                    // Anti-compression 2-probe min-filter (M3): confirm any dispersion spike
+                    // > 1.5x median (50% breakdown point) with a 2nd independent probe before certifying.
                     ent.pair_confirm_needed = true;
                 } else {
                     ent.pair_confirm_needed = false;
@@ -1855,7 +1787,7 @@ class MinimalWirelessGuard {
             // On an affirmatively exonerated wireless path, transient self-induced BBRv3 probe queues
             // (<= max(4 ms, 0.20*srtt)) or empty-standing-queue RFC 9002 pacing-burst jitter (<= 8*pkt_ser)
             // must not trigger false CUBIC cuts or lease revocations; real shallow wired queues (> 8*pkt_ser) still cut!
-            double jit_cap = std::max(thr, 8.0 * pkt_ser_ms);
+            double jit_cap = std::min(4.0, std::max(thr, 10.0 * pkt_ser_ms));
             bool probe_blip = in_bbr_probe && fq <= std::max(10.0, 0.40 * srtt_ms) &&
                               (q_stand_ms < 0.0 || q_stand_ms <= std::max(4.0, 0.20 * srtt_ms));
             bool cruise_jit = (fq <= std::max(2.0 * jit_cap, 2.0)) && (q_stand_ms < 0.0 || q_stand_ms <= jit_cap);
@@ -1869,6 +1801,10 @@ class MinimalWirelessGuard {
                     AddBucket(now_ms, 1, 1);
                 }
                 return false;
+            }
+            if (!exonerated && probe_active && !burst_cut && cruise_jit && tx_ms >= probe_measure_ms) {
+                probe_n_pkts += 1;
+                probe_empty_drops += 1;
             }
             if (last_nonempty_drop_ms > -1e8 && (now_ms - last_nonempty_drop_ms) > std::max(1000.0, 6.0 * srtt_ms)) {
                 consec_nonempty_drops = 0;
@@ -1919,37 +1855,102 @@ class MinimalWirelessGuard {
         if (probe_active) {
             double elapsed = now_ms - probe_start_ms;
             double min_dur = std::max(300.0, 2.5 * srtt_ms);
-            bool done = (now_ms >= probe_end_ms) || (elapsed >= min_dur && probe_n_pkts >= 300);
+            int min_drops_early = exonerated ? 2 : 3;
+            bool done = (now_ms >= probe_end_ms) ||
+                        (elapsed >= min_dur &&
+                         (probe_n_pkts >= 600 ||
+                          (probe_n_pkts >= 300 && probe_empty_drops >= min_drops_early)));
             if (!done) return;
 
             double thr = tr.EmptyPipeThreshMs(pkt_ser_ms);
             double d_med = (probe_drain_cnt > 0) ? (probe_drain_sum / probe_drain_cnt) : tr.last_med_owd;
-            bool q_dropped = (probe_drain_cnt >= 8) && ((probe_pre_med_owd - d_med) > thr);
-            bool q_high = tr.min_owd_win.HasVal() && ((d_med - tr.min_owd_win.Value()) > thr);
 
-            // White-noise queue check: lag-1 autocorrelation on post-drain 5-pkt block medians (fail-closed)
+            // CE-8: Clock-drift-detrended Robust ANOVA + Lindley Autocorrelation + Nyquist-Aliasing guard (fail-closed)
             double ack_meas_ms = probe_measure_ms + srtt_ms;
-            std::vector<double> blks;
+            std::vector<ScaleFreeOwdTracker::BlockSample> p_half;
             for (const auto& b : tr.block_hist) {
-                if (b.ts_ms >= ack_meas_ms) blks.push_back(b.med);
+                if (b.ts_ms >= ack_meas_ms) p_half.push_back(b);
             }
-            bool q_standing = (blks.size() < 8);
+            bool q_standing = (p_half.size() < 12);
+            double neg_drift = 0.0;
             if (!q_standing) {
-                double m = 0.0;
-                for (double v : blks) m += v;
-                m /= static_cast<double>(blks.size());
+                const size_t n_b = p_half.size();
+                std::vector<double> ts(n_b), ba(n_b), wa(n_b);
+                double mt = 0.0, mb = 0.0;
+                for (size_t i = 0; i < n_b; ++i) {
+                    ts[i] = p_half[i].ts_ms * 0.001;
+                    ba[i] = p_half[i].med;
+                    wa[i] = p_half[i].mad_in;
+                    mt += ts[i];
+                    mb += ba[i];
+                }
+                mt /= static_cast<double>(n_b);
+                mb /= static_cast<double>(n_b);
+                double tv = 0.0, tb = 0.0;
+                for (size_t i = 0; i < n_b; ++i) {
+                    double tc = ts[i] - mt;
+                    tv += tc * tc;
+                    tb += tc * (ba[i] - mb);
+                }
+                if (tv > 1e-6) {
+                    double slp = tb / tv;
+                    if (std::abs(slp) <= 0.16) {
+                        for (size_t i = 0; i < n_b; ++i) ba[i] -= slp * (ts[i] - mt);
+                        if (slp < 0.0) neg_drift = -slp;
+                    }
+                }
+                auto vec_median = [](std::vector<double> v) -> double {
+                    if (v.empty()) return 0.0;
+                    std::sort(v.begin(), v.end());
+                    size_t n = v.size();
+                    return (n % 2 == 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+                };
+                double med_ba = vec_median(ba);
+                std::vector<double> dev(n_b);
+                for (size_t i = 0; i < n_b; ++i) dev[i] = std::abs(ba[i] - med_ba);
+                double mad_raw = vec_median(dev);
+                double mad_tot = mad_raw / 0.6744897501960817;
+                double win_raw = std::max(0.015, vec_median(wa));
+                double r_anova = mad_raw / win_raw;
+                double r_thr = std::max(1.40, 0.70 + 5.2 / std::sqrt(static_cast<double>(n_b)));
+
+                double m0 = 0.0, m1 = 0.0;
+                for (size_t i = 0; i + 1 < n_b; ++i) {
+                    m0 += ba[i];
+                    m1 += ba[i + 1];
+                }
+                m0 /= static_cast<double>(n_b - 1);
+                m1 /= static_cast<double>(n_b - 1);
                 double num = 0.0, vx = 0.0, vy = 0.0;
-                for (size_t i = 1; i < blks.size(); ++i) {
-                    double dx = blks[i - 1] - m;
-                    double dy = blks[i] - m;
+                for (size_t i = 0; i + 1 < n_b; ++i) {
+                    double dx = ba[i] - m0;
+                    double dy = ba[i + 1] - m1;
                     num += dx * dy;
                     vx += dx * dx;
                     vy += dy * dy;
                 }
                 double rho1 = (vx * vy > 1e-12) ? (num / std::sqrt(vx * vy)) : 0.0;
-                double sd = std::sqrt((vx + vy) / std::max<size_t>(2, 2 * (blks.size() - 1)));
-                if (sd > std::max(0.25, 1.5 * tr.sigma_med) && rho1 >= 0.35) q_standing = true;
+                double z_rho = rho1 * std::sqrt(static_cast<double>(n_b));
+                std::vector<double> dts;
+                if (n_b >= 3) {
+                    dts.reserve(n_b - 1);
+                    for (size_t i = 1; i < n_b; ++i) dts.push_back((ts[i] - ts[i - 1]) * 1000.0);
+                }
+                double dt5_med = dts.empty() ? 0.0 : vec_median(dts);
+                if (mad_tot > 0.45 &&
+                    (r_anova >= r_thr ||
+                     (r_anova >= 1.50 && rho1 >= 0.35 && z_rho >= 2.5) ||
+                     (n_b >= 16 && rho1 >= 0.32 && z_rho >= 3.2))) {
+                    q_standing = true;
+                }
+                if ((dt5_med >= 40.0 && mad_tot >= 1.15 && win_raw >= 0.55) ||
+                    (dt5_med >= 80.0 && mad_tot >= 0.95)) {
+                    q_standing = true;
+                }
             }
+            double dt_drift_s = std::clamp((now_ms - probe_start_ms) * 0.00075, 0.0, 15.0);
+            bool q_dropped = (probe_drain_cnt >= 8) && ((probe_pre_med_owd - d_med - neg_drift * dt_drift_s) > thr);
+            bool q_high = tr.min_owd_win.HasVal() && ((d_med - tr.min_owd_win.Value()) > thr);
 
             double p_drain = static_cast<double>(probe_empty_drops) / std::max(1, probe_n_pkts);
             int min_drops = exonerated ? 2 : 3;
@@ -1986,8 +1987,11 @@ class MinimalWirelessGuard {
 
         auto [n_win, d_win] = WindowCounts(now_ms);
         if (exonerated) {
-            // Affirmative renewal 1.5 s before 15 s lease ends
+            // Affirmative renewal 1.5 s before 15 s lease ends (wait up to 0.9 s for BBR probe-up wave to drain to cruise)
             if (now_ms >= lease_end_ms - 1500.0) {
+                if (tr.CurrentQueueMs() > tr.EmptyPipeThreshMs(pkt_ser_ms) && now_ms < lease_end_ms - 600.0) {
+                    return;
+                }
                 double p_lo = WilsonLower95(d_win, n_win);
                 if (n_win < 60 || d_win == 0 || p_lo < 0.002) {
                     Revoke(now_ms);
@@ -1998,10 +2002,10 @@ class MinimalWirelessGuard {
             return;
         }
 
-        // Initial exoneration trigger: >= 4 empty-pipe drops & Wilson 95% lower bound >= 0.5%
+        // Initial exoneration trigger: >= 4 empty-pipe drops & Wilson 95% lower bound >= 0.35% (covers 1% wireless!)
         double p_hat = static_cast<double>(d_win) / std::max(1, n_win);
         double p_lo = WilsonLower95(d_win, n_win);
-        if (n_win >= 60 && d_win >= 4 && p_hat >= 0.012 && p_lo >= 0.005) {
+        if (n_win >= 60 && d_win >= 4 && p_hat >= 0.006 && p_lo >= 0.0035) {
             StartProbe(now_ms, srtt_ms, tr, p_lo);
         }
     }
@@ -2157,9 +2161,11 @@ struct ClusterCcState {
     double bbr_full_bw = 0.0;
     int bbr_full_bw_cnt = 0;
     double bbr_inflight_hi = std::numeric_limits<double>::infinity();
+    double bbr_inflight_lo = std::numeric_limits<double>::infinity();
     double bbr_bw_lo = std::numeric_limits<double>::infinity();
     double bbr_next_probe_rtt_ms = -1.0;
-    WindowedMaxRate bbr_bw_max{10};
+    int bbr_bw_cycle = 0;
+    WindowedMaxRate bbr_bw_max{1};  // IETF draft-ietf-ccwg-bbr §4.5.2.3: 2 PROBE_BW cycles ({cycle-1, cycle})
     TimeBucketDeliveryEstimator deliv_est{20.0, 64};
 
     // Cluster round tracking
@@ -2170,6 +2176,7 @@ struct ClusterCcState {
     double round_ecn = 0.0;
     double last_loss_cut_ms = -1e9;
     double last_ecn_cut_ms = -1e9;
+    double last_p4_shallow_loss_ms = -1e9;
     double nondrain_q_since_ms = -1e9;
     int nondrain_loss_cnt = 0;
 
@@ -2179,14 +2186,13 @@ struct ClusterCcState {
     double cubic_epoch_ms = -1e9;
     double cubic_wtcp = 10.0;
     double last_p4_event_ms = -1e9;
-    int p4_consec_unresp_cuts = 0;
     bool p3_ex_active = false;
 
-    // L4S Prague state
+    // L4S Prague state (RFC 9331 §4.1: alpha initialized to 1.0!)
     bool l4s_capable = false;
     bool l4s_fallback = false;
     int l4s_classic_rounds = 0;
-    double prague_alpha = 0.0;
+    double prague_alpha = 1.0;
     double last_l4s_ce_ms = -1e9;
 };
 
@@ -2194,7 +2200,6 @@ struct ResearchKnobs {
     // Unbundled single-factor ablation switches (NEVER bundle two mechanisms under one flag!)
     bool enable_peeling = true;
     bool enable_active_sbd = true;
-    bool enable_passive_sbd = true;
     bool enable_null_power_coupling = true;
     bool enable_edge_exon = true;
     bool enable_cluster_cubic_p4 = true;
@@ -2206,7 +2211,7 @@ struct ResearchKnobs {
     // Perturbation knobs for Step 4 +/-25% sensitivity checks
     double sbd_alpha = 0.01;
     double lockin_eps = 0.16;
-    double p4_deep_q_ratio = 0.75;
+    double p4_deep_q_ratio = 1.00;
     double wrx_safety = 0.80;
 };
 
@@ -2630,6 +2635,7 @@ class LedbatEngine {
         double q_now = pe ? pe->q_inst_ms : std::max(0.0, sf.latest_rtt_ms - sf.min_rtt_ms);
         if (ce.ledbat_next_slowdown_ms < 0.0) ce.ledbat_next_slowdown_ms = now_ms + 8000.0;
         if (now_ms >= ce.ledbat_next_slowdown_ms) {
+            ce.ssthresh = std::max(2.0, 0.75 * ce.cwnd);
             ce.cwnd = 2.0;
             ce.ledbat_slowdown_until_ms = now_ms + 2.0 * rtt_ms;
             ce.ledbat_next_slowdown_ms = now_ms + 10000.0;
@@ -2641,13 +2647,21 @@ class LedbatEngine {
             ce.rate_b_ms = (ce.cwnd * pkt_b) / rtt_ms;
             return;
         }
+        double ap = static_cast<double>(std::max<uint32_t>(1u, acked_pkts));
         if (ecn_marked && (now_ms - ce.last_ecn_red_ms) >= rtt_ms) {
             ce.cwnd = std::max(2.0, 0.50 * ce.cwnd);
+            ce.ssthresh = ce.cwnd;
             ce.last_ecn_red_ms = now_ms;
+        } else if (ce.cwnd < ce.ssthresh && q_now < 0.75 * target_ms) {
+            // LEDBAT++ modified slow start (draft-irtf-iccrg-ledbat-plus-plus): fast recovery to ssthresh on empty queue!
+            ce.cwnd = std::min(static_cast<double>(sf.max_cwnd), ce.cwnd + ap);
         } else {
+            if (q_now >= 0.75 * target_ms && !std::isfinite(ce.ssthresh)) {
+                ce.ssthresh = ce.cwnd;
+            }
             double off = (target_ms - q_now) / std::max(1.0, target_ms);
             double gain = (off >= 0.0) ? std::min(1.0, off) : std::max(-1.0, 2.0 * off);
-            ce.cwnd = std::clamp(ce.cwnd + gain * static_cast<double>(std::max<uint32_t>(1u, acked_pkts)) / std::max(1.0, ce.cwnd),
+            ce.cwnd = std::clamp(ce.cwnd + gain * ap / std::max(1.0, ce.cwnd),
                                  2.0, static_cast<double>(sf.max_cwnd));
         }
         ce.rate_b_ms = (ce.cwnd * pkt_b) / rtt_ms;
@@ -2657,6 +2671,7 @@ class LedbatEngine {
         double rtt_ms = std::max(1.0, sf.srtt_ms);
         if ((now_ms - ce.last_loss_red_ms) < std::max(5.0, rtt_ms)) return;
         ce.cwnd = std::max(2.0, 0.50 * ce.cwnd);
+        ce.ssthresh = ce.cwnd;
         ce.last_loss_red_ms = now_ms;
         ce.rate_b_ms = (ce.cwnd * pkt_b) / rtt_ms;
     }
@@ -2669,7 +2684,7 @@ class LedbatEngine {
 struct ProbeOrder {
     int path_id = -1;
     bool packet_pair = false;
-    uint32_t pair_size = 512;
+    uint32_t pair_size = 1024;
 };
 
 struct ControllerConfig {
@@ -2937,7 +2952,7 @@ class SapexV4Controller {
     }
 
     // Returns whether two active subflows are coupled in the same bottleneck cluster
-    bool AreCoupled(int p, int q, double now_ms) const {
+    bool AreConfirmedShared(int p, int q, double now_ms) const {
         if (p == q) return true;
         if (cfg.cc_engine == CcEngineType::MP_BBRv3_Uncoupled ||
             cfg.cc_engine == CcEngineType::Draft_BBRv3_SP ||
@@ -2947,7 +2962,7 @@ class SapexV4Controller {
         if (cfg.cc_engine == CcEngineType::MPQUIC_OLIA ||
             cfg.cc_engine == CcEngineType::MP_BALIA ||
             cfg.cc_engine == CcEngineType::MP_WVegas) {
-            return true;  // Standard multipath baselines couple all active subflows unconditionally
+            return true;
         }
         PathPairKey pk(p, q);
         if (cfg.sbd_algo == SbdAlgo::OracleSbd) {
@@ -2955,9 +2970,23 @@ class SapexV4Controller {
         }
         if (cfg.sbd_algo == SbdAlgo::Disabled) return false;
         auto it = graph.pair_sbd.find(pk);
-        if (it != graph.pair_sbd.end()) {
-            if (it->second.state == SbdState::Shared && now_ms < it->second.state_expiry_ms) return true;
-            if (it->second.state == SbdState::ExoneratedDisjoint && now_ms < it->second.state_expiry_ms) return false;
+        return (it != graph.pair_sbd.end() && it->second.state == SbdState::Shared && now_ms < it->second.state_expiry_ms);
+    }
+
+    // Returns whether two active subflows are coupled (confirmed Shared OR fail-closed UnderpoweredUnknown congested)
+    bool AreCoupled(int p, int q, double now_ms) const {
+        if (AreConfirmedShared(p, q, now_ms)) return true;
+        if (cfg.cc_engine == CcEngineType::MP_BBRv3_Uncoupled ||
+            cfg.cc_engine == CcEngineType::Draft_BBRv3_SP ||
+            cfg.cc_engine == CcEngineType::LeoCC_SP ||
+            cfg.sbd_algo == SbdAlgo::OracleSbd ||
+            cfg.sbd_algo == SbdAlgo::Disabled) {
+            return false;
+        }
+        PathPairKey pk(p, q);
+        auto it = graph.pair_sbd.find(pk);
+        if (it != graph.pair_sbd.end() && it->second.state == SbdState::ExoneratedDisjoint && now_ms < it->second.state_expiry_ms) {
+            return false;
         }
         // Invariant #3 Null-Power Discipline: UnderpoweredUnknown congested pairs couple fail-closed!
         if (!cfg.rk.enable_null_power_coupling) return false;
@@ -2982,7 +3011,7 @@ class SapexV4Controller {
         act.reserve(weights.size());
         for (const auto& kv : weights) act.push_back(kv.first);
         if (std::find(act.begin(), act.end(), pid) == act.end()) return {pid};
-        // BFS connected component under AreCoupled
+        // BFS connected component under AreCoupled (used by external baselines OLIA/BALIA/wVegas)
         std::vector<int> comp = {pid};
         std::unordered_set<int> vis = {pid};
         for (size_t i = 0; i < comp.size(); ++i) {
@@ -2996,6 +3025,81 @@ class SapexV4Controller {
         }
         std::sort(comp.begin(), comp.end());
         return comp;
+    }
+
+    // SapexV4_Cluster hard single-cwnd membership: strictly confirmed Shared pairs (ZERO split/merge thrashing!)
+    std::vector<int> GetConfirmedClusterMembers(int pid, double now_ms) const {
+        std::vector<int> act;
+        act.reserve(weights.size());
+        for (const auto& kv : weights) act.push_back(kv.first);
+        if (std::find(act.begin(), act.end(), pid) == act.end()) return {pid};
+        std::vector<int> comp = {pid};
+        std::unordered_set<int> vis = {pid};
+        for (size_t i = 0; i < comp.size(); ++i) {
+            int u = comp[i];
+            for (int v : act) {
+                if (!vis.count(v) && AreConfirmedShared(u, v, now_ms)) {
+                    vis.insert(v);
+                    comp.push_back(v);
+                }
+            }
+        }
+        std::sort(comp.begin(), comp.end());
+        return comp;
+    }
+
+    // Stateless RFC 6356 LIA / RFC 9438 coupled growth factor f_c across UnderpoweredUnknown peer clusters in P4_CUBIC
+    // (Exact 1/n fairness at M=1..100 with ZERO cross-path loss contagion onto clean P5_BBRv3 corridors!)
+    double ComputeUnknownCouplingFactor(int cid,
+                                        const std::vector<int>& members,
+                                        const ClusterCcState& cl,
+                                        double cl_cur_rtt_ms,
+                                        double now_ms) const {
+        if (!cfg.rk.enable_null_power_coupling || cfg.sbd_algo == SbdAlgo::OracleSbd ||
+            cfg.sbd_algo == SbdAlgo::Disabled || weights.size() <= 1) {
+            return 1.0;
+        }
+        double w_self = std::max(1.0, cl.cwnd);
+        double tau_self = std::max(0.001, cl_cur_rtt_ms * 0.001);
+        double sum_w_tau = w_self / tau_self;
+        double max_w_tau2 = w_self / (tau_self * tau_self);
+        int n_peers = 1;
+        std::unordered_set<int> seen_cids;
+        seen_cids.insert(cid);
+
+        std::vector<int> act;
+        act.reserve(weights.size());
+        for (const auto& kv : weights) act.push_back(kv.first);
+        std::sort(act.begin(), act.end());
+
+        for (int q : act) {
+            auto pcit = pid_to_cluster.find(q);
+            int qcid = (pcit != pid_to_cluster.end()) ? pcit->second : q;
+            if (seen_cids.count(qcid)) continue;
+            auto qcl_it = clusters.find(qcid);
+            if (qcl_it == clusters.end() || qcl_it->second.mode != ClusterMode::P4_CUBIC) continue;
+            bool all_ex = true;
+            for (int m : members) {
+                auto sit = graph.pair_sbd.find(PathPairKey(m, q));
+                if (sit == graph.pair_sbd.end() || sit->second.state != SbdState::ExoneratedDisjoint ||
+                    now_ms >= sit->second.state_expiry_ms) {
+                    all_ex = false;
+                    break;
+                }
+            }
+            if (all_ex) continue;
+            double w_q = std::max(1.0, qcl_it->second.cwnd);
+            double rtt_q = 40.0;
+            auto pit = graph.path_stats.find(q);
+            if (pit != graph.path_stats.end()) rtt_q = std::max(1.0, pit->second.srtt_ms);
+            double tau_q = std::max(0.001, rtt_q * 0.001);
+            sum_w_tau += w_q / tau_q;
+            max_w_tau2 = std::max(max_w_tau2, w_q / (tau_q * tau_q));
+            seen_cids.insert(qcid);
+            ++n_peers;
+        }
+        if (n_peers <= 1) return 1.0;
+        return std::clamp(w_self * max_w_tau2 / std::max(1e-12, sum_w_tau * sum_w_tau), 1e-4, 1.0);
     }
 
     // Plane A + Plane D control tick (True O(1) fast path for N=1!)
@@ -3185,12 +3289,27 @@ class SapexV4Controller {
             return;
         }
 
-        // Update minimal P3 wireless guard (strictly preempted by Plane B handover drain; cluster handoff owned by ClusterOnAck!)
+        // Update minimal P3 wireless guard (strictly preempted by Plane B handover drain)
         if (cfg.rk.enable_p3_wireless && cfg.cc_engine == CcEngineType::SapexV4_Cluster) {
             double bw_est = pe.bw_measured ? pe.bw_mbps : 50.0;
             double pser = PktSerMs(bw_est, pkt_bytes);
+            bool was_ex = ce.p3_guard.exonerated;
             ce.p3_guard.OnAck(now_ms, tx_time_ms, acked_pkts, pe.owd_tracker.last_med_owd, ecn_marked && cfg.allow_ecn);
             ce.p3_guard.StepProbe(now_ms, pe.srtt_ms, pe.owd_tracker, pser, pe.ecn_ewma > 0.01, pe.handover_drain_active);
+            if (!was_ex && ce.p3_guard.exonerated) {
+                // Rising edge of affirmative wireless exoneration: release any pre-exoneration loss caps/P4 lock-in
+                auto cl_it = pid_to_cluster.find(pid);
+                if (cl_it != pid_to_cluster.end() && clusters.count(cl_it->second)) {
+                    auto& cl = clusters.at(cl_it->second);
+                    cl.mode = ClusterMode::P5_BBRv3;
+                    cl.bbr_mode = BbrMode::PROBE_BW_UP;
+                    cl.bbr_bw_cycle += 1;
+                    cl.bbr_phase_start_ms = now_ms;
+                    cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
+                    cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
+                    cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
+                }
+            }
         }
 
         double rwnd_cap = (rwnd_pkts > 0) ? static_cast<double>(rwnd_pkts) : 200000.0;
@@ -3225,9 +3344,13 @@ class SapexV4Controller {
                 break;
             }
             case CcEngineType::SapexV4_Cluster:
-            default:
-                ClusterOnAck(pid, now_ms, pkt_bytes, ecn_marked && cfg.allow_ecn, rwnd_cap, all_sfs, acked_pkts, profile);
+            default: {
+                double rx_ms = (tx_time_ms > 0.0 && std::isfinite(rel_owd_ms))
+                                   ? (tx_time_ms + rel_owd_ms)
+                                   : std::numeric_limits<double>::quiet_NaN();
+                ClusterOnAck(pid, now_ms, rx_ms, pkt_bytes, ecn_marked && cfg.allow_ecn, rwnd_cap, all_sfs, acked_pkts, profile);
                 break;
+            }
         }
     }
 
@@ -3299,8 +3422,7 @@ class SapexV4Controller {
                                     (cl.bbr_mode == BbrMode::STARTUP || cl.bbr_mode == BbrMode::DRAIN ||
                                      cl.bbr_mode == BbrMode::PROBE_BW_REFILL || cl.bbr_mode == BbrMode::PROBE_BW_UP ||
                                      cl.bbr_mode == BbrMode::PROBE_BW_DOWN ||
-                                     (cl.bbr_mode == BbrMode::PROBE_BW_CRUISE &&
-                                      (now_ms - cl.bbr_phase_start_ms) < 2.0 * pe.srtt_ms)));
+                                     (cl.bbr_mode == BbrMode::PROBE_BW_CRUISE && (now_ms - cl.bbr_phase_start_ms) < 2.0 * pe.srtt_ms)));
                     }
                     is_cong = ce.p3_guard.ClassifyLoss(now_ms, tx_time_ms, pe.owd_tracker, PktSerMs(bw_est, pkt_bytes), in_probe, pe.srtt_ms, pe.q_stand_ms);
                 }
@@ -3323,7 +3445,7 @@ class SapexV4Controller {
         if (!pe.verified) return false;
         double dec = std::exp(-std::max(0.0, now_ms - pe.last_ts) / 6000.0);
         double tp = PktSerMs(pe.bw_measured ? pe.bw_mbps : 50.0, 1400);
-        double q_trig = std::max(3.0 * tp, 1.5 * pe.jitter_ms);
+        double q_trig = std::max(4.0 * tp, 2.0 * pe.jitter_ms);
         bool q_or_ecn = (pe.q_stand_ms * dec > q_trig) || (pe.ecn_ewma * dec > 0.01);
         if (q_or_ecn) return true;
         // Empty-pipe exonerated wireless drops are NOT shared bottleneck queue congestion
@@ -3368,10 +3490,27 @@ class SapexV4Controller {
             cl.l4s_capable = cfg.l4s_capable;
             cl.n_c = nc;
             cl.member_ids = members;
-            // RFC 6356 algebraically clean handback on merge: mean(sf_cwnds) — ZERO magic exponent!
+            // Inherit prior cluster mode/L4S state on split & NEVER respawn STARTUP on already-running subflows!
+            bool any_running = false;
+            double sum_bw = 0.0;
             double sum_w = 0.0, sum_r = 0.0;
             int cnt = 0;
             for (int m : members) {
+                auto pcit = pid_to_cluster.find(m);
+                if (pcit != pid_to_cluster.end()) {
+                    auto prev_it = clusters.find(pcit->second);
+                    if (prev_it != clusters.end()) {
+                        if (prev_it->second.mode == ClusterMode::P4_CUBIC) cl.mode = ClusterMode::P4_CUBIC;
+                        if (prev_it->second.l4s_fallback) cl.l4s_fallback = true;
+                        cl.prague_alpha = prev_it->second.prague_alpha;
+                        if (prev_it->second.bbr_mode != BbrMode::STARTUP) any_running = true;
+                    }
+                }
+                auto pit = graph.path_stats.find(m);
+                if (pit != graph.path_stats.end() && pit->second.bw_from_data && pit->second.bw_mbps > 0.02) {
+                    any_running = true;
+                    sum_bw += (pit->second.bw_cur_mbps > 0.02) ? pit->second.bw_cur_mbps : pit->second.bw_mbps;
+                }
                 auto cit = cc_state.find(m);
                 if (cit != cc_state.end()) {
                     sum_w += cit->second.cwnd;
@@ -3379,21 +3518,48 @@ class SapexV4Controller {
                     ++cnt;
                 }
             }
-            cl.cwnd = (cnt > 0) ? std::max(4.0, sum_w / static_cast<double>(cnt)) : 10.0;
+            cl.cwnd = (cnt > 0) ? std::max(2.0 * nc, sum_w / static_cast<double>(cnt)) : 10.0;
             cl.rate_b_ms = (cnt > 0) ? std::max(10.0, sum_r / static_cast<double>(cnt)) : (10.0 * pkt_b / 40.0);
             cl.cubic_wmax = cl.cwnd;
             cl.cubic_wtcp = cl.cwnd;
+            cl.cubic_epoch_ms = now_ms;
+            if (cl.mode == ClusterMode::P4_CUBIC) cl.last_p4_event_ms = now_ms;
+            if (any_running) {
+                cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
+                cl.bbr_phase_start_ms = now_ms;
+                if (sum_bw > 0.02) cl.bbr_bw_max.Update(0, sum_bw);
+            }
             cl.bbr_next_probe_rtt_ms = now_ms + graph.rng.Uniform(8000.0, 12000.0);
             it = clusters.emplace(cid, std::move(cl)).first;
         } else if (it->second.member_ids != members) {
-            // ANY cluster membership change (merge, split, or path swap) resets delivery-rate history
-            // so a split path NEVER inherits a multi-path aggregate BW ceiling!
             auto& cl = it->second;
+            // Inherit P4_CUBIC / L4S fallback from any absorbed member cluster BEFORE erasing clusters[m]!
+            for (int m : members) {
+                if (m == cid) continue;
+                auto mit = clusters.find(m);
+                if (mit != clusters.end()) {
+                    if (mit->second.mode == ClusterMode::P4_CUBIC && cl.mode != ClusterMode::P4_CUBIC) {
+                        cl.mode = ClusterMode::P4_CUBIC;
+                        cl.cubic_epoch_ms = now_ms;
+                        cl.last_p4_event_ms = now_ms;
+                    }
+                    if (mit->second.l4s_fallback) cl.l4s_fallback = true;
+                }
+            }
+            double old_cwnd = std::max(1.0, cl.cwnd);
             cl.bbr_bw_max.Reset();
             cl.deliv_est.Reset();
-            if (nc > cl.n_c && cl.bbr_mode != BbrMode::STARTUP) {
-                // Cluster grew (newly coupled subflow(s)): combine existing single-flow cluster window
-                // with newly added subflows' windows as exact single-flow-equivalent average (never cl.cwnd/nc!).
+            double sum_bw = 0.0;
+            for (int m : members) {
+                auto pit = graph.path_stats.find(m);
+                if (pit != graph.path_stats.end() && pit->second.bw_from_data && pit->second.bw_mbps > 0.02) {
+                    sum_bw += (pit->second.bw_cur_mbps > 0.02) ? pit->second.bw_cur_mbps : pit->second.bw_mbps;
+                }
+            }
+            if (sum_bw > 0.02) cl.bbr_bw_max.Update(cl.bbr_bw_cycle, sum_bw);
+
+            if (nc > cl.n_c) {
+                // Cluster grew (confirmed Shared merge): combine as exact single-flow-equivalent average (including from STARTUP!)
                 double sum_eq = cl.cwnd;
                 int eq_cnt = 1;
                 for (int m : members) {
@@ -3405,7 +3571,7 @@ class SapexV4Controller {
                     }
                 }
                 double mean_w = sum_eq / static_cast<double>(eq_cnt);
-                cl.cwnd = std::max(std::max(4.0, 2.0 * nc), mean_w);
+                cl.cwnd = std::max(std::max(2.0, 2.0 * nc), mean_w);
                 if (std::isfinite(cl.bbr_inflight_hi)) {
                     cl.bbr_inflight_hi = std::max(cl.cwnd, std::min(cl.bbr_inflight_hi, cl.cwnd * 1.25));
                 }
@@ -3416,7 +3582,7 @@ class SapexV4Controller {
                     cl.cubic_epoch_ms = now_ms;
                 }
             } else if (nc < cl.n_c) {
-                // Cluster shrank (split / exoneration / path eviction): hand each remaining member its own cwnd/rate!
+                // Cluster shrank (split / exoneration / path eviction): preserve scaled bounds (NEVER wipe to Inf!)
                 double sum_w = 0.0, sum_r = 0.0;
                 for (int m : members) {
                     auto cit = cc_state.find(m);
@@ -3425,10 +3591,17 @@ class SapexV4Controller {
                         sum_r += cit->second.rate_b_ms;
                     }
                 }
-                if (sum_w > 0.0) cl.cwnd = std::max(4.0, std::min(cl.cwnd, sum_w));
+                if (sum_w > 0.0) {
+                    double frac = std::clamp(sum_w / old_cwnd, 0.25, 1.0);
+                    cl.cwnd = std::max(2.0 * nc, std::min(cl.cwnd, sum_w));
+                    if (std::isfinite(cl.bbr_inflight_hi)) {
+                        cl.bbr_inflight_hi = std::max(cl.cwnd, cl.bbr_inflight_hi * frac);
+                    }
+                    if (std::isfinite(cl.bbr_inflight_lo)) {
+                        cl.bbr_inflight_lo = std::max(cl.cwnd, cl.bbr_inflight_lo * frac);
+                    }
+                }
                 if (sum_r > 0.0) cl.rate_b_ms = std::max(10.0, std::min(cl.rate_b_ms, sum_r));
-                cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
-                cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
             }
             cl.n_c = nc;
             cl.member_ids = members;
@@ -3508,7 +3681,7 @@ class SapexV4Controller {
         bool entering = (cl.mode != ClusterMode::P4_CUBIC);
         double cur_w = cl.cwnd;
         cl.cubic_wmax = (cur_w < cl.cubic_wmax) ? (cur_w * 0.85) : cur_w;  // Fast convergence (1 + 0.7)/2 = 0.85
-        double min_w = std::max(4.0, 2.0 * static_cast<double>(cl.n_c));
+        double min_w = std::max(2.0, 2.0 * static_cast<double>(cl.n_c));
         cl.cwnd = std::max(min_w, cur_w * 0.70);
         cl.cubic_k = std::cbrt(std::max(0.0, cl.cubic_wmax - cl.cwnd) / 0.4);
         cl.cubic_wtcp = cl.cwnd;
@@ -3525,13 +3698,15 @@ class SapexV4Controller {
 
     void ClusterOnAck(int pid,
                       double now_ms,
+                      double rx_ms,
                       uint32_t pkt_b,
                       bool ecn_marked,
                       double rwnd_cap,
                       const std::unordered_map<int, SubflowRuntime>& all_sfs,
                       uint32_t acked_pkts,
-                      const TrafficProfile& profile) {
-        auto members = GetClusterMembers(pid, now_ms);
+                      const TrafficProfile& /*profile*/) {
+        auto members = GetConfirmedClusterMembers(pid, now_ms);
+        int cid = members.front();
         ClusterCcState& cl = SyncClusterFor(pid, members, now_ms, pkt_b);
 
         // Plane B handover drain on this subflow: preserve pacing cap without mutating cluster model
@@ -3552,6 +3727,7 @@ class SapexV4Controller {
                 // Confirmed Plane B handover -> clean reset into P5 PROBE_BW_REFILL!
                 cl.mode = ClusterMode::P5_BBRv3;
                 cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
+                cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
                 cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
                 cl.bbr_mode = BbrMode::PROBE_BW_REFILL;
                 cl.bbr_phase_start_ms = now_ms;
@@ -3561,7 +3737,7 @@ class SapexV4Controller {
         // Aggregate cluster telemetry using ONE true cluster-wide delivery estimator (zero n_c peak inflation!)
         double cl_inflight = 0.0;
         double w_min_rtt_num = 0.0, w_cur_rtt_num = 0.0, w_den = 0.0;
-        double cl_q_stand = 0.0;
+        double cl_q_stand = 0.0, cl_q_peak = 0.0;
         bool any_p3_ex = false;
         bool any_p3_probe = false;
         double max_p3_lr = 0.0;
@@ -3574,6 +3750,7 @@ class SapexV4Controller {
                 r_cur = std::max(0.5, pit->second.srtt_ms);
                 if (pit->second.bw_from_data) bw_m = pit->second.bw_cur_mbps;
                 cl_q_stand = std::max(cl_q_stand, pit->second.q_stand_ms);
+                cl_q_peak = std::max(cl_q_peak, pit->second.q_recent_max_ms);
             } else if (sit != all_sfs.end()) {
                 r_min = std::max(0.5, sit->second.min_rtt_ms);
                 r_cur = std::max(0.5, sit->second.srtt_ms);
@@ -3597,23 +3774,25 @@ class SapexV4Controller {
         double cl_min_rtt = std::max(0.5, (w_den > 0.0) ? (w_min_rtt_num / w_den) : 40.0);
         double cl_cur_rtt = std::max(cl_min_rtt, (w_den > 0.0) ? (w_cur_rtt_num / w_den) : cl_min_rtt);
         // RFC 3522 Eifel undo on affirmative P3 wireless exoneration (single owner in ClusterOnAck):
-        // clear spurious pre-exoneration BBR caps and enter 1.25x PROBE_BW_UP when standing queue is empty.
+        // clear spurious pre-exoneration BBR caps, preserve STARTUP (never kill 1 Gbps slow start!),
+        // and enter 1.25x PROBE_BW_UP from steady-state when standing queue is empty.
         if (any_p3_ex && !cl.p3_ex_active) {
             cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
+            cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
             cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
             double ex_q_thr = std::max(2.0, 0.08 * cl_min_rtt);
             if (cl.mode == ClusterMode::P4_CUBIC && cl_q_stand < ex_q_thr) {
                 cl.mode = ClusterMode::P5_BBRv3;
             }
-            if (cl.mode == ClusterMode::P5_BBRv3 && cl_q_stand < ex_q_thr) {
+            if (cl.mode == ClusterMode::P5_BBRv3 && cl.bbr_mode != BbrMode::STARTUP && cl_q_stand < ex_q_thr) {
                 cl.bbr_mode = BbrMode::PROBE_BW_UP;
                 cl.bbr_phase_start_ms = now_ms;
             }
         }
         cl.p3_ex_active = any_p3_ex;
-        double cl_bw_cur_mbps = cl.deliv_est.OnAck(now_ms, pkt_b, cl_min_rtt, acked_pkts);
+        double cl_bw_cur_mbps = cl.deliv_est.OnAck(now_ms, pkt_b, cl_min_rtt, acked_pkts, rx_ms);
         double cl_bw_max_mbps = (cl_bw_cur_mbps > 0.01)
-                                    ? cl.bbr_bw_max.Update(cl.round_id, cl_bw_cur_mbps)
+                                    ? cl.bbr_bw_max.Update(cl.bbr_bw_cycle, cl_bw_cur_mbps)
                                     : cl.bbr_bw_max.MaxVal(0.0);
         // Seed warm-up delivery rate from already-measured members (NEVER feed cl.cwnd -> 2*bdp(cl.cwnd) loop!)
         double seed_mbps = 0.0;
@@ -3631,7 +3810,7 @@ class SapexV4Controller {
         double bw_b_ms = bw_eff * 125.0;
         double bdp_pkts = has_bw_model ? std::max(4.0, (bw_b_ms * cl_min_rtt) / std::max<double>(pkt_b, 1.0)) : cl.cwnd;
         double cwnd_max = std::min(200000.0, std::max(32.0, 1.25 * rwnd_cap));
-        double min_w = std::max(4.0, 2.0 * static_cast<double>(cl.n_c));
+        double min_w = std::max(2.0, 2.0 * static_cast<double>(cl.n_c));
 
         // Track non-draining queue horizon (for P5 -> P4 moderate-BDP CUBIC / AQM detection)
         if (cl_q_stand >= 0.20 * cl_min_rtt) {
@@ -3647,23 +3826,9 @@ class SapexV4Controller {
         if (cl.round_start_ms < -1e8) cl.round_start_ms = now_ms;
         bool new_round = (now_ms - cl.round_start_ms) >= std::max(4.0, cl_cur_rtt);
 
-        // L4S RFC 9331 §4.3 Classic-Queue Fallback & ECN handling
+        // RFC 3168 Classic ECN & RFC 9331 L4S Prague per-RTT response (ZERO ECN-ignoring latches!)
         if (ecn_marked && (now_ms - cl.last_ecn_cut_ms) >= std::max(5.0, cl_cur_rtt)) {
-            double ecn_f = (pit_self != graph.path_stats.end()) ? pit_self->second.ecn_ewma : 0.10;
-            if (cfg.rk.enable_l4s_fallback && cl.l4s_capable && !cl.l4s_fallback &&
-                (cl.mode == ClusterMode::L4S_PRAGUE || (cl.bbr_mode != BbrMode::STARTUP && cl.bbr_mode != BbrMode::DRAIN))) {
-                bool deep_classic = (cl_q_stand >= std::max(8.0, 0.25 * cl_min_rtt));
-                bool shared_ce_bloat = (ecn_f >= 0.50 && cl_q_stand >= std::max(5.0, 0.15 * cl_min_rtt));
-                if (deep_classic || shared_ce_bloat) {
-                    cl.l4s_classic_rounds += 1;
-                    if (cl.l4s_classic_rounds >= 3) cl.l4s_fallback = true;
-                } else if (cl_q_stand < 4.0) {
-                    cl.l4s_classic_rounds = 0;
-                }
-            }
             if (cl.l4s_capable && !cl.l4s_fallback) {
-                // Genuine L4S: RFC 9331 Prague proportional backoff on cluster window (per-RTT alpha!)
-                cl.prague_alpha = (1.0 - 0.0625) * cl.prague_alpha + 0.0625 * ecn_f;
                 double beta_ecn = std::max(0.50, 1.0 - 0.50 * cl.prague_alpha);
                 cl.cwnd = std::max(min_w, cl.cwnd * beta_ecn);
                 cl.bbr_inflight_hi = cl.cwnd;
@@ -3675,43 +3840,81 @@ class SapexV4Controller {
                 cl.last_ecn_cut_ms = now_ms;
                 cl.last_l4s_ce_ms = now_ms;
                 cl.last_p4_event_ms = now_ms;
-            } else if (cfg.rk.enable_cluster_cubic_p4) {
-                // Classic RFC 3168 ECN: unresponsive-competitor counter updated strictly once per round below.
-                if (cl.p4_consec_unresp_cuts >= 3) {
-                    cl.mode = ClusterMode::P5_BBRv3;
-                    cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
-                    cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
-                    if (cl.bbr_mode == BbrMode::STARTUP || cl.bbr_mode == BbrMode::DRAIN) {
-                        cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
-                        cl.bbr_phase_start_ms = now_ms;
-                    }
+            } else if (cl.mode == ClusterMode::P4_CUBIC && cfg.rk.enable_cluster_cubic_p4) {
+                ApplyExactClusterCubicCut(cl, now_ms, cl_cur_rtt, pkt_b, true);
+                cl.last_ecn_cut_ms = now_ms;
+            } else {
+                // RFC 3168 §5: treat Classic CE equivalently to congestion signal in native IETF BBRv3 (P5)
+                if (cl.bbr_mode == BbrMode::STARTUP) {
+                    double hi_sample = std::max(cl_inflight, bdp_pkts);
+                    cl.bbr_inflight_hi = std::max(min_w, std::min(cl.bbr_inflight_hi, hi_sample * 0.85));
+                    cl.cwnd = std::max(min_w, 0.70 * cl.cwnd);
+                    cl.bbr_mode = BbrMode::DRAIN;
+                    cl.bbr_phase_start_ms = now_ms;
                 } else {
-                    ApplyExactClusterCubicCut(cl, now_ms, cl_cur_rtt, pkt_b, true);
+                    double bw_lo_base = std::isfinite(cl.bbr_bw_lo) ? cl.bbr_bw_lo : est_mbps;
+                    cl.bbr_bw_lo = std::max(0.02, std::max(cl_bw_cur_mbps, 0.70 * bw_lo_base));
+                    if (cl.bbr_mode == BbrMode::PROBE_BW_UP) {
+                        double hi_sample = std::max(cl_inflight, bdp_pkts);
+                        cl.bbr_inflight_hi = std::max(min_w, std::min(cl.bbr_inflight_hi, hi_sample * 0.85));
+                        cl.bbr_mode = BbrMode::PROBE_BW_DOWN;
+                        cl.bbr_phase_start_ms = now_ms;
+                    } else {
+                        double if_lo_base = std::isfinite(cl.bbr_inflight_lo) ? cl.bbr_inflight_lo : std::max(cl_inflight, cl.cwnd);
+                        cl.bbr_inflight_lo = std::max(min_w, std::max(cl.round_acked, 0.70 * if_lo_base));
+                    }
+                    if (cfg.rk.enable_cluster_cubic_p4 && !IsClusterHandoverSuspect(members, cl_min_rtt) &&
+                        cl_q_stand >= cfg.rk.p4_deep_q_ratio * cl_min_rtt) {
+                        ApplyExactClusterCubicCut(cl, now_ms, cl_cur_rtt, pkt_b, true);
+                    }
                 }
                 cl.last_ecn_cut_ms = now_ms;
             }
         }
 
-        // Handle round boundary in P5 (BBRv3) & unresponsive-competitor recovery in P4 (CUBIC)
+        // Handle round boundary: RFC 9331 Prague alpha + post-warmup L4S fallback + IETF BBRv3 & CE-7 P5->P4
         if (new_round) {
             double tot_r = cl.round_acked + cl.round_lost;
             double loss_th = any_p3_ex ? std::min(0.10, 2.5 * max_p3_lr + 0.02) : 0.02;
-            bool any_ecn_obs = (cl.round_ecn > 0.0) || (pit_self != graph.path_stats.end() && pit_self->second.has_ecn_obs);
-            bool classic_ecn_mode = (!cl.l4s_capable || cl.l4s_fallback);
-            if (any_ecn_obs && (cl.mode == ClusterMode::P4_CUBIC || (cl.mode == ClusterMode::P5_BBRv3 && classic_ecn_mode))) {
-                if (cl_q_stand >= 0.50 * cl_min_rtt && (cl.round_ecn > 0.0 || cl.round_lost > 0.0)) {
-                    cl.p4_consec_unresp_cuts += 1;
-                    if (cl.p4_consec_unresp_cuts >= 3 && cl.mode == ClusterMode::P4_CUBIC) {
-                        cl.mode = ClusterMode::P5_BBRv3;
-                        cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
-                        cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
-                        cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
-                        cl.bbr_phase_start_ms = now_ms;
+            double round_ecn_f = cl.round_ecn / std::max(1.0, cl.round_acked);
+
+            // RFC 9331 §4.1 & §4.3: per-RTT Prague alpha update + post-warmup Classic-Queue fallback
+            if (cl.l4s_capable && !cl.l4s_fallback) {
+                if (cl.mode == ClusterMode::L4S_PRAGUE || cl.round_ecn > 0.0) {
+                    cl.prague_alpha = (1.0 - 0.0625) * cl.prague_alpha + 0.0625 * round_ecn_f;
+                }
+                if (cfg.rk.enable_l4s_fallback && cl.round_id >= 4 &&
+                    cl.bbr_mode != BbrMode::STARTUP && cl.bbr_mode != BbrMode::DRAIN) {
+                    bool deep_classic = (cl.round_ecn > 0.0 && cl_q_stand >= std::max(5.0, 0.15 * cl_min_rtt));
+                    bool single_q_ce_sat = (cl.round_acked >= 2.0 && round_ecn_f >= 0.75 && cl_q_stand >= 1.5);
+                    if (deep_classic || single_q_ce_sat) {
+                        cl.l4s_classic_rounds += 1;
+                        if (cl.l4s_classic_rounds >= 3) {
+                            cl.l4s_fallback = true;
+                            if (cl.mode == ClusterMode::L4S_PRAGUE) {
+                                if (cfg.rk.enable_cluster_cubic_p4 && cl_q_stand >= cfg.rk.p4_deep_q_ratio * cl_min_rtt) {
+                                    cl.mode = ClusterMode::P4_CUBIC;
+                                    cl.cubic_wmax = std::max(cl.cwnd, bdp_pkts);
+                                    cl.cubic_k = 0.0;
+                                    cl.cubic_wtcp = cl.cwnd;
+                                    cl.cubic_epoch_ms = now_ms;
+                                    cl.last_p4_event_ms = now_ms;
+                                } else {
+                                    cl.mode = ClusterMode::P5_BBRv3;
+                                    cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
+                                    cl.bbr_phase_start_ms = now_ms;
+                                    cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
+                                    cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
+                                    cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
+                                }
+                            }
+                        }
+                    } else if (cl_q_stand < 1.5) {
+                        cl.l4s_classic_rounds = 0;
                     }
-                } else if (cl_q_stand < 0.35 * cl_min_rtt) {
-                    cl.p4_consec_unresp_cuts = 0;
                 }
             }
+
             if (tot_r >= 8.0 && !any_p3_probe) {
                 double lr = cl.round_lost / tot_r;
                 bool startup_loss = (cl.mode == ClusterMode::P5_BBRv3 && cl.bbr_mode == BbrMode::STARTUP &&
@@ -3720,18 +3923,21 @@ class SapexV4Controller {
                 if (startup_loss || steady_loss) {
                     if (cl.bbr_mode == BbrMode::STARTUP) {
                         double hi_sample = std::max(cl_inflight, bdp_pkts);
-                        cl.bbr_inflight_hi = std::max(min_w, hi_sample * 0.85);
+                        cl.bbr_inflight_hi = std::max(min_w, std::min(cl.bbr_inflight_hi, hi_sample * 0.85));
                         cl.cwnd = std::max(min_w, 0.70 * cl.cwnd);
                         cl.bbr_mode = BbrMode::DRAIN;
                         cl.bbr_phase_start_ms = now_ms;
                     } else if (!any_p3_ex) {
-                        // Exact IETF draft-ietf-ccwg-bbr §4.5.6.2: bw_lo = max(delivery_rate, 0.70 * bw_lo)
-                        // (prevents 0.70^k wireless starvation spirals while yielding cleanly to shared-bottleneck competitors!)
+                        // Exact IETF draft-ietf-ccwg-bbr §4.5.6.2-3 (full DraftBBRv3Engine parity: inflight_lo + bw_lo!)
                         double bw_lo_base = std::isfinite(cl.bbr_bw_lo) ? cl.bbr_bw_lo : est_mbps;
                         cl.bbr_bw_lo = std::max(0.02, std::max(cl_bw_cur_mbps, 0.70 * bw_lo_base));
-                        double hi_sample = std::max(cl_inflight, bdp_pkts);
-                        double hi_floor = std::max(min_w, 0.85 * bdp_pkts);
-                        cl.bbr_inflight_hi = std::max(hi_floor, std::min(cl.bbr_inflight_hi, hi_sample * 0.85));
+                        if (cl.bbr_mode == BbrMode::PROBE_BW_UP) {
+                            double hi_sample = std::max(cl_inflight, bdp_pkts);
+                            cl.bbr_inflight_hi = std::max(min_w, std::min(cl.bbr_inflight_hi, hi_sample * 0.85));
+                        } else {
+                            double if_lo_base = std::isfinite(cl.bbr_inflight_lo) ? cl.bbr_inflight_lo : std::max(cl_inflight, cl.cwnd);
+                            cl.bbr_inflight_lo = std::max(min_w, std::max(cl.round_acked, 0.70 * if_lo_base));
+                        }
                         bool in_pbw = (cl.bbr_mode == BbrMode::PROBE_BW_UP ||
                                        cl.bbr_mode == BbrMode::PROBE_BW_REFILL ||
                                        (cl.bbr_mode == BbrMode::PROBE_BW_CRUISE &&
@@ -3740,17 +3946,24 @@ class SapexV4Controller {
                             cl.bbr_mode = BbrMode::PROBE_BW_DOWN;
                             cl.bbr_phase_start_ms = now_ms;
                         }
-                        // Clean P5 -> P4 transition when CUBIC-like sustained standing queue accompanies congestion loss
-                        // (strictly preempted by Plane B handover detection, STARTUP, DRAIN, and PROBE_RTT!)
+                        // Exact CE-7 3-zone buffer-depth P5 -> P4 separator:
+                        //   [q_nonempty_min, p4_deep_q_ratio*RTT) -> shallow FIFO (enter P4_CUBIC for CUBIC/M-scale fairness!)
+                        //   [p4_deep_q_ratio, 3.50]*RTT -> moderate-BDP (defer isolated drops for BBRv3 coex; enter on sustained queue!)
+                        //   >= 3.50*RTT -> extreme bloatbuffer (enter P4_CUBIC!)
                         if (cfg.rk.enable_cluster_cubic_p4 && in_pbw &&
                             !IsClusterHandoverSuspect(members, cl_min_rtt)) {
-                            bool q_sustained = (cl.nondrain_q_since_ms > 0.0) &&
-                                               ((now_ms - cl.nondrain_q_since_ms) >= std::max(100.0, 2.0 * cl_cur_rtt));
-                            bool deep_q = q_sustained && (cl_q_stand >= cfg.rk.p4_deep_q_ratio * cl_min_rtt);
+                            double q_eval = std::max(cl_q_stand, cl_q_peak);
+                            double q_nonempty_min = std::max(2.0, 4.0 * PktSerMs(est_mbps, pkt_b));
+                            bool shallow_fifo = (q_eval >= q_nonempty_min && q_eval < cfg.rk.p4_deep_q_ratio * cl_min_rtt);
+                            bool extreme_bloat = (q_eval >= 3.50 * cl_min_rtt);
+                            bool deep_sustained = (cl.nondrain_q_since_ms > 0.0) &&
+                                                  (cl_q_stand >= cfg.rk.p4_deep_q_ratio * 0.85 * cl_min_rtt) &&
+                                                  ((now_ms - cl.nondrain_q_since_ms) >= std::max(150.0, 15.0 * cl_min_rtt));
                             bool nondrain_q = (cl.nondrain_q_since_ms > 0.0) &&
-                                              ((now_ms - cl.nondrain_q_since_ms) >= std::max(4000.0, 40.0 * cl_min_rtt)) &&
+                                              (cl_q_stand >= cfg.rk.p4_deep_q_ratio * 0.60 * cl_min_rtt) &&
+                                              ((now_ms - cl.nondrain_q_since_ms) >= std::max(3000.0, 30.0 * cl_min_rtt)) &&
                                               (cl.nondrain_loss_cnt >= 1);
-                            if (deep_q || nondrain_q) {
+                            if (shallow_fifo || extreme_bloat || deep_sustained || nondrain_q) {
                                 ApplyExactClusterCubicCut(cl, now_ms, cl_cur_rtt, pkt_b, true);
                             }
                             if (cl.nondrain_q_since_ms > 0.0) cl.nondrain_loss_cnt += 1;
@@ -3799,14 +4012,17 @@ class SapexV4Controller {
         // Execute active Cluster CC mode
         uint32_t ap = std::max<uint32_t>(1u, acked_pkts);
         if (cl.mode == ClusterMode::P4_CUBIC) {
-            // Exact unmodified RFC 9438 Cluster CUBIC congestion avoidance (C = 0.4, beta = 0.7!)
+            // Exact RFC 9438 Cluster CUBIC + stateless RFC 6356/9438 UnderpoweredUnknown coupled growth (f_c <= 1.0)
+            double f_c = ComputeUnknownCouplingFactor(cid, members, cl, cl_cur_rtt, now_ms);
             if (cl_inflight + 4.0 >= 0.70 * cl.cwnd || cl.cwnd <= std::min(20.0, 0.5 * bdp_pkts)) {
                 double t_s = std::max(0.0, (now_ms - cl.cubic_epoch_ms) * 0.001);
                 double rtt_s = std::max(0.001, cl_cur_rtt * 0.001);
-                double dt = t_s + rtt_s - cl.cubic_k;
-                double w_cub = 0.4 * (dt * dt * dt) + cl.cubic_wmax;
+                double c_eff = 0.4 * f_c * f_c;
+                double k_eff = cl.cubic_k / std::cbrt(std::max(1e-8, f_c * f_c));
+                double dt = t_s + rtt_s - k_eff;
+                double w_cub = c_eff * (dt * dt * dt) + cl.cubic_wmax;
                 constexpr double kAlphaReno = 3.0 * (1.0 - 0.70) / (1.0 + 0.70);  // Exact RFC 9438 = 0.52941
-                cl.cubic_wtcp += static_cast<double>(ap) * kAlphaReno / std::max(1.0, cl.cwnd);
+                cl.cubic_wtcp += static_cast<double>(ap) * (kAlphaReno * f_c) / std::max(1.0, cl.cwnd);
                 double target = std::max(w_cub, cl.cubic_wtcp);
                 if (target > cl.cwnd) {
                     double inc = static_cast<double>(ap) * (target - cl.cwnd) / std::max(1.0, cl.cwnd);
@@ -3821,11 +4037,14 @@ class SapexV4Controller {
             if ((now_ms - cl.last_p4_event_ms) >= quiet_need_ms && cl_q_stand < 0.25 * cl_min_rtt &&
                 cl.cwnd >= cl.cubic_wmax) {
                 double handoff_mbps = (cl.cwnd * pkt_b * 8.0) / (std::max(0.5, cl_cur_rtt) * 1000.0);
-                cl.bbr_bw_max.Update(cl.round_id, std::max(0.05, handoff_mbps));
+                cl.bbr_bw_max.Reset();
+                cl.bbr_bw_cycle += 1;
+                cl.bbr_bw_max.Update(cl.bbr_bw_cycle, std::max(0.05, handoff_mbps));
                 cl.mode = ClusterMode::P5_BBRv3;
                 cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
                 cl.bbr_phase_start_ms = now_ms;
                 cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
+                cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
                 cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
             }
         } else if (cl.mode == ClusterMode::L4S_PRAGUE) {
@@ -3838,10 +4057,11 @@ class SapexV4Controller {
                 cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
                 cl.bbr_phase_start_ms = now_ms;
                 cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
+                cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
                 cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
             }
         } else {
-            // P5: Exact unmodified IETF Cluster BBRv3
+            // P5: Exact unmodified IETF Cluster BBRv3 (with full BBRResetLowerBounds & inflight_lo parity!)
             if (cl.bbr_next_probe_rtt_ms < 0.0) cl.bbr_next_probe_rtt_ms = now_ms + graph.rng.Uniform(8000.0, 12000.0);
             double pg = 1.0, cg = 2.0;
             if (cl.bbr_mode == BbrMode::STARTUP) {
@@ -3851,6 +4071,8 @@ class SapexV4Controller {
                 pg = 0.75;
                 cg = 2.0;
                 if (cl_inflight <= bdp_pkts || (now_ms - cl.bbr_phase_start_ms) >= 2.0 * cl_cur_rtt) {
+                    cl.bbr_bw_lo = std::numeric_limits<double>::infinity();        // BBRResetLowerBounds()
+                    cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
                     cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
                     cl.bbr_phase_start_ms = now_ms;
                 }
@@ -3859,6 +4081,7 @@ class SapexV4Controller {
                 cl.rate_b_ms = std::max((2.0 * pkt_b) / cl_cur_rtt, bw_b_ms);
                 if ((now_ms - cl.bbr_phase_start_ms) >= std::max(200.0, cl_cur_rtt)) {
                     cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
+                    cl.bbr_bw_cycle += 1;
                     cl.bbr_phase_start_ms = now_ms;
                     cl.bbr_next_probe_rtt_ms = now_ms + graph.rng.Uniform(8000.0, 12000.0);
                 }
@@ -3876,19 +4099,14 @@ class SapexV4Controller {
                     // Exact symmetric 0.75x drain matching 1.25x PROBE_BW_UP (flushes 0.25*RTT probe blip in 1 RTT!)
                     pg = 0.75;
                     if ((cl_inflight <= bdp_pkts && cl_q_stand <= 1.0) || el >= 1.5 * cl_cur_rtt) {
+                        cl.bbr_bw_lo = std::numeric_limits<double>::infinity();        // BBRResetLowerBounds()
+                        cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
                         cl.bbr_mode = BbrMode::PROBE_BW_CRUISE;
                         cl.bbr_phase_start_ms = now_ms;
                     }
                 } else if (cl.bbr_mode == BbrMode::PROBE_BW_CRUISE) {
                     pg = 0.99;
-                    double p3_drn_thr = std::max(1.0, 4.0 * PktSerMs(est_mbps, pkt_b));
-                    if (any_p3_ex && cl_q_stand > p3_drn_thr) {
-                        if (cl_bw_cur_mbps > 0.05) {
-                            cl.bbr_bw_max.DecayToward(cl_bw_cur_mbps, 0.25);
-                        }
-                        cl.bbr_mode = BbrMode::PROBE_BW_DOWN;
-                        cl.bbr_phase_start_ms = now_ms;
-                    } else if (el >= std::max(1800.0, 14.0 * cl_cur_rtt)) {
+                    if (el >= std::max(1800.0, 14.0 * cl_cur_rtt)) {
                         cl.bbr_mode = BbrMode::PROBE_BW_REFILL;
                         cl.bbr_phase_start_ms = now_ms;
                     }
@@ -3896,8 +4114,10 @@ class SapexV4Controller {
                     pg = 1.0;
                     if (el >= cl_cur_rtt) {
                         cl.bbr_inflight_hi = std::numeric_limits<double>::infinity();
+                        cl.bbr_inflight_lo = std::numeric_limits<double>::infinity();
                         cl.bbr_bw_lo = std::numeric_limits<double>::infinity();
                         cl.bbr_mode = BbrMode::PROBE_BW_UP;
+                        cl.bbr_bw_cycle += 1;
                         cl.bbr_phase_start_ms = now_ms;
                     }
                 } else {
@@ -3905,7 +4125,7 @@ class SapexV4Controller {
                     double up_cap = any_p3_ex ? std::max(600.0, 15.0 * cl_cur_rtt) : std::max(120.0, 3.0 * cl_cur_rtt);
                     bool q_built = any_p3_ex ? (cl_q_stand >= std::max(2.0, 0.06 * cl_min_rtt))
                                              : (cl_q_stand >= std::max(1.5, 0.05 * cl_min_rtt));
-                    bool if_sat = any_p3_ex ? (cl_inflight >= 1.80 * bdp_pkts) : (cl_inflight >= 1.40 * bdp_pkts);
+                    bool if_sat = !any_p3_ex && (cl_inflight >= 1.40 * bdp_pkts);
                     if ((el >= cl_cur_rtt && (q_built || if_sat)) || (el >= up_cap)) {
                         cl.bbr_mode = BbrMode::PROBE_BW_DOWN;
                         cl.bbr_phase_start_ms = now_ms;
@@ -3920,35 +4140,26 @@ class SapexV4Controller {
                 cl.rate_b_ms = std::max((2.0 * pkt_b) / cl_cur_rtt, pg * (cl.cwnd * pkt_b) / cl_cur_rtt);
             } else {
                 double target_cw = std::min(cwnd_max, std::max(min_w, cg * bdp_pkts));
-                if (cl.bbr_mode != BbrMode::PROBE_BW_UP && cl.bbr_mode != BbrMode::PROBE_BW_REFILL &&
-                    std::isfinite(cl.bbr_inflight_hi)) {
-                    target_cw = std::min(target_cw, cl.bbr_inflight_hi);
+                if (cl.bbr_mode != BbrMode::PROBE_BW_UP && cl.bbr_mode != BbrMode::PROBE_BW_REFILL) {
+                    if (std::isfinite(cl.bbr_inflight_hi)) target_cw = std::min(target_cw, cl.bbr_inflight_hi);
+                    if (std::isfinite(cl.bbr_inflight_lo)) target_cw = std::min(target_cw, cl.bbr_inflight_lo);
                 }
                 cl.cwnd = std::max(min_w, target_cw);
                 cl.rate_b_ms = std::max((2.0 * pkt_b) / cl_cur_rtt, pg * bw_b_ms);
             }
         }
 
-        // Realtime Media smoothness cap (C2): smooth both cwnd and pacing rate (and BBR inflight_hi)
-        if (profile.media_smooth_alpha > 0.0 && cl_q_stand > profile.yield_target_ms &&
-            (now_ms - cc_state[pid].last_media_red_ms) >= cl_cur_rtt) {
-            cl.cwnd = std::max(min_w, cl.cwnd * (1.0 - profile.media_smooth_alpha));
-            cl.rate_b_ms = std::max((2.0 * pkt_b) / cl_cur_rtt, cl.rate_b_ms * (1.0 - profile.media_smooth_alpha));
-            if (cl.mode == ClusterMode::P5_BBRv3) {
-                cl.bbr_inflight_hi = std::max(min_w, std::min(cl.bbr_inflight_hi, cl.cwnd));
-            }
-            cc_state[pid].last_media_red_ms = now_ms;
-        }
-
         DistributeClusterToSubflows(cl, members, pkt_b, all_sfs);
     }
 
     void ClusterOnLoss(int pid, double now_ms, uint32_t pkt_b) {
-        auto members = GetClusterMembers(pid, now_ms);
+        auto members = GetConfirmedClusterMembers(pid, now_ms);
         ClusterCcState& cl = SyncClusterFor(pid, members, now_ms, pkt_b);
         cl.round_lost += 1.0;
 
-        double w_min_rtt_num = 0.0, w_cur_rtt_num = 0.0, w_den = 0.0, cl_q_stand = 0.0;
+        double w_min_rtt_num = 0.0, w_cur_rtt_num = 0.0, w_den = 0.0, cl_q_stand = 0.0, cl_q_peak = 0.0;
+        double est_mbps = 0.0;
+        bool any_p3_ex = false;
         for (int m : members) {
             auto pit = graph.path_stats.find(m);
             if (pit != graph.path_stats.end()) {
@@ -3960,30 +4171,50 @@ class SapexV4Controller {
                 w_cur_rtt_num += wt * r_cur;
                 w_den += wt;
                 cl_q_stand = std::max(cl_q_stand, pit->second.q_stand_ms);
+                cl_q_peak = std::max(cl_q_peak, pit->second.q_recent_max_ms);
+                if (pit->second.bw_measured) est_mbps += pit->second.bw_mbps;
             }
+            auto cit = cc_state.find(m);
+            if (cit != cc_state.end() && cit->second.p3_guard.exonerated) any_p3_ex = true;
         }
         double cl_min_rtt = std::max(0.5, (w_den > 0.0) ? (w_min_rtt_num / w_den) : 40.0);
         double cl_cur_rtt = std::max(cl_min_rtt, (w_den > 0.0) ? (w_cur_rtt_num / w_den) : cl_min_rtt);
+        est_mbps = std::max(1.0, std::max(est_mbps, cl.bbr_bw_max.MaxVal(0.0)));
 
         if (cl.mode == ClusterMode::P4_CUBIC) {
             bool has_q = (cl_q_stand >= std::max(4.0, 0.15 * cl_min_rtt));
             ApplyExactClusterCubicCut(cl, now_ms, cl_cur_rtt, pkt_b, has_q);
         } else if (cl.mode == ClusterMode::P5_BBRv3) {
-            // Exact IETF BBRv3: STARTUP exits on loss at round boundary (round_lost >= 6 && lr > loss_th),
-            // NEVER on a single isolated drop! Require sustained standing queue (>= 2 RTTs) so 1-RTT ProbeBW
-            // blips never flip moderate-BDP BBRv3 prematurely into P4_CUBIC.
             bool in_pbw = (cl.bbr_mode == BbrMode::PROBE_BW_UP ||
                            cl.bbr_mode == BbrMode::PROBE_BW_REFILL ||
                            (cl.bbr_mode == BbrMode::PROBE_BW_CRUISE &&
                             (now_ms - cl.bbr_phase_start_ms) >= 2.0 * cl_cur_rtt));
-            bool q_sustained = (cl.nondrain_q_since_ms > 0.0) &&
-                               ((now_ms - cl.nondrain_q_since_ms) >= std::max(100.0, 2.0 * cl_cur_rtt));
-            if (cfg.rk.enable_cluster_cubic_p4 && !IsClusterHandoverSuspect(members, cl_min_rtt) &&
-                in_pbw && q_sustained && cl_q_stand >= cfg.rk.p4_deep_q_ratio * cl_min_rtt) {
-                ApplyExactClusterCubicCut(cl, now_ms, cl_cur_rtt, pkt_b, true);
+            if (cfg.rk.enable_cluster_cubic_p4 && !any_p3_ex && !IsClusterHandoverSuspect(members, cl_min_rtt) && in_pbw) {
+                double q_eval = std::max(cl_q_stand, cl_q_peak);
+                double q_nonempty_min = std::max(2.0, 4.0 * PktSerMs(est_mbps, pkt_b));
+                bool shallow_fifo = (q_eval >= q_nonempty_min && q_eval < cfg.rk.p4_deep_q_ratio * cl_min_rtt);
+                bool extreme_bloat = (q_eval >= 3.50 * cl_min_rtt);
+                bool deep_sustained = (cl.nondrain_q_since_ms > 0.0) &&
+                                      (cl_q_stand >= cfg.rk.p4_deep_q_ratio * 0.85 * cl_min_rtt) &&
+                                      ((now_ms - cl.nondrain_q_since_ms) >= std::max(150.0, 15.0 * cl_min_rtt));
+                bool shallow_confirmed = false;
+                if (shallow_fifo) {
+                    double win = std::max(4000.0, 20.0 * cl_min_rtt);
+                    if (cl.last_p4_shallow_loss_ms > 0.0 &&
+                        (now_ms - cl.last_p4_shallow_loss_ms) >= std::max(5.0, cl_cur_rtt) &&
+                        (now_ms - cl.last_p4_shallow_loss_ms) <= win) {
+                        shallow_confirmed = true;
+                    }
+                    if ((now_ms - cl.last_p4_shallow_loss_ms) >= std::max(5.0, cl_cur_rtt)) {
+                        cl.last_p4_shallow_loss_ms = now_ms;
+                    }
+                }
+                if (shallow_confirmed || extreme_bloat || deep_sustained) {
+                    ApplyExactClusterCubicCut(cl, now_ms, cl_cur_rtt, pkt_b, true);
+                }
             }
         } else if (cl.mode == ClusterMode::L4S_PRAGUE && (now_ms - cl.last_loss_cut_ms) >= cl_cur_rtt) {
-            double min_w = std::max(4.0, 2.0 * static_cast<double>(cl.n_c));
+            double min_w = std::max(2.0, 2.0 * static_cast<double>(cl.n_c));
             cl.cwnd = std::max(min_w, 0.70 * cl.cwnd);
             cl.last_loss_cut_ms = now_ms;
         }
@@ -4207,6 +4438,8 @@ class SapexV4Controller {
         std::vector<int> sel;
         std::set<ScionEdge> used;
         for (int pass = 0; pass < 2 && static_cast<int>(sel.size()) < k_eff; ++pass) {
+            // True disjoint capacity upper bound: never pad slow overlapping decoys once disjoint paths are selected!
+            if (pass == 1 && !sel.empty()) break;
             for (int pid : avail) {
                 if (static_cast<int>(sel.size()) >= k_eff) break;
                 if (std::find(sel.begin(), sel.end(), pid) != sel.end()) continue;
@@ -4417,7 +4650,7 @@ class SapexV4Controller {
                 double sbl_pen = (cfg.curation_algo == CurationAlgo::GreedyDisjoint)
                                      ? 1.0
                                      : (1.0 / (1.0 + 3.0 * graph.SblFraction(path_catalog.at(p), now_ms)));
-                int tier = bw_tier(eff_rank_bw(p) * sbl_pen, max_cand_bw);
+                int tier = use_bw_tier ? bw_tier(eff_rank_bw(p) * sbl_pen, max_cand_bw) : 0;
                 double rtt = eff_rank_rtt(p);
                 size_t hops = path_catalog.at(p).dir_edges.size();
                 bool better = false;
@@ -4436,11 +4669,6 @@ class SapexV4Controller {
                 }
             }
             if (best_p < 0) break;
-            // Headline LexV4: once >= 2 disjoint top-tier paths are curated under capacity differentiation,
-            // do not dilute the working set with dominated slow decoys (tier >= 2, < 45% capacity).
-            if (cfg.curation_algo != CurationAlgo::GreedyDisjoint && has_diff && sel.size() >= 2 && best_tier >= 2) {
-                break;
-            }
             sel.push_back(best_p);
             for (const auto& ue : path_catalog.at(best_p).undir_edges) {
                 if (!e_bridge.count(ue)) used.insert(ue);
@@ -4613,8 +4841,8 @@ class SapexV4Controller {
         graph.next_probe_allowed_ms = now_ms + interval;
 
         bool use_pair = cfg.allow_peer_coop && (profile.name == "bulk" || profile.name == "scavenger" || profile.name == "constant_rate") && (healthy.size() > 2);
-        uint32_t pair_sz = 512;
-        uint64_t bytes_each = use_pair ? (2ULL * pair_sz) : 64ULL;
+        uint32_t pair_sz = 1024;
+        uint64_t bytes_each = use_pair ? (4ULL * pair_sz) : 64ULL;
         int cold_cap = std::min<int>(static_cast<int>(explore.size()) * 2, std::max<int>(48, edge_cap));
         if (dst_sent >= cold_cap && static_cast<double>(shadow_bytes_sent + bytes_each) > 0.01 * std::max<uint64_t>(1, data_bytes_sent)) {
             return;
@@ -4701,25 +4929,35 @@ class SapexV4Controller {
         }
     }
 
-    // --- Plane D: W_rx Admission Gate & Waterfill ---
-    bool PassesRwndGate(int pb, int anc, bool is_cbr, uint32_t rwnd_pkts, uint32_t pkt_b,
+    // --- Plane D: W_rx Admission Gate & Waterfill (Thm 3: aggregate rate over ALL faster admitted paths + srtt) ---
+    bool PassesRwndGate(int pb, const std::vector<int>& admitted, bool is_cbr, uint32_t rwnd_pkts, uint32_t pkt_b,
                         const std::unordered_map<int, SubflowRuntime>& sfs) const {
-        if (!cfg.rk.enable_wrx_gate || cfg.sched_algo != SchedAlgo::SapexWrx || is_cbr || rwnd_pkts == 0) return true;
+        if (!cfg.rk.enable_wrx_gate || cfg.sched_algo != SchedAlgo::SapexWrx || is_cbr || rwnd_pkts == 0 || admitted.empty()) return true;
         auto it_b = graph.path_stats.find(pb);
         if (it_b == graph.path_stats.end() || !it_b->second.verified) return false;
-        auto it_a = graph.path_stats.find(anc);
-        double tau_a = (it_a != graph.path_stats.end() && it_a->second.min_rtt_win.HasVal())
-                           ? it_a->second.min_rtt_win.Value() : (2.0 * PriorD0(path_catalog.at(anc)));
-        double tau_b = it_b->second.min_rtt_win.HasVal()
-                           ? it_b->second.min_rtt_win.Value() : (2.0 * PriorD0(path_catalog.at(pb)));
-        double bw_a = (it_a != graph.path_stats.end() && it_a->second.bw_measured) ? it_a->second.bw_mbps : 0.0;
-        auto sfa_it = sfs.find(anc);
-        if (sfa_it != sfs.end() && sfa_it->second.total_acked >= 8) {
-            bw_a = std::max(bw_a, sfa_it->second.delivery_rate_b_ms * 8.0 / 1000.0);
+        double tau_b_min = it_b->second.min_rtt_win.HasVal()
+                               ? it_b->second.min_rtt_win.Value() : (2.0 * PriorD0(path_catalog.at(pb)));
+        double tau_b = std::max(tau_b_min, it_b->second.srtt_ms);
+        double min_tau_adm = 1e18;
+        double sum_fast_rate = 0.0;
+        for (int a : admitted) {
+            auto it_a = graph.path_stats.find(a);
+            double tau_a_min = (it_a != graph.path_stats.end() && it_a->second.min_rtt_win.HasVal())
+                                   ? it_a->second.min_rtt_win.Value() : (2.0 * PriorD0(path_catalog.at(a)));
+            double tau_a = (it_a != graph.path_stats.end()) ? std::max(tau_a_min, it_a->second.srtt_ms) : tau_a_min;
+            min_tau_adm = std::min(min_tau_adm, tau_a);
+            if (tau_a < tau_b) {
+                double bw_a = (it_a != graph.path_stats.end() && it_a->second.bw_measured) ? it_a->second.bw_mbps : 0.0;
+                auto sfa_it = sfs.find(a);
+                if (sfa_it != sfs.end() && sfa_it->second.total_acked >= 8) {
+                    bw_a = std::max(bw_a, sfa_it->second.delivery_rate_b_ms * 8.0 / 1000.0);
+                }
+                double r_a = (bw_a > 0.01) ? ((bw_a * 125.0) / std::max<uint32_t>(pkt_b, 1)) : (10.0 / std::max(2.0, tau_a));
+                sum_fast_rate += r_a;
+            }
         }
-        double r_a = (bw_a > 0.01) ? ((bw_a * 125.0) / std::max<uint32_t>(pkt_b, 1)) : (10.0 / std::max(2.0, tau_a));
-        if (tau_b > 1.15 * tau_a) {
-            return (r_a * tau_b) <= cfg.rk.wrx_safety * static_cast<double>(rwnd_pkts);
+        if (tau_b > 1.15 * min_tau_adm) {
+            return (sum_fast_rate * tau_b) <= cfg.rk.wrx_safety * static_cast<double>(rwnd_pkts);
         }
         return true;
     }
@@ -4740,7 +4978,7 @@ class SapexV4Controller {
                 for (size_t i = 1; i < working_set.size(); ++i) {
                     int pid = working_set[i];
                     if (AreCoupled(anc, pid, now_ms)) continue;
-                    if (PassesRwndGate(pid, anc, is_cbr, rwnd_pkts, pkt_bytes, sfs)) {
+                    if (PassesRwndGate(pid, admitted, is_cbr, rwnd_pkts, pkt_bytes, sfs)) {
                         admitted.push_back(pid);
                         break;
                     }
@@ -4750,7 +4988,7 @@ class SapexV4Controller {
         }
         for (size_t i = 1; i < working_set.size(); ++i) {
             int pid = working_set[i];
-            if (PassesRwndGate(pid, anc, is_cbr, rwnd_pkts, pkt_bytes, sfs)) admitted.push_back(pid);
+            if (PassesRwndGate(pid, admitted, is_cbr, rwnd_pkts, pkt_bytes, sfs)) admitted.push_back(pid);
         }
         return admitted;
     }
@@ -4931,7 +5169,7 @@ class SapexV4Controller {
         return rt;
     }
 
-    // M6: Self-Power Witness update (exact matched-filter mixture 0.15*E_lvl + 0.85*E_slp)
+    // M6: Self-Power Witness update (exact matched-filter mixture 0.15*E_lvl + 0.85*E_slp + symmetric rms parity)
     void ComputeSelfPower(const LockInEpoch& ep, int pid, const ChipSeriesRaw& cs) {
         if (!cs.valid) return;
         int my_row = ep.assigned_row.at(pid);
@@ -4943,109 +5181,41 @@ class SapexV4Controller {
         for (int wr : W16) {
             if (std::find(nuis.begin(), nuis.end(), wr) == nuis.end()) pool.push_back(wr);
         }
+        double rms_slp = 0.08;
         double e_lvl = ComputeV4EValue(cs.lvl, cs.mask, H16, my_row, my_sign, pool, nuis);
-        double e_slp = ComputeV4EValue(cs.slp, cs.mask, H16, my_row, my_sign, pool, nuis);
+        double e_slp = ComputeV4EValue(cs.slp, cs.mask, H16, my_row, my_sign, pool, nuis, 0.08, -1, 0, &rms_slp);
         double e_self = 0.15 * e_lvl + 0.85 * e_slp;
         auto& sp = graph.self_power[pid];
         sp.mp_self.Update(e_self);
         sp.recent_log_e.push_back(std::log(std::max(1e-6, e_self)));
         if (sp.recent_log_e.size() > 24) sp.recent_log_e.pop_front();
-    }
-
-    // M6: Single F_{k-1}-predictable prime-Z_17 Passive SBD handoff (OWD + ECN via explicit obs_cov!)
-    void EvaluatePassiveSbd(const std::vector<int>& cong, double now_ms, bool& re_curate) {
-        if (!cfg.rk.enable_passive_sbd || cong.size() < 2) return;
-        size_t np = cong.size();
-        double n_pairs = static_cast<double>((np * (np - 1)) / 2);
-        double pas_thresh = std::max(1.0, n_pairs) / std::max(1e-4, cfg.rk.sbd_alpha);
-
-        for (size_t i = 0; i < cong.size(); ++i) {
-            for (size_t j = i + 1; j < cong.size(); ++j) {
-                int pi = cong[i], pj = cong[j];
-                PathPairKey pk(pi, pj);
-                auto& trk = graph.pair_sbd[pk];
-                if ((now_ms - trk.last_pas_eval_ms) < 2560.0) continue;  // Disjoint 256-tick supermartingale stride!
-                trk.last_pas_eval_ms = now_ms;
-
-                auto ti = ExtractPassiveRing(pi, now_ms, 600);
-                auto tj = ExtractPassiveRing(pj, now_ms, 600);
-                if (ti.owd.size() < 120 || tj.owd.size() < 120 || ti.obs_frac < 0.35 || tj.obs_frac < 0.35) continue;
-
-                // Strictly F_{k-1}-predictable channel choice!
-                const auto& si = trk.use_ecn_next_pas ? ti.ecn : ti.owd;
-                const auto& sj = trk.use_ecn_next_pas ? tj.ecn : tj.owd;
-                auto pev = PasSubgroupEValues(graph.rng, si, sj, trk.mp_pas.Lags(), true);
-                if (pev.valid) {
-                    graph.passive_evals += 1;
-                    double w_pas = trk.mp_pas.Update(pev.e_vals);
-                    // Active-Causal Precedence (A2 Handoff Discipline):
-                    // Passive Z_17 only confirms Shared when Active Lock-In is disabled OR has had >=2 epochs
-                    // AND the pair is neither causally exonerated nor BOTH paths strongly self-powered inside active grid!
-                    bool active_owns = false;
-                    if (cfg.rk.enable_active_sbd) {
-                        if (trk.state == SbdState::ExoneratedDisjoint && now_ms < trk.state_expiry_ms) {
-                            active_owns = true;
-                        } else if (graph.lockin_epochs_run < 2) {
-                            active_owns = true;
-                        } else {
-                            auto spi = graph.self_power.find(pi);
-                            auto spj = graph.self_power.find(pj);
-                            double wi = (spi != graph.self_power.end()) ? spi->second.mp_self.Wealth() : 0.0;
-                            double wj = (spj != graph.self_power.end()) ? spj->second.mp_self.Wealth() : 0.0;
-                            double d_rtt = std::abs(PathEstRtt(pi) - PathEstRtt(pj));
-                            if (wi >= 80.0 && wj >= 80.0 && d_rtt <= 1.5 * graph.last_lockin_chip_ms) active_owns = true;
-                        }
-                    }
-                    if (w_pas >= pas_thresh && !active_owns) {
-                        if (trk.state != SbdState::Shared) {
-                            graph.passive_confirmed_pairs += 1;
-                            if (graph.first_sbd_confirm_ms < 0.0) graph.first_sbd_confirm_ms = now_ms;
-                        }
-                        trk.state = SbdState::Shared;
-                        trk.state_expiry_ms = now_ms + 24000.0;
-                        ApplySharedLocalization(pi, pj, now_ms, re_curate);
-                    }
-                }
-
-                // Compute F_k-measurable ECN temporal coherence strictly over observed ticks for NEXT epoch!
-                if (cfg.allow_ecn) {
-                    double aci = ComputeObsAcf1(ti.ecn, ti.obs_cov);
-                    double acj = ComputeObsAcf1(tj.ecn, tj.obs_cov);
-                    double mi = 0.0, mj = 0.0;
-                    for (double x : ti.ecn) mi += x;
-                    for (double x : tj.ecn) mj += x;
-                    mi /= static_cast<double>(ti.ecn.size());
-                    mj /= static_cast<double>(tj.ecn.size());
-                    trk.use_ecn_next_pas = (mi >= 0.01 && mj >= 0.01 && aci >= 0.25 && acj >= 0.25);
-                } else {
-                    trk.use_ecn_next_pas = false;
-                }
-            }
-        }
+        sp.recent_rms.push_back(rms_slp);
+        if (sp.recent_rms.size() > 12) sp.recent_rms.pop_front();
     }
 
     void ApplySharedLocalization(int pi, int pj, double now_ms, bool& re_curate) {
-        const auto& ui = path_catalog.at(pi).undir_edges;
-        const auto& uj = path_catalog.at(pj).undir_edges;
-        std::vector<ScionEdge> shared_u;
-        for (const auto& ue : ui) {
-            if (!e_bridge.count(ue) && std::binary_search(uj.begin(), uj.end(), ue)) {
-                shared_u.push_back(ue);
+        // CE-5: Directed avoidable inter-AS edges (prevents forward/reverse asymmetric false suspicion!)
+        const auto& di = path_catalog.at(pi).dir_edges;
+        const auto& dj = path_catalog.at(pj).dir_edges;
+        std::vector<ScionEdge> shared_d;
+        for (const auto& de : di) {
+            if (!e_bridge.count(UndirectedEdge(de)) && std::find(dj.begin(), dj.end(), de) != dj.end()) {
+                shared_d.push_back(de);
             }
         }
-        if (!shared_u.empty()) {
-            graph.UpdateEdgeSuspicion(shared_u, now_ms);
+        if (!shared_d.empty()) {
+            graph.UpdateEdgeSuspicion(shared_d, now_ms);
             graph.sbd_sbl_avoidances += 1;
             re_curate = true;
         }
     }
 
     void ApplyDisjointExoneration(int pi, int pj, double now_ms) {
-        const auto& ui = path_catalog.at(pi).undir_edges;
-        const auto& uj = path_catalog.at(pj).undir_edges;
-        for (const auto& ue : ui) {
-            if (!e_bridge.count(ue) && std::binary_search(uj.begin(), uj.end(), ue)) {
-                graph.ExonerateEdge(ue, now_ms, 0.30);
+        const auto& di = path_catalog.at(pi).dir_edges;
+        const auto& dj = path_catalog.at(pj).dir_edges;
+        for (const auto& de : di) {
+            if (!e_bridge.count(UndirectedEdge(de)) && std::find(dj.begin(), dj.end(), de) != dj.end()) {
+                graph.ExonerateEdge(de, now_ms, 0.30);
             }
         }
     }
@@ -5060,7 +5230,7 @@ class SapexV4Controller {
             if (it != graph.path_stats.end() && IsPathCongested(p, it->second, now_ms)) cong.push_back(p);
         }
 
-        // Exonerate shared edges traversed by an ACTIVELY sending UNCONGESTED sibling path (M2 / CE-5b!)
+        // Exonerate shared directed edges traversed by an ACTIVELY sending UNCONGESTED sibling path (M2 / CE-5b!)
         if (cfg.rk.enable_edge_exon && !cong.empty()) {
             double bw_ref_sbd = graph.ReferenceBwMbps(now_ms, &active);
             double min_active_bw = (bw_ref_sbd > 0.01) ? std::max(0.5, 0.15 * bw_ref_sbd) : 2.0;
@@ -5070,8 +5240,8 @@ class SapexV4Controller {
                 if (it != graph.path_stats.end() && it->second.verified && it->second.obs >= 10 &&
                     it->second.bw_from_data && it->second.bw_cur_mbps >= min_active_bw &&
                     (now_ms - it->second.last_ack_ms) <= std::max(500.0, 4.0 * it->second.srtt_ms)) {
-                    for (const auto& ue : path_catalog.at(p).undir_edges) {
-                        if (!e_bridge.count(ue)) graph.ExonerateEdge(ue, now_ms, 0.50);
+                    for (const auto& de : path_catalog.at(p).dir_edges) {
+                        if (!e_bridge.count(UndirectedEdge(de))) graph.ExonerateEdge(de, now_ms, 0.50);
                     }
                 }
             }
@@ -5116,17 +5286,8 @@ class SapexV4Controller {
             return;
         }
 
-        // Headline v4.0 Anytime-Valid Hybrid SBD (strict time-division orthogonality between Active & Passive):
-        // 1. Run passive prime-Z_17 handoff strictly on unmodulated quiet windows (never during/right after Active Lock-In!)
-        bool re_curate = false;
-        bool passive_window_clean = !cfg.rk.enable_active_sbd ||
-                                    (!graph.has_active_lockin && (now_ms - graph.last_lockin_end_ms) >= 900.0);
-        if (passive_window_clean) {
-            EvaluatePassiveSbd(cong, now_ms, re_curate);
-            if (re_curate) last_curate_ms = -1e9;
-        }
-
-        // 2. Step or launch Active Trend-Orthogonal W_16 Lock-In Epoch
+        // Headline v4.0 Pure Ville-Exact Anytime-Valid Active Trend-Orthogonal W_16 Lock-In SBD
+        // (Passive Z_17 deleted per Invariant #5 DEV kill-switch; UnderpoweredUnknown pairs couple fail-closed via f_c!)
         if (!cfg.rk.enable_active_sbd) return;
         if (graph.has_active_lockin) {
             if (now_ms >= graph.active_lockin.end_ms + graph.active_lockin.drain_ms) {
@@ -5150,7 +5311,7 @@ class SapexV4Controller {
         }
         if (!any_needed) return;
 
-        // Launch trend-orthogonal W_16 epoch (hard ceiling K <= 4 paths simultaneously)
+        // Launch trend-orthogonal W_16 epoch (hard ceiling K <= 4 paths simultaneously, chip_ms <= 60 ms)
         double max_srtt = 20.0, max_d0 = 10.0;
         for (int p : cong) {
             const auto& pe = graph.path_stats.at(p);
@@ -5160,7 +5321,7 @@ class SapexV4Controller {
         LockInEpoch ep;
         ep.L = 16;
         ep.eps = cfg.rk.lockin_eps;
-        ep.chip_ms = std::clamp(std::round(1.5 * max_d0), 40.0, 80.0);
+        ep.chip_ms = std::clamp(std::round(1.5 * max_d0), 40.0, 60.0);
         ep.start_ms = now_ms;
         ep.end_ms = now_ms + ep.L * ep.chip_ms;
         ep.drain_ms = std::max(80.0, 1.3 * max_srtt);
@@ -5193,8 +5354,9 @@ class SapexV4Controller {
         }
 
         const size_t np = ep.paths.size();
-        const double n_pairs = (np >= 2) ? static_cast<double>((np * (np - 1)) / 2) : 1.0;
-        const double active_thresh = n_pairs / std::max(1e-4, cfg.rk.sbd_alpha);
+        const int k_bonf = std::max(2, std::min(4, cfg.k_max));
+        const double n_pairs_fixed = static_cast<double>((k_bonf * (k_bonf - 1)) / 2);
+        const double active_thresh = std::max(1.0, n_pairs_fixed) / std::max(1e-4, cfg.rk.sbd_alpha);
         bool re_curate = false;
         bool any_unk = false;
 
@@ -5220,7 +5382,7 @@ class SapexV4Controller {
                     if (std::find(nuis_ji.begin(), nuis_ji.end(), wr) == nuis_ji.end()) pool_ji.push_back(wr);
                 }
 
-                // Evaluate non-circular half-chip lags {-2,-1,0,1,2} (exact 100% shifted self-nuisance projection!)
+                // Evaluate non-circular half-chip lags {-2,-1,0,1,2} (exact shifted projection of ALL nuisance rows!)
                 const auto& lags = trk.mp_ij.Lags();
                 std::vector<double> e_ij(lags.size(), 1.0), e_ji(lags.size(), 1.0);
                 for (size_t li = 0; li < lags.size(); ++li) {
@@ -5251,10 +5413,7 @@ class SapexV4Controller {
                     trk.state_expiry_ms = now_ms + 24000.0;
                     ApplySharedLocalization(pi, pj, now_ms, re_curate);
                 } else {
-                    // Invariant #3 Two-Sided Power-Parity Causal Exoneration (CE-4):
-                    // BOTH paths must exhibit strong sustained self-power (>= 80.0 wealth, trailing mean log-E >= 0.45,
-                    // >= 70% chip coverage), neither direction may show cross-response (< 4.0) or passive contradiction,
-                    // and RTT skew must sit inside the active search grid (<= 1.5*chip_ms).
+                    // Invariant #3 Two-Sided Power-Parity + Boxcar-4 OOG Skew Causal Exoneration (CE-4):
                     const auto& spi = graph.self_power[pi];
                     const auto& spj = graph.self_power[pj];
                     auto recent_mean_log_e = [](const std::deque<double>& dq) -> double {
@@ -5263,6 +5422,13 @@ class SapexV4Controller {
                         double s = 0.0;
                         for (size_t k = dq.size() - n; k < dq.size(); ++k) s += dq[k];
                         return s / static_cast<double>(n);
+                    };
+                    auto median_dq = [](const std::deque<double>& dq) -> double {
+                        if (dq.empty()) return 0.25;
+                        std::vector<double> v(dq.begin(), dq.end());
+                        std::sort(v.begin(), v.end());
+                        size_t n = v.size();
+                        return (n % 2 == 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
                     };
                     auto mask_cov = [](const std::vector<bool>& m) -> double {
                         if (m.empty()) return 0.0;
@@ -5274,10 +5440,37 @@ class SapexV4Controller {
                                     mask_cov(ser0[pi].mask) >= 0.70);
                     bool sp_j_ok = (spj.mp_self.Wealth() >= 80.0 && recent_mean_log_e(spj.recent_log_e) >= 0.45 &&
                                     mask_cov(ser0[pj].mask) >= 0.70);
+                    double rms_i = median_dq(spi.recent_rms);
+                    double rms_j = median_dq(spj.recent_rms);
+                    bool rms_parity = (rms_j <= 1.7 * std::max(rms_i, 0.25)) &&
+                                      (rms_i <= 1.7 * std::max(rms_j, 0.25));
                     double d_rtt = std::abs(PathEstRtt(pi) - PathEstRtt(pj));
-                    bool no_contradict = (w_ij < 4.0 && w_ji < 4.0 && trk.mp_pas.Wealth() < 12.0 &&
-                                          d_rtt <= 1.5 * ep.chip_ms);
-                    if (sp_i_ok && sp_j_ok && no_contradict && trk.mp_ij.Steps() >= 2) {
+                    bool no_contradict = (w_ij < 4.0 && w_ji < 4.0 &&
+                                          trk.mp_ij.MaxLagWealth() < 40.0 && trk.mp_ji.MaxLagWealth() < 40.0 &&
+                                          d_rtt <= 1.0 * ep.chip_ms);
+                    bool oog_ok = false;
+                    if (sp_i_ok && sp_j_ok && rms_parity && no_contradict && trk.mp_ij.Steps() >= 2) {
+                        auto ti_o = ExtractPassiveRing(pi, now_ms, 600);
+                        auto tj_o = ExtractPassiveRing(pj, now_ms, 600);
+                        // Fail-closed: require >= 244 ticks (2.44 s) & >= 85% arrival coverage for OOG skew veto!
+                        if (ti_o.owd.size() >= 244 && tj_o.owd.size() >= 244 &&
+                            ti_o.obs_frac >= 0.85 && tj_o.obs_frac >= 0.85 &&
+                            !HasOogSkewPeak(ti_o.owd, tj_o.owd, 0.04, 0.02)) {
+                            bool ecn_oog = false;
+                            if (cfg.allow_ecn) {
+                                double mei = 0.0, mej = 0.0;
+                                for (double x : ti_o.ecn) mei += x;
+                                for (double x : tj_o.ecn) mej += x;
+                                mei /= static_cast<double>(ti_o.ecn.size());
+                                mej /= static_cast<double>(tj_o.ecn.size());
+                                if (mei >= 0.01 && mej >= 0.01 && HasOogSkewPeak(ti_o.ecn, tj_o.ecn, 0.005, 0.0025)) {
+                                    ecn_oog = true;
+                                }
+                            }
+                            oog_ok = !ecn_oog;
+                        }
+                    }
+                    if (oog_ok) {
                         if (trk.state != SbdState::ExoneratedDisjoint) graph.exonerated_disjoint_pairs += 1;
                         trk.state = SbdState::ExoneratedDisjoint;
                         trk.state_expiry_ms = now_ms + 20000.0;
@@ -5290,8 +5483,11 @@ class SapexV4Controller {
         }
         if (re_curate) last_curate_ms = -1e9;
         graph.last_lockin_end_ms = ep.end_ms + ep.drain_ms;
-        // Back-to-back first 4 epochs for fast high-SNR Lock-In; then clean 1.4s unmodulated gaps for Passive Z_17!
-        double gap_ms = any_unk ? ((graph.lockin_epochs_run < 4) ? 100.0 : 1400.0) : graph.rng.Uniform(300.0, 700.0);
+        // Fast convergence while pairs remain UnderpoweredUnknown; randomized jittered cadence once settled
+        double gap_ms = graph.rng.Uniform(300.0, 700.0);
+        if (any_unk) {
+            gap_ms = (graph.lockin_epochs_run < 4) ? 100.0 : 1200.0;
+        }
         graph.next_lockin_allowed_ms = now_ms + gap_ms;
     }
 };

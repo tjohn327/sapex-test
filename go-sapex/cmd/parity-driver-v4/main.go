@@ -1,5 +1,5 @@
 // Command parity-driver-v4 executes canonical SAPEX-NG v4.0 golden-vector traces
-// against go-sapex/pkg/v4core for bit-consistent C++20 <-> Go parity verification.
+// against go-sapex/pkg/v4core for cross-language numeric parity verification (tol <= 1e-6).
 package main
 
 import (
@@ -84,6 +84,7 @@ func main() {
 	var ctrl *v4core.SapexV4Controller
 	var pendingPaths []v4core.ScionPathInfo
 	var lastProbes []v4core.ProbeOrder
+	causalQ := make(map[int]float64)
 	lastSilence := -1
 
 	for sc.Scan() {
@@ -108,6 +109,7 @@ func main() {
 			ctrl = v4core.NewSapexV4Controller(cfg)
 			pendingPaths = pendingPaths[:0]
 			lastProbes = nil
+			causalQ = make(map[int]float64)
 			lastSilence = -1
 		case "PATH":
 			expV := parseFloat(toks[3])
@@ -205,6 +207,57 @@ func main() {
 			}
 			sf := sfs[pid]
 			ctrl.OnAck(pid, nowMs, rttMs, relOWD, ecn, pktBytes, pairBW, txMs, isSh, isCBR, hasDL, rwndPkts, sentPkts, remPkts, sf, sfs, ackedPkts)
+		case "CAUSAL_ACK":
+			pid := parseInt(toks[1])
+			nowMs := parseFloat(toks[2])
+			rtt0 := parseFloat(toks[3])
+			owd0 := parseFloat(toks[4])
+			qBase := parseFloat(toks[5])
+			selfGain := parseFloat(toks[6])
+			peerPid := parseInt(toks[7])
+			peerGain := parseFloat(toks[8])
+			ecn := parseInt(toks[9]) != 0
+			pktBytes := uint32(parseUint64(toks[10]))
+			rwndPkts := uint32(parseUint64(toks[11]))
+			sentPkts := parseUint64(toks[12])
+			remPkts := parseUint64(toks[13])
+			ackedPkts := uint32(parseUint64(toks[14]))
+			nSFs := parseInt(toks[15])
+			sfs := make(map[int]v4core.SubflowRuntime, nSFs)
+			idx := 16
+			for i := 0; i < nSFs; i++ {
+				spid := parseInt(toks[idx])
+				sfs[spid] = v4core.SubflowRuntime{
+					Inflight:        uint32(parseUint64(toks[idx+1])),
+					MaxCwnd:         uint32(parseUint64(toks[idx+2])),
+					PktBytes:        uint32(parseUint64(toks[idx+3])),
+					SRTTMs:          parseFloat(toks[idx+4]),
+					MinRTTMs:        parseFloat(toks[idx+5]),
+					LatestRTTMs:     parseFloat(toks[idx+6]),
+					TotalAcked:      parseUint64(toks[idx+7]),
+					DeliveryRateBMs: parseFloat(toks[idx+8]),
+				}
+				idx += 9
+			}
+			txMs := nowMs - rtt0
+			mSelf := ctrl.GetPacingModFactor(pid, txMs)
+			mPeer := 1.0
+			if peerPid >= 0 {
+				mPeer = ctrl.GetPacingModFactor(peerPid, txMs)
+			}
+			prevQ, ok := causalQ[pid]
+			if !ok {
+				prevQ = qBase
+			}
+			q := 0.82*prevQ + 0.18*qBase + 0.35*(selfGain*(mSelf-1.0)+peerGain*(mPeer-1.0))
+			if q < 0.0 {
+				q = 0.0
+			} else if q > 100.0 {
+				q = 100.0
+			}
+			causalQ[pid] = q
+			sf := sfs[pid]
+			ctrl.OnAck(pid, nowMs, rtt0+q, owd0+q, ecn, pktBytes, -1.0, txMs, false, false, false, rwndPkts, sentPkts, remPkts, sf, sfs, ackedPkts)
 		case "LOSS":
 			pid := parseInt(toks[1])
 			nowMs := parseFloat(toks[2])
@@ -282,27 +335,48 @@ func main() {
 				}
 				fmt.Fprintf(out, "[%d,%d]", pr.PathID, pp)
 			}
-			mpPasMax := 0.0
-			for _, ps := range ctrl.Graph.PairSBD {
-				if w := ps.MpPas.Wealth(); w > mpPasMax {
-					mpPasMax = w
-				}
-			}
 			bwUpperCnt := 0
 			for _, eb := range ctrl.Graph.EdgeBeliefs {
 				if !math.IsInf(eb.BWUpper, 0) && !math.IsNaN(eb.BWUpper) {
 					bwUpperCnt++
 				}
 			}
-			fmt.Fprintf(out, `],"sbd":[%d,%d,%d,%d,%d,%d],"mp_pas_max":%s,"bw_upper_cnt":%d,"cbr_scale":%s,"strat_n":%d,"strat_head":[`,
+			maxClNc := 0
+			p4Cnt := 0
+			unkFMin := 1.0
+			for cid, cl := range ctrl.Clusters {
+				if len(cl.MemberIDs) > maxClNc {
+					maxClNc = len(cl.MemberIDs)
+				}
+				if cl.Mode == v4core.ClusterP4Cubic {
+					p4Cnt++
+					if len(cl.MemberIDs) > 0 {
+						rttC := 40.0
+						if ps, ok := ctrl.Graph.PathStats[cl.MemberIDs[0]]; ok && ps.SRTTMs > 1.0 {
+							rttC = ps.SRTTMs
+						}
+						if fc := ctrl.ComputeUnknownCouplingFactor(cid, cl.MemberIDs, cl, rttC, nowMs); fc < unkFMin {
+							unkFMin = fc
+						}
+					}
+				}
+			}
+			p3Revokes := 0
+			for _, st := range ctrl.CCState {
+				p3Revokes += st.P3Guard.RevokeCount
+			}
+			fmt.Fprintf(out, `],"sbd":[%d,%d,%d,%d,%d,%d],"bw_upper_cnt":%d,"max_cl_nc":%d,"p4_cnt":%d,"p3_revokes":%d,"unk_f_min":%s,"cbr_scale":%s,"strat_n":%d,"strat_head":[`,
 				ctrl.Graph.LockInEpochsRun,
 				ctrl.Graph.LockInConfirmedPairs,
 				ctrl.Graph.PassiveConfirmedPairs,
 				ctrl.Graph.ExoneratedDisjointPairs,
 				ctrl.Graph.SBDSBLAvoidances,
 				ctrl.Graph.PassiveEvals,
-				fmtNum(mpPasMax),
 				bwUpperCnt,
+				maxClNc,
+				p4Cnt,
+				p3Revokes,
+				fmtNum(unkFMin),
 				fmtNum(ctrl.CBScale),
 				len(ctrl.StratifiedIDs))
 			shN := len(ctrl.StratifiedIDs)

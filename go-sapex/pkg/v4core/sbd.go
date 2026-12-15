@@ -6,7 +6,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// 3. Anytime-Valid Hybrid SBD (A1 Active W_16 + A2 Self-Power & Prime-Z_17 Passive)
+// 3. Anytime-Valid Active SBD (A1 Active W_16 + A2 Self-Power & Boxcar-4 OOG Skew)
 // ---------------------------------------------------------------------------
 
 // SylvesterHadamard builds the n x n Sylvester Hadamard matrix (n must be a power of 2).
@@ -96,7 +96,7 @@ func ComputeV4EValue(
 	return ComputeV4EValueShifted(y, mask, H, targetRow, targetSign, poolRows, nuisanceRows, sigFloor, -1, 0)
 }
 
-// ComputeV4EValueShifted extends ComputeV4EValue with CE-1(b) shifted self-modulation nuisance projection
+// ComputeV4EValueShifted extends ComputeV4EValue with CE-1(b) shifted nuisance projection
 // at nonzero half-chip/full-chip shifts (preserving exact E_H0[E] == 1.0!).
 func ComputeV4EValueShifted(
 	y []float64,
@@ -110,6 +110,23 @@ func ComputeV4EValueShifted(
 	selfRow int,
 	lagHalfChips int,
 ) float64 {
+	ev, _ := ComputeV4EValueShiftedWithRMS(y, mask, H, targetRow, targetSign, poolRows, nuisanceRows, sigFloor, selfRow, lagHalfChips)
+	return ev
+}
+
+// ComputeV4EValueShiftedWithRMS returns both the exact randomization e-value and the pool RMS noise scale.
+func ComputeV4EValueShiftedWithRMS(
+	y []float64,
+	mask []bool,
+	H [][]int,
+	targetRow int,
+	targetSign float64,
+	poolRows []int,
+	nuisanceRows []int,
+	sigFloor float64,
+	selfRow int,
+	lagHalfChips int,
+) (float64, float64) {
 	if sigFloor <= 0 {
 		sigFloor = 0.08
 	}
@@ -121,7 +138,7 @@ func ComputeV4EValueShifted(
 	}
 	lObs := len(idx)
 	if lObs < 6 || len(poolRows) == 0 {
-		return 1.0
+		return 1.0, sigFloor
 	}
 
 	yMean, tMean := 0.0, 0.0
@@ -141,7 +158,7 @@ func ComputeV4EValueShifted(
 		tObs[i] = float64(k) - tMean
 	}
 
-	nuis := make([][]float64, 0, 3+len(nuisanceRows))
+	nuis := make([][]float64, 0, 3+2*len(nuisanceRows))
 	nuis = append(nuis, ones, tObs)
 	for _, nr := range nuisanceRows {
 		nv := make([]float64, lObs)
@@ -150,20 +167,33 @@ func ComputeV4EValueShifted(
 		}
 		nuis = append(nuis, nv)
 	}
-	if selfRow >= 0 && lagHalfChips != 0 && len(nuis)+2 < lObs {
+	if lagHalfChips != 0 {
 		dir := -1
 		if lagHalfChips > 0 {
 			dir = 1
 		}
-		hLen := len(H[selfRow])
-		nvSh := make([]float64, lObs)
-		for i, k := range idx {
-			pos := k + dir
-			if pos >= 0 && pos < hLen {
-				nvSh[i] = float64(H[selfRow][pos])
+		addShifted := func(nr int) {
+			if nr < 0 || nr >= len(H) || len(nuis)+2 >= lObs {
+				return
+			}
+			hLen := len(H[nr])
+			nvSh := make([]float64, lObs)
+			for i, k := range idx {
+				pos := k + dir
+				if pos >= 0 && pos < hLen {
+					nvSh[i] = float64(H[nr][pos])
+				}
+			}
+			nuis = append(nuis, nvSh)
+		}
+		if selfRow >= 0 {
+			addShifted(selfRow)
+		}
+		for _, nr := range nuisanceRows {
+			if nr != selfRow {
+				addShifted(nr)
 			}
 		}
-		nuis = append(nuis, nvSh)
 	}
 	qN := GramSchmidt(nuis)
 
@@ -212,7 +242,7 @@ func ComputeV4EValueShifted(
 		}
 	}
 	if targetPos < 0 {
-		return 1.0
+		return 1.0, sigFloor
 	}
 
 	meanSq := 0.0
@@ -245,7 +275,7 @@ func ComputeV4EValueShifted(
 		den /= float64(len(zPool))
 		eTotal += num / math.Max(den, 1e-300)
 	}
-	return eTotal * 0.5
+	return eTotal * 0.5, rms
 }
 
 // StartTimeMixtureEProcess implements the exact O(1) start-time mixture supermartingale
@@ -334,6 +364,20 @@ func (m *LagMixtureEProcess) Wealth() float64 {
 	return tot / float64(len(m.procs))
 }
 
+// MaxLagWealth returns the maximum supermartingale wealth across all grid lags.
+func (m *LagMixtureEProcess) MaxLagWealth() float64 {
+	if len(m.procs) == 0 {
+		return 1.0
+	}
+	mx := 0.0
+	for i := range m.procs {
+		if w := m.procs[i].Wealth(); w > mx {
+			mx = w
+		}
+	}
+	return mx
+}
+
 // Steps returns the number of epochs ingested.
 func (m *LagMixtureEProcess) Steps() uint64 {
 	if len(m.procs) == 0 {
@@ -345,361 +389,187 @@ func (m *LagMixtureEProcess) Steps() uint64 {
 // Lags returns the blind lag grid.
 func (m *LagMixtureEProcess) Lags() []int { return m.lags }
 
-// PassiveEvalResult holds untapered prime-Z_17 passive shift-permutation e-values.
-type PassiveEvalResult struct {
-	EVals   []float64
-	MaxCorr float64
-	Valid   bool
-}
-
-// ComputeObsAcf1 computes lag-1 autocorrelation strictly over observed ticks (never forward-filled).
-func ComputeObsAcf1(vals []float64, obsCov []uint8) float64 {
-	sx, sy := 0.0, 0.0
-	n := 0
-	for i := 1; i < len(vals) && i < len(obsCov); i++ {
-		if obsCov[i] != 0 && obsCov[i-1] != 0 {
-			sx += vals[i-1]
-			sy += vals[i]
-			n++
+// HasOogSkewPeak detects out-of-grid (|lag| >= 130 ms) shared-bottleneck peaks using raw + Boxcar-4 smoothing (CE-4).
+func HasOogSkewPeak(si, sj []float64, minStdRaw, minStdSm float64) bool {
+	nO := len(si)
+	if len(sj) < nO {
+		nO = len(sj)
+	}
+	if nO < 244 {
+		return false
+	}
+	// (a) Raw 4-tick diff OOG peak (sharp narrow-queue / L4S spikes)
+	{
+		ld := nO - 4
+		di := make([]float64, ld)
+		dj := make([]float64, ld)
+		for i := 0; i < ld; i++ {
+			di[i] = si[i+4] - si[i]
+			dj[i] = sj[i+4] - sj[i]
 		}
-	}
-	if n < 12 {
-		return 0.0
-	}
-	mx := sx / float64(n)
-	my := sy / float64(n)
-	num, vx, vy := 0.0, 0.0, 0.0
-	for i := 1; i < len(vals) && i < len(obsCov); i++ {
-		if obsCov[i] != 0 && obsCov[i-1] != 0 {
-			dx := vals[i-1] - mx
-			dy := vals[i] - my
-			num += dx * dy
-			vx += dx * dx
-			vy += dy * dy
+		wo := ld / 3
+		if wo > 120 {
+			wo = 120
 		}
-	}
-	den := math.Sqrt(vx * vy)
-	if den <= 1e-12 {
-		return 0.0
-	}
-	return num / den
-}
-
-// PasSubgroupEValues computes exact untapered prime-Z_17 cyclic subgroup shift-permutation
-// passive e-values with causal non-circular peak-to-sidelobe & far-lag periodic comb veto.
-func PasSubgroupEValues(rng *SplitMix64, siRaw, sjRaw []float64, lags []int, usePsr bool) PassiveEvalResult {
-	res := PassiveEvalResult{
-		EVals: make([]float64, len(lags)),
-	}
-	for i := range res.EVals {
-		res.EVals[i] = 1.0
-	}
-	const (
-		kBlocks     = 17
-		kDiffLag    = 4
-		kHalfW      = 2
-		kMinEffectR = 0.16
-	)
-	n := len(siRaw)
-	if len(sjRaw) < n {
-		n = len(sjRaw)
-	}
-	if n < kDiffLag+68 {
-		return res
-	}
-	nUse := n
-	if nUse > 256 {
-		nUse = 256
-	}
-	off := n - nUse
-	dn := nUse - kDiffLag
-	stride := dn / kBlocks
-	m := stride * kBlocks
-	if m < 68 {
-		return res
-	}
-
-	a := make([]float64, m)
-	b := make([]float64, m)
-	ma, mb := 0.0, 0.0
-	for i := 0; i < m; i++ {
-		a[i] = siRaw[off+i+kDiffLag] - siRaw[off+i]
-		b[i] = sjRaw[off+i+kDiffLag] - sjRaw[off+i]
-		ma += a[i]
-		mb += b[i]
-	}
-	ma /= float64(m)
-	mb /= float64(m)
-	va, vb := 0.0, 0.0
-	for i := 0; i < m; i++ {
-		a[i] -= ma
-		b[i] -= mb
-		va += a[i] * a[i]
-		vb += b[i] * b[i]
-	}
-	sa := math.Sqrt(va / float64(m))
-	sb := math.Sqrt(vb / float64(m))
-	if sa < 0.04 || sb < 0.04 {
-		return res
-	}
-
-	cc := make([]float64, m)
-	invDen := 1.0 / (float64(m) * sa * sb)
-	for lag := 0; lag < m; lag++ {
-		s := 0.0
-		for i := 0; i < m; i++ {
-			j := i + lag
-			if j >= m {
-				j -= m
+		co := ld - 2*wo
+		if co >= 80 {
+			ma := 0.0
+			for i := 0; i < co; i++ {
+				ma += di[wo+i]
 			}
-			s += a[i] * b[j]
-		}
-		cc[lag] = s * invDen
-	}
-
-	wNc := 0
-	var ccNc []float64
-	if usePsr && dn >= 100 {
-		wNc = dn / 3
-		if wNc > 48 {
-			wNc = 48
-		}
-		core := dn - 2*wNc
-		if core >= 40 {
-			anc := make([]float64, core)
-			mac := 0.0
-			for i := 0; i < core; i++ {
-				anc[i] = siRaw[off+wNc+i+kDiffLag] - siRaw[off+wNc+i]
-				mac += anc[i]
+			ma /= float64(co)
+			ao := make([]float64, co)
+			va := 0.0
+			for i := 0; i < co; i++ {
+				ao[i] = di[wo+i] - ma
+				va += ao[i] * ao[i]
 			}
-			mac /= float64(core)
-			vac := 0.0
-			for i := 0; i < core; i++ {
-				anc[i] -= mac
-				vac += anc[i] * anc[i]
-			}
-			sac := math.Sqrt(vac / float64(core))
-			if sac > 0.04 {
-				ccNc = make([]float64, 2*wNc+1)
-				for sh := -wNc; sh <= wNc; sh++ {
-					b0 := wNc + sh
-					mbc := 0.0
-					for i := 0; i < core; i++ {
-						mbc += sjRaw[off+b0+i+kDiffLag] - sjRaw[off+b0+i]
+			sao := math.Sqrt(va / float64(co))
+			if sao > minStdRaw {
+				inPk, oogPk := -2.0, -2.0
+				for sh := -wo; sh <= wo; sh++ {
+					b0 := wo + sh
+					mb := 0.0
+					for i := 0; i < co; i++ {
+						mb += dj[b0+i]
 					}
-					mbc /= float64(core)
-					vbc, dot := 0.0, 0.0
-					for i := 0; i < core; i++ {
-						v := (sjRaw[off+b0+i+kDiffLag] - sjRaw[off+b0+i]) - mbc
-						vbc += v * v
-						dot += anc[i] * v
+					mb /= float64(co)
+					vb, dot := 0.0, 0.0
+					for i := 0; i < co; i++ {
+						v := dj[b0+i] - mb
+						vb += v * v
+						dot += ao[i] * v
 					}
-					sbc := math.Sqrt(vbc / float64(core))
-					if sbc > 0.04 {
-						ccNc[sh+wNc] = dot / (float64(core) * sac * sbc)
+					sbo := math.Sqrt(vb / float64(co))
+					rv := 0.0
+					if sbo > minStdRaw {
+						rv = dot / (float64(co) * sao * sbo)
 					}
+					ash := sh
+					if ash < 0 {
+						ash = -ash
+					}
+					if ash <= 12 {
+						if rv > inPk {
+							inPk = rv
+						}
+					} else if ash >= 13 {
+						if rv > oogPk {
+							oogPk = rv
+						}
+					}
+				}
+				if oogPk >= 0.60 && oogPk > inPk+0.15 {
+					return true
 				}
 			}
 		}
 	}
-
-	farPeriodicVeto := false
-	if usePsr && n >= kDiffLag+120 {
-		df := n - kDiffLag
-		wFar := df / 3
-		if wFar > 140 {
-			wFar = 140
+	// (b) Boxcar-4 (40 ms = 1 chip) smoothed peak-over-sidelobe OOG guard
+	{
+		ns := nO - 3
+		if ns < 241 {
+			return false
 		}
-		coreF := df - 2*wFar
-		if coreF >= 40 {
-			aic := make([]float64, coreF)
-			ajc := make([]float64, coreF)
-			mai, maj := 0.0, 0.0
-			for i := 0; i < coreF; i++ {
-				aic[i] = siRaw[wFar+i+kDiffLag] - siRaw[wFar+i]
-				ajc[i] = sjRaw[wFar+i+kDiffLag] - sjRaw[wFar+i]
-				mai += aic[i]
-				maj += ajc[i]
+		sis := make([]float64, ns)
+		sjs := make([]float64, ns)
+		for i := 0; i < ns; i++ {
+			sis[i] = 0.25 * (si[i] + si[i+1] + si[i+2] + si[i+3])
+			sjs[i] = 0.25 * (sj[i] + sj[i+1] + sj[i+2] + sj[i+3])
+		}
+		lds := ns - 4
+		dis := make([]float64, lds)
+		djs := make([]float64, lds)
+		for i := 0; i < lds; i++ {
+			dis[i] = sis[i+4] - sis[i]
+			djs[i] = sjs[i+4] - sjs[i]
+		}
+		ws := lds / 3
+		if ws > 120 {
+			ws = 120
+		}
+		cs := lds - 2*ws
+		if cs >= 80 {
+			ma := 0.0
+			for i := 0; i < cs; i++ {
+				ma += dis[ws+i]
 			}
-			mai /= float64(coreF)
-			maj /= float64(coreF)
-			vai, vaj := 0.0, 0.0
-			for i := 0; i < coreF; i++ {
-				aic[i] -= mai
-				ajc[i] -= maj
-				vai += aic[i] * aic[i]
-				vaj += ajc[i] * ajc[i]
+			ma /= float64(cs)
+			asmV := make([]float64, cs)
+			va := 0.0
+			for i := 0; i < cs; i++ {
+				asmV[i] = dis[ws+i] - ma
+				va += asmV[i] * asmV[i]
 			}
-			sai := math.Sqrt(vai / float64(coreF))
-			saj := math.Sqrt(vaj / float64(coreF))
-			if sai > 0.04 && saj > 0.04 {
-				acAt := func(s, ac []float64, sc float64, lag int) float64 {
-					b0 := wFar + lag
-					mm := 0.0
-					for i := 0; i < coreF; i++ {
-						mm += s[b0+i+kDiffLag] - s[b0+i]
+			sasm := math.Sqrt(va / float64(cs))
+			if sasm > minStdSm {
+				ccs := make([]float64, 2*ws+1)
+				inPk, oogPk := -2.0, -2.0
+				bestLag := 0
+				hasOog := false
+				for sh := -ws; sh <= ws; sh++ {
+					b0 := ws + sh
+					mb := 0.0
+					for i := 0; i < cs; i++ {
+						mb += djs[b0+i]
 					}
-					mm /= float64(coreF)
-					vv, dd := 0.0, 0.0
-					for i := 0; i < coreF; i++ {
-						v := (s[b0+i+kDiffLag] - s[b0+i]) - mm
-						vv += v * v
-						dd += ac[i] * v
+					mb /= float64(cs)
+					vb, dot := 0.0, 0.0
+					for i := 0; i < cs; i++ {
+						v := djs[b0+i] - mb
+						vb += v * v
+						dot += asmV[i] * v
 					}
-					sd := math.Sqrt(vv / float64(coreF))
-					if sd > 0.04 {
-						return dd / (float64(coreF) * sc * sd)
+					sbs := math.Sqrt(vb / float64(cs))
+					rv := 0.0
+					if sbs > minStdSm {
+						rv = dot / (float64(cs) * sasm * sbs)
 					}
-					return 0.0
-				}
-				commonPeriod := false
-				for p := 24; p <= wFar; p += 2 {
-					if acAt(siRaw, aic, sai, p) >= 0.28 {
-						loQ := p - 4
-						if loQ < 24 {
-							loQ = 24
+					ccs[sh+ws] = rv
+					ash := sh
+					if ash < 0 {
+						ash = -ash
+					}
+					if ash <= 12 {
+						if rv > inPk {
+							inPk = rv
 						}
-						hiQ := p + 4
-						if hiQ > wFar {
-							hiQ = wFar
-						}
-						for q := loQ; q <= hiQ; q += 2 {
-							if acAt(sjRaw, ajc, saj, q) >= 0.28 {
-								commonPeriod = true
-								break
-							}
-						}
-						if commonPeriod {
-							break
+					} else if ash >= 13 {
+						if !hasOog || rv > oogPk {
+							hasOog = true
+							oogPk = rv
+							bestLag = sh
 						}
 					}
 				}
-				if commonPeriod {
-					cPk, fPk := -1.0, 0.0
-					for sh := -wFar; sh <= wFar; sh += 2 {
+				if hasOog {
+					sidePk := 0.0
+					inFarPk := -1.0
+					for sh := -ws; sh <= ws; sh++ {
+						rv := ccs[sh+ws]
+						dBest := sh - bestLag
+						if dBest < 0 {
+							dBest = -dBest
+						}
 						ash := sh
 						if ash < 0 {
 							ash = -ash
 						}
-						if ash > 12 && ash < 20 {
-							continue
+						if dBest >= 15 && rv > sidePk {
+							sidePk = rv
 						}
-						b0 := wFar + sh
-						mm := 0.0
-						for i := 0; i < coreF; i++ {
-							mm += sjRaw[b0+i+kDiffLag] - sjRaw[b0+i]
-						}
-						mm /= float64(coreF)
-						vv, dd := 0.0, 0.0
-						for i := 0; i < coreF; i++ {
-							v := (sjRaw[b0+i+kDiffLag] - sjRaw[b0+i]) - mm
-							vv += v * v
-							dd += aic[i] * v
-						}
-						sd := math.Sqrt(vv / float64(coreF))
-						rv := 0.0
-						if sd > 0.04 {
-							rv = dd / (float64(coreF) * sai * sd)
-						}
-						if ash <= 12 {
-							if rv > cPk {
-								cPk = rv
-							}
-						} else if rv > fPk {
-							fPk = rv
+						if ash <= 12 && dBest >= 7 && rv > inFarPk {
+							inFarPk = rv
 						}
 					}
-					zC := math.Atanh(clampFloat(cPk, -0.999, 0.999))
-					zF := math.Atanh(clampFloat(fPk, 0.0, 0.999))
-					// Invariant #3: strong common-period oscillation (fPk >= 0.30) is fundamentally
-					// confounded for passive observational SBD -> abstain cleanly and defer to Active Lock-In!
-					if fPk >= 0.25 && (fPk >= 0.30 || (zC-zF) < 0.35) {
-						farPeriodicVeto = true
+					if oogPk >= 0.48 && oogPk >= inPk && oogPk > inFarPk+0.15 && oogPk > sidePk+0.14 {
+						return true
 					}
 				}
 			}
 		}
 	}
-
-	res.Valid = true
-	for li, sh := range lags {
-		var vals [kBlocks]float64
-		for k := 0; k < kBlocks; k++ {
-			c := ((k*stride+sh)%m + m) % m
-			mx := -2.0
-			for d := -kHalfW; d <= kHalfW; d++ {
-				ii := ((c+d)%m + m) % m
-				if cc[ii] > mx {
-					mx = cc[ii]
-				}
-			}
-			vals[k] = mx
-		}
-		tObs := vals[0]
-		if tObs > res.MaxCorr {
-			res.MaxCorr = tObs
-		}
-		greater, ties := 0, 0
-		for k := 1; k < kBlocks; k++ {
-			if vals[k] > tObs {
-				greater++
-			} else if vals[k] == tObs {
-				ties++
-			}
-		}
-		tieOff := 0
-		if ties > 0 {
-			tieOff = int(rng.Bounded(uint64(ties + 1)))
-		}
-		rank := 1 + greater + tieOff
-		w := 0.5
-		if rank == 1 {
-			w = 7.0
-		} else if rank == 2 {
-			w = 2.0
-		} else if rank == 3 {
-			w = 1.0
-		}
-
-		isUnique := !farPeriodicVeto
-		if isUnique && usePsr && len(ccNc) > 0 {
-			c0 := wNc + sh
-			lo := c0 - kHalfW
-			if lo < 0 {
-				lo = 0
-			}
-			hi := c0 + kHalfW
-			if hi >= len(ccNc) {
-				hi = len(ccNc) - 1
-			}
-			tNc := -2.0
-			for i := lo; i <= hi; i++ {
-				if ccNc[i] > tNc {
-					tNc = ccNc[i]
-				}
-			}
-			maxSide := 0.0
-			for i := 0; i < len(ccNc); i++ {
-				diff := i - c0
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff >= 15 && ccNc[i] > maxSide {
-					maxSide = ccNc[i]
-				}
-			}
-			if tNc < kMinEffectR || tNc < math.Max(1.10*maxSide, maxSide+0.05) {
-				isUnique = false
-			}
-		}
-		if tObs < kMinEffectR || !isUnique {
-			if w > 0.80 {
-				w = 0.80
-			}
-		}
-		res.EVals[li] = w
-	}
-	return res
+	return false
 }
 
 // Rfc8382Grouped implements the faithful RFC 8382 Sec 3.2-3.3 SBD baseline.

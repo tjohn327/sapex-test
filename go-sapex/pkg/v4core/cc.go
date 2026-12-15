@@ -1,6 +1,9 @@
 package v4core
 
-import "math"
+import (
+	"math"
+	"sort"
+)
 
 // ---------------------------------------------------------------------------
 // 5. Minimal 6-Invariant Fail-Closed Finite-Lease Causal Wireless Guard (P3)
@@ -150,7 +153,7 @@ func (g *MinimalWirelessGuard) ClassifyLoss(
 		if qStandMs >= 0.0 {
 			qChk = qStandMs
 		}
-		jitCap := math.Max(thr, 8.0*pktSerMs)
+		jitCap := math.Min(4.0, math.Max(thr, 10.0*pktSerMs))
 		probeBlip := inBbrProbe && fq <= math.Max(10.0, 0.40*srttMs) &&
 			(qStandMs < 0.0 || qStandMs <= math.Max(4.0, 0.20*srttMs))
 		cruiseJit := (fq <= math.Max(2.0*jitCap, 2.0)) && (qStandMs < 0.0 || qStandMs <= jitCap)
@@ -164,6 +167,10 @@ func (g *MinimalWirelessGuard) ClassifyLoss(
 				g.addBucket(nowMs, 1, 1)
 			}
 			return false
+		}
+		if !g.Exonerated && g.ProbeActive && !burstCut && cruiseJit && txMs >= g.ProbeMeasureMs {
+			g.ProbeNPkts++
+			g.ProbeEmptyDrops++
 		}
 		if g.LastNonemptyDropMs > -1e8 && (nowMs-g.LastNonemptyDropMs) > math.Max(1000.0, 6.0*srttMs) {
 			g.ConsecNonemptyDrops = 0
@@ -219,7 +226,14 @@ func (g *MinimalWirelessGuard) StepProbe(
 	if g.ProbeActive {
 		elapsed := nowMs - g.ProbeStartMs
 		minDur := math.Max(300.0, 2.5*srttMs)
-		done := (nowMs >= g.ProbeEndMs) || (elapsed >= minDur && g.ProbeNPkts >= 300)
+		minDropsEarly := 3
+		if g.Exonerated {
+			minDropsEarly = 2
+		}
+		done := (nowMs >= g.ProbeEndMs) ||
+			(elapsed >= minDur &&
+				(g.ProbeNPkts >= 600 ||
+					(g.ProbeNPkts >= 300 && g.ProbeEmptyDrops >= minDropsEarly)))
 		if !done {
 			return
 		}
@@ -228,27 +242,84 @@ func (g *MinimalWirelessGuard) StepProbe(
 		if g.ProbeDrainCnt > 0 {
 			dMed = g.ProbeDrainSum / float64(g.ProbeDrainCnt)
 		}
-		qDropped := (g.ProbeDrainCnt >= 8) && ((g.ProbePreMedOWD - dMed) > thr)
-		qHigh := tr.MinOwdWin.HasVal() && ((dMed - tr.MinOwdWin.Value(0.0)) > thr)
 
+		// CE-8: Clock-drift-detrended Robust ANOVA + Lindley Autocorrelation + Nyquist-Aliasing guard (fail-closed)
 		ackMeasMs := g.ProbeMeasureMs + srttMs
-		var blks []float64
+		var pHalf []BlockSample
 		for _, b := range tr.BlockHist {
 			if b.TsMs >= ackMeasMs {
-				blks = append(blks, b.Med)
+				pHalf = append(pHalf, b)
 			}
 		}
-		qStanding := len(blks) < 8
+		qStanding := len(pHalf) < 12
+		negDrift := 0.0
 		if !qStanding {
-			m := 0.0
-			for _, v := range blks {
-				m += v
+			nB := len(pHalf)
+			ts := make([]float64, nB)
+			ba := make([]float64, nB)
+			wa := make([]float64, nB)
+			mt, mb := 0.0, 0.0
+			for i := 0; i < nB; i++ {
+				ts[i] = pHalf[i].TsMs * 0.001
+				ba[i] = pHalf[i].Med
+				wa[i] = pHalf[i].MadIn
+				mt += ts[i]
+				mb += ba[i]
 			}
-			m /= float64(len(blks))
+			mt /= float64(nB)
+			mb /= float64(nB)
+			tv, tb := 0.0, 0.0
+			for i := 0; i < nB; i++ {
+				tc := ts[i] - mt
+				tv += tc * tc
+				tb += tc * (ba[i] - mb)
+			}
+			if tv > 1e-6 {
+				slp := tb / tv
+				if math.Abs(slp) <= 0.16 {
+					for i := 0; i < nB; i++ {
+						ba[i] -= slp * (ts[i] - mt)
+					}
+					if slp < 0.0 {
+						negDrift = -slp
+					}
+				}
+			}
+			vecMedian := func(src []float64) float64 {
+				if len(src) == 0 {
+					return 0.0
+				}
+				v := make([]float64, len(src))
+				copy(v, src)
+				sort.Float64s(v)
+				n := len(v)
+				if n%2 == 1 {
+					return v[n/2]
+				}
+				return 0.5 * (v[n/2-1] + v[n/2])
+			}
+			medBa := vecMedian(ba)
+			dev := make([]float64, nB)
+			for i := 0; i < nB; i++ {
+				dev[i] = math.Abs(ba[i] - medBa)
+			}
+			madRaw := vecMedian(dev)
+			madTot := madRaw / 0.6744897501960817
+			winRaw := math.Max(0.015, vecMedian(wa))
+			rAnova := madRaw / winRaw
+			rThr := math.Max(1.40, 0.70+5.2/math.Sqrt(float64(nB)))
+
+			m0, m1 := 0.0, 0.0
+			for i := 0; i+1 < nB; i++ {
+				m0 += ba[i]
+				m1 += ba[i+1]
+			}
+			m0 /= float64(nB - 1)
+			m1 /= float64(nB - 1)
 			num, vx, vy := 0.0, 0.0, 0.0
-			for i := 1; i < len(blks); i++ {
-				dx := blks[i-1] - m
-				dy := blks[i] - m
+			for i := 0; i+1 < nB; i++ {
+				dx := ba[i] - m0
+				dy := ba[i+1] - m1
 				num += dx * dy
 				vx += dx * dx
 				vy += dy * dy
@@ -257,15 +328,29 @@ func (g *MinimalWirelessGuard) StepProbe(
 			if vx*vy > 1e-12 {
 				rho1 = num / math.Sqrt(vx*vy)
 			}
-			denom := 2 * (len(blks) - 1)
-			if denom < 2 {
-				denom = 2
+			zRho := rho1 * math.Sqrt(float64(nB))
+			var dts []float64
+			if nB >= 3 {
+				dts = make([]float64, nB-1)
+				for i := 1; i < nB; i++ {
+					dts[i-1] = (ts[i] - ts[i-1]) * 1000.0
+				}
 			}
-			sd := math.Sqrt((vx + vy) / float64(denom))
-			if sd > math.Max(0.25, 1.5*tr.SigmaMed) && rho1 >= 0.35 {
+			dt5Med := vecMedian(dts)
+			if madTot > 0.45 &&
+				(rAnova >= rThr ||
+					(rAnova >= 1.50 && rho1 >= 0.35 && zRho >= 2.5) ||
+					(nB >= 16 && rho1 >= 0.32 && zRho >= 3.2)) {
+				qStanding = true
+			}
+			if (dt5Med >= 40.0 && madTot >= 1.15 && winRaw >= 0.55) ||
+				(dt5Med >= 80.0 && madTot >= 0.95) {
 				qStanding = true
 			}
 		}
+		dtDriftS := clampFloat((nowMs-g.ProbeStartMs)*0.00075, 0.0, 15.0)
+		qDropped := (g.ProbeDrainCnt >= 8) && ((g.ProbePreMedOWD - dMed - negDrift*dtDriftS) > thr)
+		qHigh := tr.MinOwdWin.HasVal() && ((dMed - tr.MinOwdWin.Value(0.0)) > thr)
 
 		np := g.ProbeNPkts
 		if np < 1 {
@@ -312,6 +397,9 @@ func (g *MinimalWirelessGuard) StepProbe(
 	nWin, dWin := g.windowCounts(nowMs)
 	if g.Exonerated {
 		if nowMs >= g.LeaseEndMs-1500.0 {
+			if tr.CurrentQueueMs() > tr.EmptyPipeThreshMs(pktSerMs) && nowMs < g.LeaseEndMs-600.0 {
+				return
+			}
 			pLo := WilsonLower95(dWin, nWin)
 			if nWin < 60 || dWin == 0 || pLo < 0.002 {
 				g.Revoke(nowMs)
@@ -328,7 +416,7 @@ func (g *MinimalWirelessGuard) StepProbe(
 	}
 	pHat := float64(dWin) / float64(nDen)
 	pLo := WilsonLower95(dWin, nWin)
-	if nWin >= 60 && dWin >= 4 && pHat >= 0.012 && pLo >= 0.005 {
+	if nWin >= 60 && dWin >= 4 && pHat >= 0.006 && pLo >= 0.0035 {
 		g.startProbe(nowMs, srttMs, tr, pLo)
 	}
 }
@@ -471,8 +559,10 @@ type ClusterCcState struct {
 	BbrFullBW       float64
 	BbrFullBWCnt    int
 	BbrInflightHi   float64
+	BbrInflightLo   float64
 	BbrBWLo         float64
 	BbrNextProbeRTT float64
+	BbrBWCycle      int
 	BbrBWMax        WindowedMaxRate
 	DelivEst        TimeBucketDeliveryEstimator
 
@@ -481,20 +571,21 @@ type ClusterCcState struct {
 	RoundAcked       float64
 	RoundLost        float64
 	RoundECN         float64
-	LastLossCutMs    float64
-	LastECNCutMs     float64
-	NondrainQSinceMs float64
+	LastLossCutMs      float64
+	LastECNCutMs       float64
+	LastP4ShallowLosMs float64
+	NondrainQSinceMs   float64
 	NondrainLossCnt  int
 
 	// Exact unmodified RFC 9438 CUBIC state (C = 0.4, beta = 0.7)
-	CubicWMax          float64
-	CubicK             float64
-	CubicEpochMs       float64
-	CubicWTcp          float64
-	LastP4EventMs      float64
-	P4ConsecUnrespCuts int
-	P3ExActive         bool
+	CubicWMax     float64
+	CubicK        float64
+	CubicEpochMs  float64
+	CubicWTcp     float64
+	LastP4EventMs float64
+	P3ExActive    bool
 
+	// L4S Prague state (RFC 9331 §4.1: alpha initialized to 1.0!)
 	L4SCapable       bool
 	L4SFallback      bool
 	L4SClassicRounds int
@@ -506,28 +597,32 @@ func newClusterCcState(nc int, members []int, cwnd, rateBMs, nowMs float64, l4s 
 	mCopy := make([]int, len(members))
 	copy(mCopy, members)
 	return &ClusterCcState{
-		Mode:             ClusterP5BBRv3,
-		Cwnd:             cwnd,
-		RateBMs:          rateBMs,
-		NC:               nc,
-		MemberIDs:        mCopy,
-		BbrMode:          BbrStartup,
-		BbrPhaseStartMs:  -1e9,
-		BbrInflightHi:    math.Inf(1),
-		BbrBWLo:          math.Inf(1),
-		BbrNextProbeRTT:  nowMs + rng.Uniform(8000.0, 12000.0),
-		BbrBWMax:         NewWindowedMaxRate(10),
-		DelivEst:         NewTimeBucketDeliveryEstimator(20.0, 64),
+		Mode:               ClusterP5BBRv3,
+		Cwnd:               cwnd,
+		RateBMs:            rateBMs,
+		NC:                 nc,
+		MemberIDs:          mCopy,
+		BbrMode:            BbrStartup,
+		BbrPhaseStartMs:    -1e9,
+		BbrInflightHi:      math.Inf(1),
+		BbrInflightLo:      math.Inf(1),
+		BbrBWLo:            math.Inf(1),
+		BbrNextProbeRTT:    nowMs + rng.Uniform(8000.0, 12000.0),
+		BbrBWCycle:         0,
+		BbrBWMax:           NewWindowedMaxRate(1),
+		DelivEst:           NewTimeBucketDeliveryEstimator(20.0, 64),
 		RoundStartMs:     -1e9,
-		LastLossCutMs:    -1e9,
-		LastECNCutMs:     -1e9,
-		NondrainQSinceMs: -1e9,
-		CubicWMax:        cwnd,
-		CubicEpochMs:     -1e9,
-		CubicWTcp:        cwnd,
-		LastP4EventMs:    -1e9,
-		L4SCapable:       l4s,
-		LastL4SCeMs:      -1e9,
+		LastLossCutMs:      -1e9,
+		LastECNCutMs:       -1e9,
+		LastP4ShallowLosMs: -1e9,
+		NondrainQSinceMs:   -1e9,
+		CubicWMax:          cwnd,
+		CubicEpochMs:       -1e9,
+		CubicWTcp:          cwnd,
+		LastP4EventMs:      -1e9,
+		L4SCapable:         l4s,
+		PragueAlpha:        1.0,
+		LastL4SCeMs:        -1e9,
 	}
 }
 
@@ -1082,6 +1177,7 @@ func LedbatOnAck(ce *SubflowCcState, sf SubflowRuntime, pe *PathStats, nowMs flo
 		ce.LedbatNextSlowdown = nowMs + 8000.0
 	}
 	if nowMs >= ce.LedbatNextSlowdown {
+		ce.SSThresh = math.Max(2.0, 0.75*ce.Cwnd)
 		ce.Cwnd = 2.0
 		ce.LedbatSlowdownUntil = nowMs + 2.0*rttMs
 		ce.LedbatNextSlowdown = nowMs + 10000.0
@@ -1093,24 +1189,31 @@ func LedbatOnAck(ce *SubflowCcState, sf SubflowRuntime, pe *PathStats, nowMs flo
 		ce.RateBMs = (ce.Cwnd * float64(pktB)) / rttMs
 		return
 	}
+	ap := float64(ackedPkts)
+	if ap < 1.0 {
+		ap = 1.0
+	}
+	maxCw := float64(sf.MaxCwnd)
+	if maxCw <= 0 {
+		maxCw = 200000.0
+	}
 	if ecnMarked && (nowMs-ce.LastECNRedMs) >= rttMs {
 		ce.Cwnd = math.Max(2.0, 0.50*ce.Cwnd)
+		ce.SSThresh = ce.Cwnd
 		ce.LastECNRedMs = nowMs
+	} else if ce.Cwnd < ce.SSThresh && qNow < 0.75*targetMs {
+		// LEDBAT++ modified slow start: fast recovery to ssthresh on empty queue
+		ce.Cwnd = math.Min(maxCw, ce.Cwnd+ap)
 	} else {
+		if qNow >= 0.75*targetMs && math.IsInf(ce.SSThresh, 0) {
+			ce.SSThresh = ce.Cwnd
+		}
 		off := (targetMs - qNow) / math.Max(1.0, targetMs)
 		gain := math.Max(-1.0, 2.0*off)
 		if off >= 0.0 {
 			gain = math.Min(1.0, off)
 		}
-		ap := ackedPkts
-		if ap < 1 {
-			ap = 1
-		}
-		maxCw := float64(sf.MaxCwnd)
-		if maxCw <= 0 {
-			maxCw = 200000.0
-		}
-		ce.Cwnd = clampFloat(ce.Cwnd+gain*float64(ap)/math.Max(1.0, ce.Cwnd), 2.0, maxCw)
+		ce.Cwnd = clampFloat(ce.Cwnd+gain*ap/math.Max(1.0, ce.Cwnd), 2.0, maxCw)
 	}
 	ce.RateBMs = (ce.Cwnd * float64(pktB)) / rttMs
 }
@@ -1122,6 +1225,7 @@ func LedbatOnLoss(ce *SubflowCcState, sf SubflowRuntime, nowMs float64, pktB uin
 		return
 	}
 	ce.Cwnd = math.Max(2.0, 0.50*ce.Cwnd)
+	ce.SSThresh = ce.Cwnd
 	ce.LastLossRedMs = nowMs
 	ce.RateBMs = (ce.Cwnd * float64(pktB)) / rttMs
 }

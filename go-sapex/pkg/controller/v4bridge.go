@@ -205,7 +205,7 @@ func (v *V4Controller) Tick(
 	return res
 }
 
-// OnAck feeds a data or shadow ACK into v4core and returns updated (cwnd, rateBMs, targetMediaBps).
+// OnAck feeds a data or shadow ACK into v4core and returns updated (cwnd, rateBMs).
 func (v *V4Controller) OnAck(
 	descID string,
 	nowMs, rttMs, relOWDMs float64,
@@ -218,12 +218,12 @@ func (v *V4Controller) OnAck(
 	sf v4core.SubflowRuntime,
 	allSFsByDesc map[string]v4core.SubflowRuntime,
 	ackedPkts uint32,
-) (float64, float64, float64) {
+) (float64, float64) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	pid, ok := v.idToPID[descID]
 	if !ok {
-		return 0, 0, 0
+		return 0, 0
 	}
 	allSFs := make(map[int]v4core.SubflowRuntime, len(allSFsByDesc))
 	for id, rt := range allSFsByDesc {
@@ -234,9 +234,9 @@ func (v *V4Controller) OnAck(
 	v.core.OnAck(pid, nowMs, rttMs, relOWDMs, ecnMarked, pktBytes, pairBWMbps, txTimeMs,
 		isShadow, isCBR, hasDeadline, rwndPkts, sentPkts, remPkts, sf, allSFs, ackedPkts)
 	if ce, ok := v.core.CCState[pid]; ok {
-		return ce.Cwnd, ce.RateBMs, 0.0
+		return ce.Cwnd, ce.RateBMs
 	}
-	return 0, 0, 0
+	return 0, 0
 }
 
 // OnLoss feeds a loss event into v4core and returns updated (cwnd, rateBMs).
@@ -365,6 +365,57 @@ func (v *V4Controller) P3Stats() (int, int) {
 		revokes += cc.P3Guard.RevokeCount
 	}
 	return exons, revokes
+}
+
+// CbrHoldbackMs computes the clock-offset-invariant arrival-time equalization holdback in ms
+// matching ns3/sapex_v4_shootout.cc ScheduleNextCbr exactly.
+func (v *V4Controller) CbrHoldbackMs(chosenDescID string, activeDescIDs []string, allowRxTS bool) float64 {
+	if len(activeDescIDs) < 2 {
+		return 0.0
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	chosenPID, ok := v.idToPID[chosenDescID]
+	if !ok {
+		return 0.0
+	}
+	allOWD := allowRxTS
+	pids := make([]int, 0, len(activeDescIDs))
+	for _, id := range activeDescIDs {
+		pid, ok := v.idToPID[id]
+		if !ok {
+			continue
+		}
+		pids = append(pids, pid)
+		if allOWD {
+			ps, hasPS := v.core.Graph.PathStats[pid]
+			if !hasPS || !ps.MinOWDWin.HasVal() {
+				allOWD = false
+			}
+		}
+	}
+	if len(pids) < 2 {
+		return 0.0
+	}
+	maxD, myD := -1e18, 0.0
+	for _, pid := range pids {
+		ps, hasPS := v.core.Graph.PathStats[pid]
+		de := 0.0
+		if allOWD {
+			de = ps.MinOWDWin.Value(0.0) + ps.QEWMAms
+		} else if hasPS && ps.Verified {
+			de = ps.D0Ms + ps.QEWMAms
+		} else if pi, okC := v.core.PathCatalog[pid]; okC {
+			de = v.core.PriorD0(pi)
+		}
+		if de > maxD {
+			maxD = de
+		}
+		if pid == chosenPID {
+			myD = de
+		}
+	}
+	return math.Min(150.0, math.Max(0.0, maxD-myD))
 }
 
 // CCStateSnapshot returns current (cwnd, rateBMs, l4sFallback, p3Exonerated) for descID.

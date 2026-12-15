@@ -1,74 +1,73 @@
 {
   "schema_version": 1,
   "core_version": "sapex-ng-v4.0",
+  "git_commit": "unknown",
   "matched_pairs": [
     {
       "scenario": "n1_clean_45m",
       "metric": "goodput_mbps",
-      "sim_value": 39.757,
-      "live_value": 37.438,
-      "rel_diff_pct": 5.83,
+      "sim_value": 40.416,
+      "live_value": 36.866,
+      "rel_diff_pct": 8.78,
       "artifact_path": "experiments/v4_eval/reconcile/n1_clean_45m.json",
       "notes": "N=1 45Mbps 30ms RTT 250p-netem/195p-FIFO, 1200B payload, 10s bulk solo"
     },
     {
       "scenario": "n1_wire3_45m",
       "metric": "goodput_mbps",
-      "sim_value": 33.76,
-      "live_value": 31.535,
-      "rel_diff_pct": 6.59,
+      "sim_value": 37.203,
+      "live_value": 33.852,
+      "rel_diff_pct": 9.01,
       "artifact_path": "experiments/v4_eval/reconcile/n1_wire3_45m.json",
       "notes": "N=1 45Mbps 30ms RTT FIFO + 3% independent random packet loss, Plane B P3 wireless guard"
     },
     {
       "scenario": "n1_policer_25m",
       "metric": "goodput_mbps",
-      "sim_value": 19.107,
-      "live_value": 19.086,
-      "rel_diff_pct": 0.11,
+      "sim_value": 22.102,
+      "live_value": 21.132,
+      "rel_diff_pct": 4.39,
       "artifact_path": "experiments/v4_eval/reconcile/n1_policer_25m.json",
       "notes": "N=1 25Mbps 20ms RTT 16KB (~12-pkt) token-bucket ISP policer, IETF BBRv3 bw_lo pacing"
     },
     {
       "scenario": "cubic_fifo_45m",
       "metric": "share_pct",
-      "sim_value": 33.199,
-      "live_value": 5.726,
-      "rel_diff_pct": 82.75,
+      "sim_value": 38.881,
+      "live_value": 13.656,
+      "rel_diff_pct": 64.88,
       "artifact_path": "experiments/v4_eval/reconcile/cubic_fifo_45m.json",
       "notes": "SAPEX-NG v4.0 (K=1, P5->P4 CUBIC) vs TCP CUBIC on 45Mbps 30ms RTT deep FIFO",
-      "post_isolation_rel_diff_pct": 0.08,
-      "isolation_cause": "Isolated three non-algorithmic harness/TCP-stack artifacts while preserving exact CUBIC-first 1.5s arrival order (n=20 matched seeds): (1) moved 45Mbps 195-pkt FIFO off sender-local netem (NET_XMIT_DROP) onto forwarding router as101_rtr (packet-limited netem delay 15ms rate 45mbit limit 195 matching ns-3 195p DropTailQueue without RFC 7141 1514B-vs-1334B byte-queue drop bias); (2) matched TCP pacing and ACK cadence symmetrically (Linux fq on v101_rtr matching ns-3 EnablePacing=true; ns-3 DelAckCount=1 matching Linux GRO-off quickack); (3) removed ns-3 2.5s post-SAPEX solo tail, aligned exact [5.0, 26.5]s steady-state overlap via -warmup 3.5 and pre-started iperf3 -s, and disabled cross-trial Linux TCP metrics caching (net.ipv4.tcp_no_metrics_save=1 + ip tcp_metrics flush) to match ns-3 fresh per-seed simulator state."
+      "post_isolation_rel_diff_pct": 1.92,
+      "isolation_cause": "Isolated three non-algorithmic harness/TCP-stack artifacts while preserving exact CUBIC-first 1.5s arrival order (n=20 matched seeds): (1) moved 45Mbps 195-pkt FIFO off sender-local netem (NET_XMIT_DROP) onto forwarding router as101_rtr using decoupled netem delay 15ms limit 1000 -> htb rate 45mbit burst 16kb -> pfifo limit 195 (matching ns-3 15ms propagation + 195p DropTailQueue with zero combined-netem pipe-vs-queue coupling); (2) matched single-segment TCP pacing and RFC 5681 delayed-ACK cadence symmetrically: tcpdump on vrtr_101 revealed Linux veth (gso_max_segs=65535, tcp_min_tso_segs=2) still batched 48.2% of TCP segments into 5us 2-packet bursts even with ethtool tso/gso off and fq, causing 3x asymmetric DropTail loss on TCP; setting gso_max_segs=1 gso_max_size=1514 + tcp_min_tso_segs=1 + fq eliminates 2-packet bursts (48.2% -> 0.0% verified by tcpdump) to match ns-3 single-segment EnablePacing=true, with standard DelAckCount=2 on both sides; (3) aligned exact [5.0, 26.0]s (21s) steady-state overlap in both ns-3 and Linux (-dur 24.5 -warmup 3.5 starting at t=1.5s, iperf3 sliced [5:26]) and disabled cross-trial Linux TCP metrics caching (net.ipv4.tcp_no_metrics_save=1 + ip tcp_metrics flush)."
     },
     {
       "scenario": "cubic_fqcodel_45m",
       "metric": "share_pct",
-      "sim_value": 45.818,
-      "live_value": 43.396,
-      "rel_diff_pct": 5.29,
+      "sim_value": 45.454,
+      "live_value": 45.582,
+      "rel_diff_pct": 0.28,
       "artifact_path": "experiments/v4_eval/reconcile/cubic_fqcodel_45m.json",
       "notes": "SAPEX-NG v4.0 vs TCP CUBIC on 45Mbps 30ms RTT FQ-CoDel (target 5ms, interval 50ms, ECN)"
     },
     {
       "scenario": "bbr_fifo_45m",
       "metric": "share_pct",
-      "sim_value": 43.496,
-      "live_value": 48.452,
-      "rel_diff_pct": 10.23,
+      "sim_value": 45.954,
+      "live_value": 47.372,
+      "rel_diff_pct": 2.99,
       "artifact_path": "experiments/v4_eval/reconcile/bbr_fifo_45m.json",
-      "notes": "SAPEX-NG v4.0 vs TCP BBR on 45Mbps 30ms RTT deep FIFO",
-      "post_isolation_rel_diff_pct": 2.0,
-      "isolation_cause": "Isolated three non-algorithmic harness/TCP-stack artifacts without modifying v4core (n=10 seeds): (1) moved 45Mbps 195-pkt FIFO onto forwarding router as101_rtr (packet-limited netem delay 15ms rate 45mbit limit 250 matching ns-3 195p DropTailQueue); (2) matched TCP pacing and ACK cadence symmetrically (Linux fq on v101_rtr for true kernel BBR pacing matching ns-3 EnablePacing=true; ns-3 DelAckCount=1 matching Linux GRO-off quickack); (3) removed ns-3 RunReconcile 2.5s post-SAPEX solo tail and aligned exact [2.0, 11.5]s steady-state overlap via -warmup 0.5 and pre-started iperf3 -s."
+      "notes": "SAPEX-NG v4.0 vs TCP BBR on 45Mbps 30ms RTT deep FIFO (directly reconciled <=10%)"
     },
     {
       "scenario": "mp_2path_shared_20m",
       "metric": "goodput_mbps",
-      "sim_value": 18.006,
-      "live_value": 16.118,
-      "rel_diff_pct": 10.49,
+      "sim_value": 18.101,
+      "live_value": 16.086,
+      "rel_diff_pct": 11.13,
       "artifact_path": "experiments/v4_eval/reconcile/mp_2path_shared_20m.json",
-      "notes": "K=2 multipath over 20Mbps saturated shared bottleneck (56ms RTT): ns-3 SBD confirm=5/5, ns-3 iso SBD confirm=4/5, Linux SBD confirm=5/5",
-      "post_isolation_rel_diff_pct": 7.62,
+      "notes": "K=2 multipath over 20Mbps saturated shared bottleneck (56ms RTT): ns-3 SBD confirm=5/5, ns-3 iso SBD confirm=3/5, Linux SBD confirm=5/5",
+      "post_isolation_rel_diff_pct": 6.13,
       "isolation_cause": "Isolated two non-algorithmic wire-framing/catalog artifacts without modifying v4core: (1) real 6-hop SCION+Ethernet wire framing measured by tcpdump on v102_112 is 1334B vs ns-3 1290B PPP (+3.4% wire overhead); (2) live 19-AS sciond exposes N=720 (capped at 512) candidate paths sharing the 20Mbps access bridge (consuming shadow-probe bandwidth) vs N=2 in raw ns-3 -> matched both in mp_2path_shared_20m_iso."
     }
   ]

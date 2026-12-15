@@ -59,6 +59,7 @@ int main() {
     std::unique_ptr<SapexV4Controller> ctrl;
     std::vector<ScionPathInfo> pending_paths;
     std::vector<ProbeOrder> last_probes;
+    std::unordered_map<int, double> causal_q;
     int last_silence = -1;
 
     std::string line;
@@ -85,6 +86,7 @@ int main() {
             ctrl = std::make_unique<SapexV4Controller>(cfg);
             pending_paths.clear();
             last_probes.clear();
+            causal_q.clear();
             last_silence = -1;
         } else if (cmd == "PATH") {
             ScionPathInfo pi;
@@ -142,6 +144,31 @@ int main() {
             ctrl->OnAck(pid, now_ms, rtt_ms, ParseDoubleOrNaN(owd_s), ecn != 0, pkt_bytes,
                         pair_bw, tx_ms, is_sh != 0, is_cbr != 0, has_dl != 0, rwnd_pkts,
                         sent_pkts, rem_pkts, sf, sfs, acked_pkts);
+        } else if (cmd == "CAUSAL_ACK") {
+            int pid, peer_pid, ecn, n_sfs;
+            double now_ms, rtt0, owd0, q_base, self_gain, peer_gain;
+            uint32_t pkt_bytes, rwnd_pkts, acked_pkts;
+            uint64_t sent_pkts, rem_pkts;
+            iss >> pid >> now_ms >> rtt0 >> owd0 >> q_base >> self_gain >> peer_pid >> peer_gain
+                >> ecn >> pkt_bytes >> rwnd_pkts >> sent_pkts >> rem_pkts >> acked_pkts >> n_sfs;
+            std::unordered_map<int, SubflowRuntime> sfs;
+            for (int i = 0; i < n_sfs; ++i) {
+                int spid;
+                SubflowRuntime r;
+                iss >> spid >> r.inflight >> r.max_cwnd >> r.pkt_bytes >> r.srtt_ms
+                    >> r.min_rtt_ms >> r.latest_rtt_ms >> r.total_acked >> r.delivery_rate_b_ms;
+                sfs[spid] = r;
+            }
+            double tx_ms = now_ms - rtt0;
+            double m_self = ctrl->GetPacingModFactor(pid, tx_ms);
+            double m_peer = (peer_pid >= 0) ? ctrl->GetPacingModFactor(peer_pid, tx_ms) : 1.0;
+            double prev_q = causal_q.count(pid) ? causal_q[pid] : q_base;
+            double q = std::clamp(0.82 * prev_q + 0.18 * q_base + 0.35 * (self_gain * (m_self - 1.0) + peer_gain * (m_peer - 1.0)), 0.0, 100.0);
+            causal_q[pid] = q;
+            SubflowRuntime sf = sfs.count(pid) ? sfs[pid] : SubflowRuntime{};
+            ctrl->OnAck(pid, now_ms, rtt0 + q, owd0 + q, ecn != 0, pkt_bytes,
+                        -1.0, tx_ms, false, false, false, rwnd_pkts,
+                        sent_pkts, rem_pkts, sf, sfs, acked_pkts);
         } else if (cmd == "LOSS") {
             int pid, is_cbr, has_dl;
             double now_ms, tx_ms;
@@ -198,25 +225,41 @@ int main() {
                 if (i) std::cout << ",";
                 std::cout << "[" << last_probes[i].path_id << "," << (last_probes[i].packet_pair ? 1 : 0) << "]";
             }
-            double mp_pas_max = 0.0;
-            for (const auto& kv : ctrl->graph.pair_sbd) {
-                double w = kv.second.mp_pas.Wealth();
-                if (w > mp_pas_max) mp_pas_max = w;
-            }
             size_t bw_upper_cnt = 0;
             for (const auto& kv : ctrl->graph.edge_beliefs) {
                 if (std::isfinite(kv.second.bw_upper)) ++bw_upper_cnt;
             }
+            size_t max_cl_nc = 0;
+            int p4_cnt = 0;
+            double unk_f_min = 1.0;
+            for (const auto& kv : ctrl->clusters) {
+                if (kv.second.member_ids.size() > max_cl_nc) max_cl_nc = kv.second.member_ids.size();
+                if (kv.second.mode == ClusterMode::P4_CUBIC) {
+                    ++p4_cnt;
+                    if (!kv.second.member_ids.empty()) {
+                        double rtt_c = 40.0;
+                        auto pit = ctrl->graph.path_stats.find(kv.second.member_ids[0]);
+                        if (pit != ctrl->graph.path_stats.end() && pit->second.srtt_ms > 1.0) rtt_c = pit->second.srtt_ms;
+                        double fc = ctrl->ComputeUnknownCouplingFactor(kv.first, kv.second.member_ids, kv.second, rtt_c, now_ms);
+                        if (fc < unk_f_min) unk_f_min = fc;
+                    }
+                }
+            }
+            int p3_revokes = 0;
+            for (const auto& kv : ctrl->cc_state) p3_revokes += kv.second.p3_guard.revoke_count;
             std::cout << "],\"sbd\":[" << ctrl->graph.lockin_epochs_run
                       << "," << ctrl->graph.lockin_confirmed_pairs
                       << "," << ctrl->graph.passive_confirmed_pairs
                       << "," << ctrl->graph.exonerated_disjoint_pairs
                       << "," << ctrl->graph.sbd_sbl_avoidances
                       << "," << ctrl->graph.passive_evals
-                      << "],\"mp_pas_max\":";
-            PrintNum(mp_pas_max);
-            std::cout << ",\"bw_upper_cnt\":" << bw_upper_cnt
-                      << ",\"cbr_scale\":";
+                      << "],\"bw_upper_cnt\":" << bw_upper_cnt
+                      << ",\"max_cl_nc\":" << max_cl_nc
+                      << ",\"p4_cnt\":" << p4_cnt
+                      << ",\"p3_revokes\":" << p3_revokes
+                      << ",\"unk_f_min\":";
+            PrintNum(unk_f_min);
+            std::cout << ",\"cbr_scale\":";
             PrintNum(ctrl->cb_scale);
             std::cout << ",\"strat_n\":" << ctrl->stratified_ids.size() << ",\"strat_head\":[";
             size_t sh_n = std::min<size_t>(16, ctrl->stratified_ids.size());

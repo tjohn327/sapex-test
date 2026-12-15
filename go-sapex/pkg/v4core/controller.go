@@ -358,8 +358,8 @@ func (c *SapexV4Controller) OnShadowProbeTimeout(pid int) {
 	c.Graph.GetPath(pid, c.PriorD0(pi)).FailedProbes++
 }
 
-// AreCoupled reports whether subflows p and q belong to the same congestion-control cluster.
-func (c *SapexV4Controller) AreCoupled(p, q int, nowMs float64) bool {
+// AreConfirmedShared reports whether subflows p and q are confirmed to share a bottleneck.
+func (c *SapexV4Controller) AreConfirmedShared(p, q int, nowMs float64) bool {
 	if p == q {
 		return true
 	}
@@ -377,13 +377,25 @@ func (c *SapexV4Controller) AreCoupled(p, q int, nowMs float64) bool {
 	if c.Cfg.SbdAlgo == SbdDisabled {
 		return false
 	}
-	if trk, ok := c.Graph.PairSBD[pk]; ok {
-		if trk.State == SbdShared && nowMs < trk.StateExpiryMs {
-			return true
-		}
-		if trk.State == SbdExoneratedDisjoint && nowMs < trk.StateExpiryMs {
-			return false
-		}
+	trk, ok := c.Graph.PairSBD[pk]
+	return ok && trk.State == SbdShared && nowMs < trk.StateExpiryMs
+}
+
+// AreCoupled reports whether subflows p and q are coupled (confirmed Shared OR fail-closed UnderpoweredUnknown congested).
+func (c *SapexV4Controller) AreCoupled(p, q int, nowMs float64) bool {
+	if c.AreConfirmedShared(p, q, nowMs) {
+		return true
+	}
+	switch c.Cfg.CcEngine {
+	case EngineMPBBRv3Uncoupled, EngineDraftBBRv3SP, EngineLeoCCSP:
+		return false
+	}
+	if c.Cfg.SbdAlgo == SbdOracle || c.Cfg.SbdAlgo == SbdDisabled {
+		return false
+	}
+	pk := MakePathPairKey(p, q)
+	if trk, ok := c.Graph.PairSBD[pk]; ok && trk.State == SbdExoneratedDisjoint && nowMs < trk.StateExpiryMs {
+		return false
 	}
 	// Invariant #3 Null-Power Discipline: UnderpoweredUnknown congested pairs couple fail-closed.
 	if !c.Cfg.RK.EnableNullPowerCoupling {
@@ -431,6 +443,98 @@ func (c *SapexV4Controller) GetClusterMembers(pid int, nowMs float64) []int {
 	}
 	sort.Ints(comp)
 	return comp
+}
+
+// GetConfirmedClusterMembers returns the sorted connected component of strictly confirmed Shared subflows.
+func (c *SapexV4Controller) GetConfirmedClusterMembers(pid int, nowMs float64) []int {
+	if _, ok := c.Weights[pid]; !ok {
+		return []int{pid}
+	}
+	act := make([]int, 0, len(c.Weights))
+	for q := range c.Weights {
+		act = append(act, q)
+	}
+	sort.Ints(act)
+	comp := []int{pid}
+	vis := map[int]struct{}{pid: {}}
+	for i := 0; i < len(comp); i++ {
+		u := comp[i]
+		for _, v := range act {
+			if _, seen := vis[v]; !seen && c.AreConfirmedShared(u, v, nowMs) {
+				vis[v] = struct{}{}
+				comp = append(comp, v)
+			}
+		}
+	}
+	sort.Ints(comp)
+	return comp
+}
+
+// ComputeUnknownCouplingFactor computes stateless RFC 6356 LIA / RFC 9438 coupled growth factor f_c
+// across peer P4_CUBIC clusters that are not ExoneratedDisjoint.
+func (c *SapexV4Controller) ComputeUnknownCouplingFactor(
+	cid int,
+	members []int,
+	cl *ClusterCcState,
+	clCurRTTMs, nowMs float64,
+) float64 {
+	if !c.Cfg.RK.EnableNullPowerCoupling || c.Cfg.SbdAlgo == SbdOracle ||
+		c.Cfg.SbdAlgo == SbdDisabled || len(c.Weights) <= 1 {
+		return 1.0
+	}
+	wSelf := math.Max(1.0, cl.Cwnd)
+	tauSelf := math.Max(0.001, clCurRTTMs*0.001)
+	sumWTau := wSelf / tauSelf
+	maxWTau2 := wSelf / (tauSelf * tauSelf)
+	nPeers := 1
+	seenCIDs := map[int]struct{}{cid: {}}
+
+	act := make([]int, 0, len(c.Weights))
+	for q := range c.Weights {
+		act = append(act, q)
+	}
+	sort.Ints(act)
+
+	for _, q := range act {
+		qcid, ok := c.PIDToCluster[q]
+		if !ok {
+			qcid = q
+		}
+		if _, seen := seenCIDs[qcid]; seen {
+			continue
+		}
+		qcl, ok := c.Clusters[qcid]
+		if !ok || qcl.Mode != ClusterP4Cubic {
+			continue
+		}
+		allEx := true
+		for _, m := range members {
+			trk, okS := c.Graph.PairSBD[MakePathPairKey(m, q)]
+			if !okS || trk.State != SbdExoneratedDisjoint || nowMs >= trk.StateExpiryMs {
+				allEx = false
+				break
+			}
+		}
+		if allEx {
+			continue
+		}
+		wQ := math.Max(1.0, qcl.Cwnd)
+		rttQ := 40.0
+		if ps, okP := c.Graph.PathStats[q]; okP {
+			rttQ = math.Max(1.0, ps.SRTTMs)
+		}
+		tauQ := math.Max(0.001, rttQ*0.001)
+		sumWTau += wQ / tauQ
+		if v := wQ / (tauQ * tauQ); v > maxWTau2 {
+			maxWTau2 = v
+		}
+		seenCIDs[qcid] = struct{}{}
+		nPeers++
+	}
+	if nPeers <= 1 {
+		return 1.0
+	}
+	return clampFloat(wSelf*maxWTau2/math.Max(1e-12, sumWTau*sumWTau), 1e-4, 1.0)
 }
 
 // SelectPathWeights executes one Plane A + Plane D control tick (true O(1) fast path for N=1).
@@ -651,15 +755,30 @@ func (c *SapexV4Controller) OnAck(
 		return
 	}
 
-	// Update minimal P3 wireless guard (strictly preempted by Plane B handover drain; cluster handoff owned by clusterOnAck)
+	// Update minimal P3 wireless guard (strictly preempted by Plane B handover drain)
 	if c.Cfg.RK.EnableP3Wireless && c.Cfg.CcEngine == EngineSapexV4Cluster {
 		bwEst := 50.0
 		if pe.BWMeasured {
 			bwEst = pe.BWMbps
 		}
 		pser := PktSerMs(bwEst, pktBytes)
+		wasEx := ce.P3Guard.Exonerated
 		ce.P3Guard.OnAck(nowMs, txTimeMs, ackedPkts, pe.OWDTracker.LastMedOwd, ecnMarked && c.Cfg.AllowECN)
 		ce.P3Guard.StepProbe(nowMs, pe.SRTTMs, &pe.OWDTracker, pser, pe.ECNEWMA > 0.01, pe.HandoverDrainActive)
+		if !wasEx && ce.P3Guard.Exonerated {
+			// Rising edge of affirmative wireless exoneration: release any pre-exoneration loss caps/P4 lock-in
+			if cid, ok := c.PIDToCluster[pid]; ok {
+				if cl, exists := c.Clusters[cid]; exists {
+					cl.Mode = ClusterP5BBRv3
+					cl.BbrMode = BbrProbeBWUp
+					cl.BbrBWCycle++
+					cl.BbrPhaseStartMs = nowMs
+					cl.BbrInflightHi = math.Inf(1)
+					cl.BbrInflightLo = math.Inf(1)
+					cl.BbrBWLo = math.Inf(1)
+				}
+			}
+		}
 	}
 
 	rwndCap := 200000.0
@@ -688,7 +807,11 @@ func (c *SapexV4Controller) OnAck(
 	case EngineSapexV4Cluster:
 		fallthrough
 	default:
-		c.clusterOnAck(pid, nowMs, pktBytes, effECN, rwndCap, allSFs, ackedPkts, profile)
+		rxMs := math.NaN()
+		if txTimeMs > 0.0 && !math.IsNaN(relOWDMs) && !math.IsInf(relOWDMs, 0) {
+			rxMs = txTimeMs + relOWDMs
+		}
+		c.clusterOnAck(pid, nowMs, rxMs, pktBytes, effECN, rwndCap, allSFs, ackedPkts, profile)
 	}
 }
 
@@ -786,7 +909,7 @@ func (c *SapexV4Controller) isPathCongested(pid int, pe *PathStats, nowMs float6
 		bw = pe.BWMbps
 	}
 	tp := PktSerMs(bw, 1400)
-	qTrig := math.Max(3.0*tp, 1.5*pe.JitterMs)
+	qTrig := math.Max(4.0*tp, 2.0*pe.JitterMs)
 	if (pe.QStandMs*dec > qTrig) || (pe.ECNEWMA*dec > 0.01) {
 		return true
 	}
@@ -850,9 +973,36 @@ func (c *SapexV4Controller) syncClusterFor(members []int, nowMs float64, pktB ui
 	nc := len(members)
 	cl, ok := c.Clusters[cid]
 	if !ok {
+		anyRunning := false
+		sumBW := 0.0
 		sumW, sumR := 0.0, 0.0
 		cnt := 0
+		initMode := ClusterP5BBRv3
+		initL4SFallback := false
+		initPragueAlpha := 1.0
 		for _, m := range members {
+			if prevCID, okPC := c.PIDToCluster[m]; okPC {
+				if prevCl, okPrev := c.Clusters[prevCID]; okPrev {
+					if prevCl.Mode == ClusterP4Cubic {
+						initMode = ClusterP4Cubic
+					}
+					if prevCl.L4SFallback {
+						initL4SFallback = true
+					}
+					initPragueAlpha = prevCl.PragueAlpha
+					if prevCl.BbrMode != BbrStartup {
+						anyRunning = true
+					}
+				}
+			}
+			if ps, okP := c.Graph.PathStats[m]; okP && ps.BWFromData && ps.BWMbps > 0.02 {
+				anyRunning = true
+				if ps.BWCurMbps > 0.02 {
+					sumBW += ps.BWCurMbps
+				} else {
+					sumBW += ps.BWMbps
+				}
+			}
 			if ce, exists := c.CCState[m]; exists {
 				sumW += ce.Cwnd
 				sumR += ce.RateBMs
@@ -862,15 +1012,58 @@ func (c *SapexV4Controller) syncClusterFor(members []int, nowMs float64, pktB ui
 		cwnd := 10.0
 		rateBMs := 10.0 * float64(pktB) / 40.0
 		if cnt > 0 {
-			cwnd = math.Max(4.0, sumW/float64(cnt))
+			cwnd = math.Max(2.0*float64(nc), sumW/float64(cnt))
 			rateBMs = math.Max(10.0, sumR/float64(cnt))
 		}
 		cl = newClusterCcState(nc, members, cwnd, rateBMs, nowMs, c.Cfg.L4SCapable, &c.Graph.RNG)
+		cl.Mode = initMode
+		cl.L4SFallback = initL4SFallback
+		cl.PragueAlpha = initPragueAlpha
+		cl.CubicEpochMs = nowMs
+		if cl.Mode == ClusterP4Cubic {
+			cl.LastP4EventMs = nowMs
+		}
+		if anyRunning {
+			cl.BbrMode = BbrProbeBWCruise
+			cl.BbrPhaseStartMs = nowMs
+			if sumBW > 0.02 {
+				cl.BbrBWMax.Update(0, sumBW)
+			}
+		}
 		c.Clusters[cid] = cl
 	} else if !intSlicesEqual(cl.MemberIDs, members) {
+		for _, m := range members {
+			if m == cid {
+				continue
+			}
+			if mcl, okM := c.Clusters[m]; okM {
+				if mcl.Mode == ClusterP4Cubic && cl.Mode != ClusterP4Cubic {
+					cl.Mode = ClusterP4Cubic
+					cl.CubicEpochMs = nowMs
+					cl.LastP4EventMs = nowMs
+				}
+				if mcl.L4SFallback {
+					cl.L4SFallback = true
+				}
+			}
+		}
+		oldCwnd := math.Max(1.0, cl.Cwnd)
 		cl.BbrBWMax.Reset()
 		cl.DelivEst.Reset()
-		if nc > cl.NC && cl.BbrMode != BbrStartup {
+		sumBW := 0.0
+		for _, m := range members {
+			if ps, okP := c.Graph.PathStats[m]; okP && ps.BWFromData && ps.BWMbps > 0.02 {
+				if ps.BWCurMbps > 0.02 {
+					sumBW += ps.BWCurMbps
+				} else {
+					sumBW += ps.BWMbps
+				}
+			}
+		}
+		if sumBW > 0.02 {
+			cl.BbrBWMax.Update(cl.BbrBWCycle, sumBW)
+		}
+		if nc > cl.NC {
 			sumEq := cl.Cwnd
 			eqCnt := 1
 			for _, m := range members {
@@ -883,7 +1076,7 @@ func (c *SapexV4Controller) syncClusterFor(members []int, nowMs float64, pktB ui
 				}
 			}
 			meanW := sumEq / float64(eqCnt)
-			cl.Cwnd = math.Max(math.Max(4.0, 2.0*float64(nc)), meanW)
+			cl.Cwnd = math.Max(math.Max(2.0, 2.0*float64(nc)), meanW)
 			if !math.IsInf(cl.BbrInflightHi, 0) {
 				cl.BbrInflightHi = math.Max(cl.Cwnd, math.Min(cl.BbrInflightHi, cl.Cwnd*1.25))
 			}
@@ -902,13 +1095,18 @@ func (c *SapexV4Controller) syncClusterFor(members []int, nowMs float64, pktB ui
 				}
 			}
 			if sumW > 0.0 {
-				cl.Cwnd = math.Max(4.0, math.Min(cl.Cwnd, sumW))
+				frac := clampFloat(sumW/oldCwnd, 0.25, 1.0)
+				cl.Cwnd = math.Max(2.0*float64(nc), math.Min(cl.Cwnd, sumW))
+				if !math.IsInf(cl.BbrInflightHi, 0) {
+					cl.BbrInflightHi = math.Max(cl.Cwnd, cl.BbrInflightHi*frac)
+				}
+				if !math.IsInf(cl.BbrInflightLo, 0) {
+					cl.BbrInflightLo = math.Max(cl.Cwnd, cl.BbrInflightLo*frac)
+				}
 			}
 			if sumR > 0.0 {
 				cl.RateBMs = math.Max(10.0, math.Min(cl.RateBMs, sumR))
 			}
-			cl.BbrInflightHi = math.Inf(1)
-			cl.BbrBWLo = math.Inf(1)
 		}
 		cl.NC = nc
 		cl.MemberIDs = append(cl.MemberIDs[:0], members...)
@@ -999,7 +1197,7 @@ func (c *SapexV4Controller) applyExactClusterCubicCut(cl *ClusterCcState, nowMs,
 	} else {
 		cl.CubicWMax = curW
 	}
-	minW := math.Max(4.0, 2.0*float64(cl.NC))
+	minW := math.Max(2.0, 2.0*float64(cl.NC))
 	cl.Cwnd = math.Max(minW, curW*0.70)
 	cl.CubicK = math.Cbrt(math.Max(0.0, cl.CubicWMax-cl.Cwnd) / 0.4)
 	cl.CubicWTcp = cl.Cwnd
@@ -1018,15 +1216,16 @@ func (c *SapexV4Controller) applyExactClusterCubicCut(cl *ClusterCcState, nowMs,
 
 func (c *SapexV4Controller) clusterOnAck(
 	pid int,
-	nowMs float64,
+	nowMs, rxMs float64,
 	pktB uint32,
 	ecnMarked bool,
 	rwndCap float64,
 	allSFs map[int]SubflowRuntime,
 	ackedPkts uint32,
-	profile TrafficProfile,
+	_ TrafficProfile,
 ) {
-	members := c.GetClusterMembers(pid, nowMs)
+	members := c.GetConfirmedClusterMembers(pid, nowMs)
+	cid := members[0]
 	cl := c.syncClusterFor(members, nowMs, pktB)
 
 	pitSelf := c.Graph.PathStats[pid]
@@ -1045,6 +1244,7 @@ func (c *SapexV4Controller) clusterOnAck(
 		if pitSelf != nil && (nowMs-pitSelf.ShiftDetectedMs) < 200.0 {
 			cl.Mode = ClusterP5BBRv3
 			cl.BbrInflightHi = math.Inf(1)
+			cl.BbrInflightLo = math.Inf(1)
 			cl.BbrBWLo = math.Inf(1)
 			cl.BbrMode = BbrProbeBWRefill
 			cl.BbrPhaseStartMs = nowMs
@@ -1053,7 +1253,7 @@ func (c *SapexV4Controller) clusterOnAck(
 
 	clInflight := 0.0
 	wMinRTTNum, wCurRTTNum, wDen := 0.0, 0.0, 0.0
-	clQStand := 0.0
+	clQStand, clQPeak := 0.0, 0.0
 	anyP3Ex := false
 	anyP3Probe := false
 	maxP3LR := 0.0
@@ -1071,6 +1271,9 @@ func (c *SapexV4Controller) clusterOnAck(
 			}
 			if ps.QStandMs > clQStand {
 				clQStand = ps.QStandMs
+			}
+			if ps.QRecentMaxMs > clQPeak {
+				clQPeak = ps.QRecentMaxMs
 			}
 		} else if sf, ok := allSFs[m]; ok {
 			rMin = math.Max(0.5, sf.MinRTTMs)
@@ -1103,21 +1306,22 @@ func (c *SapexV4Controller) clusterOnAck(
 	}
 	if anyP3Ex && !cl.P3ExActive {
 		cl.BbrInflightHi = math.Inf(1)
+		cl.BbrInflightLo = math.Inf(1)
 		cl.BbrBWLo = math.Inf(1)
 		exQThr := math.Max(2.0, 0.08*clMinRTT)
 		if cl.Mode == ClusterP4Cubic && clQStand < exQThr {
 			cl.Mode = ClusterP5BBRv3
 		}
-		if cl.Mode == ClusterP5BBRv3 && clQStand < exQThr {
+		if cl.Mode == ClusterP5BBRv3 && cl.BbrMode != BbrStartup && clQStand < exQThr {
 			cl.BbrMode = BbrProbeBWUp
 			cl.BbrPhaseStartMs = nowMs
 		}
 	}
 	cl.P3ExActive = anyP3Ex
-	clBWCurMbps := cl.DelivEst.OnAck(nowMs, pktB, clMinRTT, ackedPkts)
+	clBWCurMbps := cl.DelivEst.OnAckWithRx(nowMs, pktB, clMinRTT, ackedPkts, rxMs)
 	clBWMaxMbps := cl.BbrBWMax.MaxVal(0.0)
 	if clBWCurMbps > 0.01 {
-		clBWMaxMbps = cl.BbrBWMax.Update(cl.RoundID, clBWCurMbps)
+		clBWMaxMbps = cl.BbrBWMax.Update(cl.BbrBWCycle, clBWCurMbps)
 	}
 	seedMbps := 0.0
 	if clBWMaxMbps <= 0.02 {
@@ -1144,7 +1348,7 @@ func (c *SapexV4Controller) clusterOnAck(
 		bdpPkts = math.Max(4.0, (bwBMs*clMinRTT)/pb)
 	}
 	cwndMax := math.Min(200000.0, math.Max(32.0, 1.25*rwndCap))
-	minW := math.Max(4.0, 2.0*float64(cl.NC))
+	minW := math.Max(2.0, 2.0*float64(cl.NC))
 
 	if clQStand >= 0.20*clMinRTT {
 		if cl.NondrainQSinceMs < 0.0 {
@@ -1168,27 +1372,9 @@ func (c *SapexV4Controller) clusterOnAck(
 	}
 	newRound := (nowMs - cl.RoundStartMs) >= math.Max(4.0, clCurRTT)
 
-	// L4S RFC 9331 Sec 4.3 Classic-Queue Fallback & ECN handling
+	// RFC 3168 Classic ECN & RFC 9331 L4S Prague per-RTT response (ZERO ECN-ignoring latches!)
 	if ecnMarked && (nowMs-cl.LastECNCutMs) >= math.Max(5.0, clCurRTT) {
-		ecnF := 0.10
-		if pitSelf != nil {
-			ecnF = pitSelf.ECNEWMA
-		}
-		if c.Cfg.RK.EnableL4sFallback && cl.L4SCapable && !cl.L4SFallback &&
-			(cl.Mode == ClusterL4SPrague || (cl.BbrMode != BbrStartup && cl.BbrMode != BbrDrain)) {
-			deepClassic := clQStand >= math.Max(8.0, 0.25*clMinRTT)
-			sharedCEBloat := ecnF >= 0.50 && clQStand >= math.Max(5.0, 0.15*clMinRTT)
-			if deepClassic || sharedCEBloat {
-				cl.L4SClassicRounds++
-				if cl.L4SClassicRounds >= 3 {
-					cl.L4SFallback = true
-				}
-			} else if clQStand < 4.0 {
-				cl.L4SClassicRounds = 0
-			}
-		}
 		if cl.L4SCapable && !cl.L4SFallback {
-			cl.PragueAlpha = (1.0-0.0625)*cl.PragueAlpha + 0.0625*ecnF
 			betaECN := math.Max(0.50, 1.0-0.50*cl.PragueAlpha)
 			cl.Cwnd = math.Max(minW, cl.Cwnd*betaECN)
 			cl.BbrInflightHi = cl.Cwnd
@@ -1200,17 +1386,39 @@ func (c *SapexV4Controller) clusterOnAck(
 			cl.LastECNCutMs = nowMs
 			cl.LastL4SCeMs = nowMs
 			cl.LastP4EventMs = nowMs
-		} else if c.Cfg.RK.EnableClusterCubicP4 {
-			if cl.P4ConsecUnrespCuts >= 3 {
-				cl.Mode = ClusterP5BBRv3
-				cl.BbrInflightHi = math.Inf(1)
-				cl.BbrBWLo = math.Inf(1)
-				if cl.BbrMode == BbrStartup || cl.BbrMode == BbrDrain {
-					cl.BbrMode = BbrProbeBWCruise
-					cl.BbrPhaseStartMs = nowMs
-				}
+		} else if cl.Mode == ClusterP4Cubic && c.Cfg.RK.EnableClusterCubicP4 {
+			c.applyExactClusterCubicCut(cl, nowMs, clCurRTT, pktB, true)
+			cl.LastECNCutMs = nowMs
+		} else {
+			// RFC 3168 §5: treat Classic CE equivalently to congestion signal in native IETF BBRv3 (P5)
+			if cl.BbrMode == BbrStartup {
+				hiSample := math.Max(clInflight, bdpPkts)
+				cl.BbrInflightHi = math.Max(minW, math.Min(cl.BbrInflightHi, hiSample*0.85))
+				cl.Cwnd = math.Max(minW, 0.70*cl.Cwnd)
+				cl.BbrMode = BbrDrain
+				cl.BbrPhaseStartMs = nowMs
 			} else {
-				c.applyExactClusterCubicCut(cl, nowMs, clCurRTT, pktB, true)
+				bwLoBase := estMbps
+				if !math.IsInf(cl.BbrBWLo, 0) {
+					bwLoBase = cl.BbrBWLo
+				}
+				cl.BbrBWLo = math.Max(0.02, math.Max(clBWCurMbps, 0.70*bwLoBase))
+				if cl.BbrMode == BbrProbeBWUp {
+					hiSample := math.Max(clInflight, bdpPkts)
+					cl.BbrInflightHi = math.Max(minW, math.Min(cl.BbrInflightHi, hiSample*0.85))
+					cl.BbrMode = BbrProbeBWDown
+					cl.BbrPhaseStartMs = nowMs
+				} else {
+					ifLoBase := math.Max(clInflight, cl.Cwnd)
+					if !math.IsInf(cl.BbrInflightLo, 0) {
+						ifLoBase = cl.BbrInflightLo
+					}
+					cl.BbrInflightLo = math.Max(minW, math.Max(cl.RoundAcked, 0.70*ifLoBase))
+				}
+				if c.Cfg.RK.EnableClusterCubicP4 && !c.isClusterHandoverSuspect(members, clMinRTT) &&
+					clQStand >= c.Cfg.RK.P4DeepQRatio*clMinRTT {
+					c.applyExactClusterCubicCut(cl, nowMs, clCurRTT, pktB, true)
+				}
 			}
 			cl.LastECNCutMs = nowMs
 		}
@@ -1222,22 +1430,45 @@ func (c *SapexV4Controller) clusterOnAck(
 		if anyP3Ex {
 			lossTh = math.Min(0.10, 2.5*maxP3LR+0.02)
 		}
-		anyECNObs := (cl.RoundECN > 0.0) || (pitSelf != nil && pitSelf.HasECNObs)
-		classicECNMode := !cl.L4SCapable || cl.L4SFallback
-		if anyECNObs && (cl.Mode == ClusterP4Cubic || (cl.Mode == ClusterP5BBRv3 && classicECNMode)) {
-			if clQStand >= 0.50*clMinRTT && (cl.RoundECN > 0.0 || cl.RoundLost > 0.0) {
-				cl.P4ConsecUnrespCuts++
-				if cl.P4ConsecUnrespCuts >= 3 && cl.Mode == ClusterP4Cubic {
-					cl.Mode = ClusterP5BBRv3
-					cl.BbrInflightHi = math.Inf(1)
-					cl.BbrBWLo = math.Inf(1)
-					cl.BbrMode = BbrProbeBWCruise
-					cl.BbrPhaseStartMs = nowMs
+		roundEcnF := cl.RoundECN / math.Max(1.0, cl.RoundAcked)
+
+		// RFC 9331 §4.1 & §4.3: per-RTT Prague alpha update + post-warmup Classic-Queue fallback
+		if cl.L4SCapable && !cl.L4SFallback {
+			if cl.Mode == ClusterL4SPrague || cl.RoundECN > 0.0 {
+				cl.PragueAlpha = (1.0-0.0625)*cl.PragueAlpha + 0.0625*roundEcnF
+			}
+			if c.Cfg.RK.EnableL4sFallback && cl.RoundID >= 4 &&
+				cl.BbrMode != BbrStartup && cl.BbrMode != BbrDrain {
+				deepClassic := cl.RoundECN > 0.0 && clQStand >= math.Max(5.0, 0.15*clMinRTT)
+				singleQCeSat := cl.RoundAcked >= 2.0 && roundEcnF >= 0.75 && clQStand >= 1.5
+				if deepClassic || singleQCeSat {
+					cl.L4SClassicRounds++
+					if cl.L4SClassicRounds >= 3 {
+						cl.L4SFallback = true
+						if cl.Mode == ClusterL4SPrague {
+							if c.Cfg.RK.EnableClusterCubicP4 && clQStand >= c.Cfg.RK.P4DeepQRatio*clMinRTT {
+								cl.Mode = ClusterP4Cubic
+								cl.CubicWMax = math.Max(cl.Cwnd, bdpPkts)
+								cl.CubicK = 0.0
+								cl.CubicWTcp = cl.Cwnd
+								cl.CubicEpochMs = nowMs
+								cl.LastP4EventMs = nowMs
+							} else {
+								cl.Mode = ClusterP5BBRv3
+								cl.BbrMode = BbrProbeBWCruise
+								cl.BbrPhaseStartMs = nowMs
+								cl.BbrInflightHi = math.Inf(1)
+								cl.BbrInflightLo = math.Inf(1)
+								cl.BbrBWLo = math.Inf(1)
+							}
+						}
+					}
+				} else if clQStand < 1.5 {
+					cl.L4SClassicRounds = 0
 				}
-			} else if clQStand < 0.35*clMinRTT {
-				cl.P4ConsecUnrespCuts = 0
 			}
 		}
+
 		if totR >= 8.0 && !anyP3Probe {
 			lr := cl.RoundLost / totR
 			startupLoss := cl.Mode == ClusterP5BBRv3 && cl.BbrMode == BbrStartup && cl.RoundLost >= 6.0 && lr > lossTh
@@ -1245,7 +1476,7 @@ func (c *SapexV4Controller) clusterOnAck(
 			if startupLoss || steadyLoss {
 				if cl.BbrMode == BbrStartup {
 					hiSample := math.Max(clInflight, bdpPkts)
-					cl.BbrInflightHi = math.Max(minW, hiSample*0.85)
+					cl.BbrInflightHi = math.Max(minW, math.Min(cl.BbrInflightHi, hiSample*0.85))
 					cl.Cwnd = math.Max(minW, 0.70*cl.Cwnd)
 					cl.BbrMode = BbrDrain
 					cl.BbrPhaseStartMs = nowMs
@@ -1255,9 +1486,16 @@ func (c *SapexV4Controller) clusterOnAck(
 						bwLoBase = cl.BbrBWLo
 					}
 					cl.BbrBWLo = math.Max(0.02, math.Max(clBWCurMbps, 0.70*bwLoBase))
-					hiSample := math.Max(clInflight, bdpPkts)
-					hiFloor := math.Max(minW, 0.85*bdpPkts)
-					cl.BbrInflightHi = math.Max(hiFloor, math.Min(cl.BbrInflightHi, hiSample*0.85))
+					if cl.BbrMode == BbrProbeBWUp {
+						hiSample := math.Max(clInflight, bdpPkts)
+						cl.BbrInflightHi = math.Max(minW, math.Min(cl.BbrInflightHi, hiSample*0.85))
+					} else {
+						ifLoBase := math.Max(clInflight, cl.Cwnd)
+						if !math.IsInf(cl.BbrInflightLo, 0) {
+							ifLoBase = cl.BbrInflightLo
+						}
+						cl.BbrInflightLo = math.Max(minW, math.Max(cl.RoundAcked, 0.70*ifLoBase))
+					}
 					inPBW := cl.BbrMode == BbrProbeBWUp ||
 						cl.BbrMode == BbrProbeBWRefill ||
 						(cl.BbrMode == BbrProbeBWCruise && (nowMs-cl.BbrPhaseStartMs) >= 2.0*clCurRTT)
@@ -1267,13 +1505,18 @@ func (c *SapexV4Controller) clusterOnAck(
 					}
 					if c.Cfg.RK.EnableClusterCubicP4 && inPBW &&
 						!c.isClusterHandoverSuspect(members, clMinRTT) {
-						qSustained := cl.NondrainQSinceMs > 0.0 &&
-							(nowMs-cl.NondrainQSinceMs) >= math.Max(100.0, 2.0*clCurRTT)
-						deepQ := qSustained && clQStand >= c.Cfg.RK.P4DeepQRatio*clMinRTT
+						qEval := math.Max(clQStand, clQPeak)
+						qNonemptyMin := math.Max(2.0, 4.0*PktSerMs(estMbps, pktB))
+						shallowFifo := qEval >= qNonemptyMin && qEval < c.Cfg.RK.P4DeepQRatio*clMinRTT
+						extremeBloat := qEval >= 3.50*clMinRTT
+						deepSustained := cl.NondrainQSinceMs > 0.0 &&
+							clQStand >= c.Cfg.RK.P4DeepQRatio*0.85*clMinRTT &&
+							(nowMs-cl.NondrainQSinceMs) >= math.Max(150.0, 15.0*clMinRTT)
 						nondrainQ := cl.NondrainQSinceMs > 0.0 &&
-							(nowMs-cl.NondrainQSinceMs) >= math.Max(4000.0, 40.0*clMinRTT) &&
+							clQStand >= c.Cfg.RK.P4DeepQRatio*0.60*clMinRTT &&
+							(nowMs-cl.NondrainQSinceMs) >= math.Max(3000.0, 30.0*clMinRTT) &&
 							cl.NondrainLossCnt >= 1
-						if deepQ || nondrainQ {
+						if shallowFifo || extremeBloat || deepSustained || nondrainQ {
 							c.applyExactClusterCubicCut(cl, nowMs, clCurRTT, pktB, true)
 						}
 						if cl.NondrainQSinceMs > 0.0 {
@@ -1320,13 +1563,16 @@ func (c *SapexV4Controller) clusterOnAck(
 	// Execute active Cluster CC mode
 	switch cl.Mode {
 	case ClusterP4Cubic:
+		fC := c.ComputeUnknownCouplingFactor(cid, members, cl, clCurRTT, nowMs)
 		if clInflight+4.0 >= 0.70*cl.Cwnd || cl.Cwnd <= math.Min(20.0, 0.5*bdpPkts) {
 			tS := math.Max(0.0, (nowMs-cl.CubicEpochMs)*0.001)
 			rttS := math.Max(0.001, clCurRTT*0.001)
-			dt := tS + rttS - cl.CubicK
-			wCub := 0.4*(dt*dt*dt) + cl.CubicWMax
+			cEff := 0.4 * fC * fC
+			kEff := cl.CubicK / math.Cbrt(math.Max(1e-8, fC*fC))
+			dt := tS + rttS - kEff
+			wCub := cEff*(dt*dt*dt) + cl.CubicWMax
 			const kAlphaReno = 3.0 * (1.0 - 0.70) / (1.0 + 0.70)
-			cl.CubicWTcp += float64(ap) * kAlphaReno / math.Max(1.0, cl.Cwnd)
+			cl.CubicWTcp += float64(ap) * (kAlphaReno * fC) / math.Max(1.0, cl.Cwnd)
 			target := math.Max(wCub, cl.CubicWTcp)
 			if target > cl.Cwnd {
 				inc := float64(ap) * (target - cl.Cwnd) / math.Max(1.0, cl.Cwnd)
@@ -1339,11 +1585,14 @@ func (c *SapexV4Controller) clusterOnAck(
 		quietNeedMs := math.Max(10000.0, math.Max(80.0*clMinRTT, 2000.0*cl.CubicK))
 		if (nowMs-cl.LastP4EventMs) >= quietNeedMs && clQStand < 0.25*clMinRTT && cl.Cwnd >= cl.CubicWMax {
 			handoffMbps := (cl.Cwnd * float64(pktB) * 8.0) / (math.Max(0.5, clCurRTT) * 1000.0)
-			cl.BbrBWMax.Update(cl.RoundID, math.Max(0.05, handoffMbps))
+			cl.BbrBWMax.Reset()
+			cl.BbrBWCycle++
+			cl.BbrBWMax.Update(cl.BbrBWCycle, math.Max(0.05, handoffMbps))
 			cl.Mode = ClusterP5BBRv3
 			cl.BbrMode = BbrProbeBWCruise
 			cl.BbrPhaseStartMs = nowMs
 			cl.BbrInflightHi = math.Inf(1)
+			cl.BbrInflightLo = math.Inf(1)
 			cl.BbrBWLo = math.Inf(1)
 		}
 	case ClusterL4SPrague:
@@ -1356,6 +1605,7 @@ func (c *SapexV4Controller) clusterOnAck(
 			cl.BbrMode = BbrProbeBWCruise
 			cl.BbrPhaseStartMs = nowMs
 			cl.BbrInflightHi = math.Inf(1)
+			cl.BbrInflightLo = math.Inf(1)
 			cl.BbrBWLo = math.Inf(1)
 		}
 	default:
@@ -1369,6 +1619,8 @@ func (c *SapexV4Controller) clusterOnAck(
 		case BbrDrain:
 			pg, cg = 0.75, 2.0
 			if clInflight <= bdpPkts || (nowMs-cl.BbrPhaseStartMs) >= 2.0*clCurRTT {
+				cl.BbrBWLo = math.Inf(1)
+				cl.BbrInflightLo = math.Inf(1)
 				cl.BbrMode = BbrProbeBWCruise
 				cl.BbrPhaseStartMs = nowMs
 			}
@@ -1377,6 +1629,7 @@ func (c *SapexV4Controller) clusterOnAck(
 			cl.RateBMs = math.Max((2.0*float64(pktB))/clCurRTT, bwBMs)
 			if (nowMs - cl.BbrPhaseStartMs) >= math.Max(200.0, clCurRTT) {
 				cl.BbrMode = BbrProbeBWCruise
+				cl.BbrBWCycle++
 				cl.BbrPhaseStartMs = nowMs
 				cl.BbrNextProbeRTT = nowMs + c.Graph.RNG.Uniform(8000.0, 12000.0)
 			}
@@ -1394,19 +1647,14 @@ func (c *SapexV4Controller) clusterOnAck(
 			case BbrProbeBWDown:
 				pg = 0.75
 				if (clInflight <= bdpPkts && clQStand <= 1.0) || el >= 1.5*clCurRTT {
+					cl.BbrBWLo = math.Inf(1)
+					cl.BbrInflightLo = math.Inf(1)
 					cl.BbrMode = BbrProbeBWCruise
 					cl.BbrPhaseStartMs = nowMs
 				}
 			case BbrProbeBWCruise:
 				pg = 0.99
-				p3DrnThr := math.Max(1.0, 4.0*PktSerMs(estMbps, pktB))
-				if anyP3Ex && clQStand > p3DrnThr {
-					if clBWCurMbps > 0.05 {
-						cl.BbrBWMax.DecayToward(clBWCurMbps, 0.25)
-					}
-					cl.BbrMode = BbrProbeBWDown
-					cl.BbrPhaseStartMs = nowMs
-				} else if el >= math.Max(1800.0, 14.0*clCurRTT) {
+				if el >= math.Max(1800.0, 14.0*clCurRTT) {
 					cl.BbrMode = BbrProbeBWRefill
 					cl.BbrPhaseStartMs = nowMs
 				}
@@ -1414,8 +1662,10 @@ func (c *SapexV4Controller) clusterOnAck(
 				pg = 1.0
 				if el >= clCurRTT {
 					cl.BbrInflightHi = math.Inf(1)
+					cl.BbrInflightLo = math.Inf(1)
 					cl.BbrBWLo = math.Inf(1)
 					cl.BbrMode = BbrProbeBWUp
+					cl.BbrBWCycle++
 					cl.BbrPhaseStartMs = nowMs
 				}
 			default:
@@ -1426,10 +1676,7 @@ func (c *SapexV4Controller) clusterOnAck(
 					upCap = math.Max(600.0, 15.0*clCurRTT)
 					qBuilt = clQStand >= math.Max(2.0, 0.06*clMinRTT)
 				}
-				ifSat := clInflight >= 1.40*bdpPkts
-				if anyP3Ex {
-					ifSat = clInflight >= 1.80*bdpPkts
-				}
+				ifSat := !anyP3Ex && clInflight >= 1.40*bdpPkts
 				if (el >= clCurRTT && (qBuilt || ifSat)) || (el >= upCap) {
 					cl.BbrMode = BbrProbeBWDown
 					cl.BbrPhaseStartMs = nowMs
@@ -1443,31 +1690,30 @@ func (c *SapexV4Controller) clusterOnAck(
 			cl.RateBMs = math.Max((2.0*float64(pktB))/clCurRTT, pg*(cl.Cwnd*float64(pktB))/clCurRTT)
 		} else {
 			targetCw := math.Min(cwndMax, math.Max(minW, cg*bdpPkts))
-			if cl.BbrMode != BbrProbeBWUp && cl.BbrMode != BbrProbeBWRefill && !math.IsInf(cl.BbrInflightHi, 0) {
-				targetCw = math.Min(targetCw, cl.BbrInflightHi)
+			if cl.BbrMode != BbrProbeBWUp && cl.BbrMode != BbrProbeBWRefill {
+				if !math.IsInf(cl.BbrInflightHi, 0) {
+					targetCw = math.Min(targetCw, cl.BbrInflightHi)
+				}
+				if !math.IsInf(cl.BbrInflightLo, 0) {
+					targetCw = math.Min(targetCw, cl.BbrInflightLo)
+				}
 			}
 			cl.Cwnd = math.Max(minW, targetCw)
 			cl.RateBMs = math.Max((2.0*float64(pktB))/clCurRTT, pg*bwBMs)
 		}
 	}
 
-	if profile.MediaSmoothAlpha > 0.0 && clQStand > profile.YieldTargetMs && (nowMs-ceSelf.LastMediaRedMs) >= clCurRTT {
-		cl.Cwnd = math.Max(minW, cl.Cwnd*(1.0-profile.MediaSmoothAlpha))
-		cl.RateBMs = math.Max((2.0*float64(pktB))/clCurRTT, cl.RateBMs*(1.0-profile.MediaSmoothAlpha))
-		if cl.Mode == ClusterP5BBRv3 {
-			cl.BbrInflightHi = math.Max(minW, math.Min(cl.BbrInflightHi, cl.Cwnd))
-		}
-		ceSelf.LastMediaRedMs = nowMs
-	}
 	c.distributeClusterToSubflows(cl, members, pktB, allSFs)
 }
 
 func (c *SapexV4Controller) clusterOnLoss(pid int, nowMs float64, pktB uint32) {
-	members := c.GetClusterMembers(pid, nowMs)
+	members := c.GetConfirmedClusterMembers(pid, nowMs)
 	cl := c.syncClusterFor(members, nowMs, pktB)
 	cl.RoundLost += 1.0
 
-	wMinRTTNum, wCurRTTNum, wDen, clQStand := 0.0, 0.0, 0.0, 0.0
+	wMinRTTNum, wCurRTTNum, wDen, clQStand, clQPeak := 0.0, 0.0, 0.0, 0.0, 0.0
+	estMbps := 0.0
+	anyP3Ex := false
 	for _, m := range members {
 		if ps, ok := c.Graph.PathStats[m]; ok {
 			mr := ps.SRTTMs
@@ -1487,6 +1733,15 @@ func (c *SapexV4Controller) clusterOnLoss(pid int, nowMs float64, pktB uint32) {
 			if ps.QStandMs > clQStand {
 				clQStand = ps.QStandMs
 			}
+			if ps.QRecentMaxMs > clQPeak {
+				clQPeak = ps.QRecentMaxMs
+			}
+			if ps.BWMeasured {
+				estMbps += ps.BWMbps
+			}
+		}
+		if ceM, ok := c.CCState[m]; ok && ceM.P3Guard.Exonerated {
+			anyP3Ex = true
 		}
 	}
 	clMinRTT := 40.0
@@ -1497,6 +1752,7 @@ func (c *SapexV4Controller) clusterOnLoss(pid int, nowMs float64, pktB uint32) {
 	if wDen > 0.0 {
 		clCurRTT = math.Max(clMinRTT, wCurRTTNum/wDen)
 	}
+	estMbps = math.Max(1.0, math.Max(estMbps, cl.BbrBWMax.MaxVal(0.0)))
 
 	switch cl.Mode {
 	case ClusterP4Cubic:
@@ -1506,15 +1762,33 @@ func (c *SapexV4Controller) clusterOnLoss(pid int, nowMs float64, pktB uint32) {
 		inPBW := cl.BbrMode == BbrProbeBWUp ||
 			cl.BbrMode == BbrProbeBWRefill ||
 			(cl.BbrMode == BbrProbeBWCruise && (nowMs-cl.BbrPhaseStartMs) >= 2.0*clCurRTT)
-		qSustained := cl.NondrainQSinceMs > 0.0 &&
-			(nowMs-cl.NondrainQSinceMs) >= math.Max(100.0, 2.0*clCurRTT)
-		if c.Cfg.RK.EnableClusterCubicP4 && !c.isClusterHandoverSuspect(members, clMinRTT) &&
-			inPBW && qSustained && clQStand >= c.Cfg.RK.P4DeepQRatio*clMinRTT {
-			c.applyExactClusterCubicCut(cl, nowMs, clCurRTT, pktB, true)
+		if c.Cfg.RK.EnableClusterCubicP4 && !anyP3Ex && !c.isClusterHandoverSuspect(members, clMinRTT) && inPBW {
+			qEval := math.Max(clQStand, clQPeak)
+			qNonemptyMin := math.Max(2.0, 4.0*PktSerMs(estMbps, pktB))
+			shallowFifo := qEval >= qNonemptyMin && qEval < c.Cfg.RK.P4DeepQRatio*clMinRTT
+			extremeBloat := qEval >= 3.50*clMinRTT
+			deepSustained := cl.NondrainQSinceMs > 0.0 &&
+				clQStand >= c.Cfg.RK.P4DeepQRatio*0.85*clMinRTT &&
+				(nowMs-cl.NondrainQSinceMs) >= math.Max(150.0, 15.0*clMinRTT)
+			shallowConfirmed := false
+			if shallowFifo {
+				win := math.Max(4000.0, 20.0*clMinRTT)
+				if cl.LastP4ShallowLosMs > 0.0 &&
+					(nowMs-cl.LastP4ShallowLosMs) >= math.Max(5.0, clCurRTT) &&
+					(nowMs-cl.LastP4ShallowLosMs) <= win {
+					shallowConfirmed = true
+				}
+				if (nowMs - cl.LastP4ShallowLosMs) >= math.Max(5.0, clCurRTT) {
+					cl.LastP4ShallowLosMs = nowMs
+				}
+			}
+			if shallowConfirmed || extremeBloat || deepSustained {
+				c.applyExactClusterCubicCut(cl, nowMs, clCurRTT, pktB, true)
+			}
 		}
 	case ClusterL4SPrague:
 		if (nowMs - cl.LastLossCutMs) >= clCurRTT {
-			minW := math.Max(4.0, 2.0*float64(cl.NC))
+			minW := math.Max(2.0, 2.0*float64(cl.NC))
 			cl.Cwnd = math.Max(minW, 0.70*cl.Cwnd)
 			cl.LastLossCutMs = nowMs
 		}
@@ -1832,6 +2106,9 @@ func (c *SapexV4Controller) selectOracleWorkingSet(nowMs float64, kEff int) []in
 	var sel []int
 	used := make(map[ScionEdge]struct{})
 	for pass := 0; pass < 2 && len(sel) < kEff; pass++ {
+		if pass == 1 && len(sel) > 0 {
+			break
+		}
 		for _, pid := range avail {
 			if len(sel) >= kEff {
 				break
@@ -2105,7 +2382,10 @@ func (c *SapexV4Controller) curateWorkingSet(healthy []int, draining map[int]str
 			if c.Cfg.CurationAlgo != CurationGreedyDisjoint {
 				sblPen = 1.0 / (1.0 + 3.0*c.Graph.SblFraction(c.PathCatalog[p], nowMs))
 			}
-			tier := bwTier(effRankBW(p)*sblPen, maxCandBW)
+			tier := 0
+			if useBWTier {
+				tier = bwTier(effRankBW(p)*sblPen, maxCandBW)
+			}
 			rtt := effRankRTT(p)
 			hops := len(c.PathCatalog[p].DirEdges)
 			better := false
@@ -2131,9 +2411,6 @@ func (c *SapexV4Controller) curateWorkingSet(healthy []int, draining map[int]str
 			}
 		}
 		if bestP < 0 {
-			break
-		}
-		if c.Cfg.CurationAlgo != CurationGreedyDisjoint && hasDiff && len(sel) >= 2 && bestTier >= 2 {
 			break
 		}
 		sel = append(sel, bestP)
@@ -2379,10 +2656,10 @@ func (c *SapexV4Controller) maybeProbe(
 	usePair := c.Cfg.AllowPeerCoop &&
 		(profile.Name == "bulk" || profile.Name == "scavenger" || profile.Name == "constant_rate") &&
 		len(healthy) > 2
-	const pairSz uint32 = 512
+	const pairSz uint32 = 1024
 	bytesEach := uint64(64)
 	if usePair {
-		bytesEach = 2 * uint64(pairSz)
+		bytesEach = 4 * uint64(pairSz)
 	}
 	coldCap := edgeCap
 	if coldCap < 48 {
@@ -2519,40 +2796,55 @@ func (c *SapexV4Controller) maybeProbe(
 
 // --- Plane D: W_rx Admission Gate & Slew-Limited Waterfill ---
 
-func (c *SapexV4Controller) passesRwndGate(pb, anc int, isCBR bool, rwndPkts, pktB uint32, sfs map[int]SubflowRuntime) bool {
-	if !c.Cfg.RK.EnableWrxGate || c.Cfg.SchedAlgo != SchedSapexWrx || isCBR || rwndPkts == 0 {
+func (c *SapexV4Controller) passesRwndGate(pb int, admitted []int, isCBR bool, rwndPkts, pktB uint32, sfs map[int]SubflowRuntime) bool {
+	if !c.Cfg.RK.EnableWrxGate || c.Cfg.SchedAlgo != SchedSapexWrx || isCBR || rwndPkts == 0 || len(admitted) == 0 {
 		return true
 	}
 	psB, okB := c.Graph.PathStats[pb]
 	if !okB || !psB.Verified {
 		return false
 	}
-	psA, okA := c.Graph.PathStats[anc]
-	tauA := 2.0 * c.PriorD0(c.PathCatalog[anc])
-	if okA && psA.MinRTTWin.HasVal() {
-		tauA = psA.MinRTTWin.Value(tauA)
-	}
-	tauB := 2.0 * c.PriorD0(c.PathCatalog[pb])
+	tauBMin := 2.0 * c.PriorD0(c.PathCatalog[pb])
 	if psB.MinRTTWin.HasVal() {
-		tauB = psB.MinRTTWin.Value(tauB)
+		tauBMin = psB.MinRTTWin.Value(tauBMin)
 	}
-	bwA := 0.0
-	if okA && psA.BWMeasured {
-		bwA = psA.BWMbps
-	}
-	if sfA, ok := sfs[anc]; ok && sfA.TotalAcked >= 8 {
-		bwA = math.Max(bwA, sfA.DeliveryRateBMs*8.0/1000.0)
-	}
+	tauB := math.Max(tauBMin, psB.SRTTMs)
 	pbF := float64(pktB)
 	if pbF < 1.0 {
 		pbF = 1.0
 	}
-	rA := 10.0 / math.Max(2.0, tauA)
-	if bwA > 0.01 {
-		rA = (bwA * 125.0) / pbF
+	minTauAdm := 1e18
+	sumFastRate := 0.0
+	for _, a := range admitted {
+		psA, okA := c.Graph.PathStats[a]
+		tauAMin := 2.0 * c.PriorD0(c.PathCatalog[a])
+		if okA && psA.MinRTTWin.HasVal() {
+			tauAMin = psA.MinRTTWin.Value(tauAMin)
+		}
+		tauA := tauAMin
+		if okA && psA.SRTTMs > tauA {
+			tauA = psA.SRTTMs
+		}
+		if tauA < minTauAdm {
+			minTauAdm = tauA
+		}
+		if tauA < tauB {
+			bwA := 0.0
+			if okA && psA.BWMeasured {
+				bwA = psA.BWMbps
+			}
+			if sfA, ok := sfs[a]; ok && sfA.TotalAcked >= 8 {
+				bwA = math.Max(bwA, sfA.DeliveryRateBMs*8.0/1000.0)
+			}
+			rA := 10.0 / math.Max(2.0, tauA)
+			if bwA > 0.01 {
+				rA = (bwA * 125.0) / pbF
+			}
+			sumFastRate += rA
+		}
 	}
-	if tauB > 1.15*tauA {
-		return (rA * tauB) <= c.Cfg.RK.WrxSafety*float64(rwndPkts)
+	if tauB > 1.15*minTauAdm {
+		return (sumFastRate * tauB) <= c.Cfg.RK.WrxSafety*float64(rwndPkts)
 	}
 	return true
 }
@@ -2571,7 +2863,7 @@ func (c *SapexV4Controller) admitWorkingSet(nowMs float64, isCBR bool, rwndPkts,
 				if c.AreCoupled(anc, pid, nowMs) {
 					continue
 				}
-				if c.passesRwndGate(pid, anc, isCBR, rwndPkts, pktBytes, sfs) {
+				if c.passesRwndGate(pid, admitted, isCBR, rwndPkts, pktBytes, sfs) {
 					admitted = append(admitted, pid)
 					break
 				}
@@ -2581,7 +2873,7 @@ func (c *SapexV4Controller) admitWorkingSet(nowMs float64, isCBR bool, rwndPkts,
 	}
 	for i := 1; i < len(c.WorkingSet); i++ {
 		pid := c.WorkingSet[i]
-		if c.passesRwndGate(pid, anc, isCBR, rwndPkts, pktBytes, sfs) {
+		if c.passesRwndGate(pid, admitted, isCBR, rwndPkts, pktBytes, sfs) {
 			admitted = append(admitted, pid)
 		}
 	}
@@ -2833,7 +3125,7 @@ func (c *SapexV4Controller) computeSelfPower(ep *LockInEpoch, pid int, cs chipSe
 		}
 	}
 	eLvl := ComputeV4EValue(cs.lvl, cs.mask, c.H16, myRow, mySign, pool, nuis, 0.08)
-	eSlp := ComputeV4EValue(cs.slp, cs.mask, c.H16, myRow, mySign, pool, nuis, 0.08)
+	eSlp, rmsSlp := ComputeV4EValueShiftedWithRMS(cs.slp, cs.mask, c.H16, myRow, mySign, pool, nuis, 0.08, -1, 0)
 	eSelf := 0.15*eLvl + 0.85*eSlp
 	sp := c.Graph.getSelfPower(pid)
 	sp.MpSelf.Update(eSelf)
@@ -2841,108 +3133,32 @@ func (c *SapexV4Controller) computeSelfPower(ep *LockInEpoch, pid int, cs chipSe
 	if len(sp.RecentLogE) > 24 {
 		sp.RecentLogE = sp.RecentLogE[1:]
 	}
+	sp.RecentRMS = append(sp.RecentRMS, rmsSlp)
+	if len(sp.RecentRMS) > 12 {
+		sp.RecentRMS = sp.RecentRMS[1:]
+	}
 }
 
-func (c *SapexV4Controller) evaluatePassiveSbd(cong []int, nowMs float64) bool {
-	if !c.Cfg.RK.EnablePassiveSbd || len(cong) < 2 {
-		return false
-	}
-	np := len(cong)
-	nPairs := float64((np * (np - 1)) / 2)
-	pasThresh := math.Max(1.0, nPairs) / math.Max(1e-4, c.Cfg.RK.SbdAlpha)
-	reCurate := false
-
-	for i := 0; i < len(cong); i++ {
-		for j := i + 1; j < len(cong); j++ {
-			pi, pj := cong[i], cong[j]
-			pk := MakePathPairKey(pi, pj)
-			trk := c.Graph.getPairSBD(pk)
-			if (nowMs - trk.LastPasEvalMs) < 2560.0 {
-				continue
-			}
-			trk.LastPasEvalMs = nowMs
-
-			ti := c.extractPassiveRing(pi, nowMs, 600)
-			tj := c.extractPassiveRing(pj, nowMs, 600)
-			if len(ti.owd) < 120 || len(tj.owd) < 120 || ti.obsFrac < 0.35 || tj.obsFrac < 0.35 {
-				continue
-			}
-
-			si, sj := ti.owd, tj.owd
-			if trk.UseECNNextPas {
-				si, sj = ti.ecn, tj.ecn
-			}
-			pev := PasSubgroupEValues(&c.Graph.RNG, si, sj, trk.MpPas.Lags(), true)
-			if pev.Valid {
-				c.Graph.PassiveEvals++
-				wPas := trk.MpPas.Update(pev.EVals)
-				activeOwns := false
-				if c.Cfg.RK.EnableActiveSbd {
-					if trk.State == SbdExoneratedDisjoint && nowMs < trk.StateExpiryMs {
-						activeOwns = true
-					} else if c.Graph.LockInEpochsRun < 2 {
-						activeOwns = true
-					} else {
-						wi, wj := 0.0, 0.0
-						if spi, ok := c.Graph.SelfPower[pi]; ok {
-							wi = spi.MpSelf.Wealth()
-						}
-						if spj, ok := c.Graph.SelfPower[pj]; ok {
-							wj = spj.MpSelf.Wealth()
-						}
-						dRTT := math.Abs(c.pathEstRTT(pi) - c.pathEstRTT(pj))
-						if wi >= 80.0 && wj >= 80.0 && dRTT <= 1.5*c.Graph.LastLockInChipMs {
-							activeOwns = true
-						}
-					}
-				}
-				if wPas >= pasThresh && !activeOwns {
-					if trk.State != SbdShared {
-						c.Graph.PassiveConfirmedPairs++
-						if c.Graph.FirstSBDConfirmMs < 0.0 {
-							c.Graph.FirstSBDConfirmMs = nowMs
-						}
-					}
-					trk.State = SbdShared
-					trk.StateExpiryMs = nowMs + 24000.0
-					if c.applySharedLocalization(pi, pj, nowMs) {
-						reCurate = true
-					}
-				}
-			}
-
-			if c.Cfg.AllowECN {
-				aci := ComputeObsAcf1(ti.ecn, ti.obsCov)
-				acj := ComputeObsAcf1(tj.ecn, tj.obsCov)
-				mi, mj := 0.0, 0.0
-				for _, x := range ti.ecn {
-					mi += x
-				}
-				for _, x := range tj.ecn {
-					mj += x
-				}
-				mi /= float64(len(ti.ecn))
-				mj /= float64(len(tj.ecn))
-				trk.UseECNNextPas = mi >= 0.01 && mj >= 0.01 && aci >= 0.25 && acj >= 0.25
-			} else {
-				trk.UseECNNextPas = false
-			}
+func hasDirEdge(edges []ScionEdge, target ScionEdge) bool {
+	for _, e := range edges {
+		if e == target {
+			return true
 		}
 	}
-	return reCurate
+	return false
 }
 
 func (c *SapexV4Controller) applySharedLocalization(pi, pj int, nowMs float64) bool {
 	pI := c.PathCatalog[pi]
 	pJ := c.PathCatalog[pj]
-	var sharedU []ScionEdge
-	for _, ue := range pI.UndirEdges {
-		if _, br := c.EBridge[ue]; !br && pJ.HasUndirEdge(ue) {
-			sharedU = append(sharedU, ue)
+	var sharedD []ScionEdge
+	for _, de := range pI.DirEdges {
+		if _, br := c.EBridge[UndirectedEdge(de)]; !br && hasDirEdge(pJ.DirEdges, de) {
+			sharedD = append(sharedD, de)
 		}
 	}
-	if len(sharedU) > 0 {
-		c.Graph.UpdateEdgeSuspicion(sharedU, nowMs)
+	if len(sharedD) > 0 {
+		c.Graph.UpdateEdgeSuspicion(sharedD, nowMs)
 		c.Graph.SBDSBLAvoidances++
 		return true
 	}
@@ -2952,9 +3168,9 @@ func (c *SapexV4Controller) applySharedLocalization(pi, pj int, nowMs float64) b
 func (c *SapexV4Controller) applyDisjointExoneration(pi, pj int, nowMs float64) {
 	pI := c.PathCatalog[pi]
 	pJ := c.PathCatalog[pj]
-	for _, ue := range pI.UndirEdges {
-		if _, br := c.EBridge[ue]; !br && pJ.HasUndirEdge(ue) {
-			c.Graph.ExonerateEdge(ue, nowMs, 0.30)
+	for _, de := range pI.DirEdges {
+		if _, br := c.EBridge[UndirectedEdge(de)]; !br && hasDirEdge(pJ.DirEdges, de) {
+			c.Graph.ExonerateEdge(de, nowMs, 0.30)
 		}
 	}
 }
@@ -2984,9 +3200,9 @@ func (c *SapexV4Controller) stepHybridSbd(active []int, nowMs float64) {
 			if ps, ok := c.Graph.PathStats[p]; ok && ps.Verified && ps.Obs >= 10 &&
 				ps.BWFromData && ps.BWCurMbps >= minActiveBW &&
 				(nowMs-ps.LastAckMs) <= math.Max(500.0, 4.0*ps.SRTTMs) {
-				for _, ue := range c.PathCatalog[p].UndirEdges {
-					if _, br := c.EBridge[ue]; !br {
-						c.Graph.ExonerateEdge(ue, nowMs, 0.50)
+				for _, de := range c.PathCatalog[p].DirEdges {
+					if _, br := c.EBridge[UndirectedEdge(de)]; !br {
+						c.Graph.ExonerateEdge(de, nowMs, 0.50)
 					}
 				}
 			}
@@ -3040,15 +3256,8 @@ func (c *SapexV4Controller) stepHybridSbd(active []int, nowMs float64) {
 		return
 	}
 
-	// Headline v4.0 Anytime-Valid Hybrid SBD (strict time-division orthogonality between Active & Passive)
-	passiveWindowClean := !c.Cfg.RK.EnableActiveSbd ||
-		(!c.Graph.HasActiveLockIn && (nowMs-c.Graph.LastLockInEndMs) >= 900.0)
-	if passiveWindowClean {
-		if c.evaluatePassiveSbd(cong, nowMs) {
-			c.LastCurateMs = -1e9
-		}
-	}
-
+	// Headline v4.0 Pure Ville-Exact Anytime-Valid Active Trend-Orthogonal W_16 Lock-In SBD
+	// (Passive Z_17 deleted per Invariant #5 DEV kill-switch; UnderpoweredUnknown pairs couple fail-closed via f_c!)
 	if !c.Cfg.RK.EnableActiveSbd {
 		return
 	}
@@ -3086,7 +3295,7 @@ func (c *SapexV4Controller) stepHybridSbd(active []int, nowMs float64) {
 			maxD0 = ps.D0Ms
 		}
 	}
-	chipMs := clampFloat(math.Round(1.5*maxD0), 40.0, 80.0)
+	chipMs := clampFloat(math.Round(1.5*maxD0), 40.0, 60.0)
 	c.Graph.LastLockInChipMs = chipMs
 	ep := LockInEpoch{
 		L:            16,
@@ -3130,11 +3339,15 @@ func (c *SapexV4Controller) evalActiveLockIn(nowMs float64) {
 	}
 
 	np := len(ep.Paths)
-	nPairs := 1.0
-	if np >= 2 {
-		nPairs = float64((np * (np - 1)) / 2)
+	kBonf := c.Cfg.KMax
+	if kBonf < 2 {
+		kBonf = 2
 	}
-	activeThresh := nPairs / math.Max(1e-4, c.Cfg.RK.SbdAlpha)
+	if kBonf > 4 {
+		kBonf = 4
+	}
+	nPairsFixed := float64((kBonf * (kBonf - 1)) / 2)
+	activeThresh := math.Max(1.0, nPairsFixed) / math.Max(1e-4, c.Cfg.RK.SbdAlpha)
 	reCurate := false
 	anyUnk := false
 
@@ -3223,6 +3436,19 @@ func (c *SapexV4Controller) evalActiveLockIn(nowMs float64) {
 					}
 					return s / float64(n)
 				}
+				medianSlice := func(src []float64) float64 {
+					if len(src) == 0 {
+						return 0.25
+					}
+					v := make([]float64, len(src))
+					copy(v, src)
+					sort.Float64s(v)
+					n := len(v)
+					if n%2 == 1 {
+						return v[n/2]
+					}
+					return 0.5 * (v[n/2-1] + v[n/2])
+				}
 				maskCov := func(m []bool) float64 {
 					if len(m) == 0 {
 						return 0.0
@@ -3237,9 +3463,39 @@ func (c *SapexV4Controller) evalActiveLockIn(nowMs float64) {
 				}
 				spIOk := spi.MpSelf.Wealth() >= 80.0 && recentMeanLogE(spi.RecentLogE) >= 0.45 && maskCov(ser0[pi].mask) >= 0.70
 				spJOk := spj.MpSelf.Wealth() >= 80.0 && recentMeanLogE(spj.RecentLogE) >= 0.45 && maskCov(ser0[pj].mask) >= 0.70
+				rmsI := medianSlice(spi.RecentRMS)
+				rmsJ := medianSlice(spj.RecentRMS)
+				rmsParity := (rmsJ <= 1.7*math.Max(rmsI, 0.25)) && (rmsI <= 1.7*math.Max(rmsJ, 0.25))
 				dRTT := math.Abs(c.pathEstRTT(pi) - c.pathEstRTT(pj))
-				noContradict := wIJ < 4.0 && wJI < 4.0 && trk.MpPas.Wealth() < 12.0 && dRTT <= 1.5*ep.ChipMs
-				if spIOk && spJOk && noContradict && trk.MpIJ.Steps() >= 2 {
+				noContradict := wIJ < 4.0 && wJI < 4.0 &&
+					trk.MpIJ.MaxLagWealth() < 40.0 && trk.MpJI.MaxLagWealth() < 40.0 &&
+					dRTT <= 1.0*ep.ChipMs
+				oogOk := false
+				if spIOk && spJOk && rmsParity && noContradict && trk.MpIJ.Steps() >= 2 {
+					tiO := c.extractPassiveRing(pi, nowMs, 600)
+					tjO := c.extractPassiveRing(pj, nowMs, 600)
+					if len(tiO.owd) >= 244 && len(tjO.owd) >= 244 &&
+						tiO.obsFrac >= 0.85 && tjO.obsFrac >= 0.85 &&
+						!HasOogSkewPeak(tiO.owd, tjO.owd, 0.04, 0.02) {
+						ecnOog := false
+						if c.Cfg.AllowECN {
+							mei, mej := 0.0, 0.0
+							for _, x := range tiO.ecn {
+								mei += x
+							}
+							for _, x := range tjO.ecn {
+								mej += x
+							}
+							mei /= float64(len(tiO.ecn))
+							mej /= float64(len(tjO.ecn))
+							if mei >= 0.01 && mej >= 0.01 && HasOogSkewPeak(tiO.ecn, tjO.ecn, 0.005, 0.0025) {
+								ecnOog = true
+							}
+						}
+						oogOk = !ecnOog
+					}
+				}
+				if oogOk {
 					if trk.State != SbdExoneratedDisjoint {
 						c.Graph.ExoneratedDisjointPairs++
 					}
@@ -3256,15 +3512,13 @@ func (c *SapexV4Controller) evalActiveLockIn(nowMs float64) {
 		c.LastCurateMs = -1e9
 	}
 	c.Graph.LastLockInEndMs = ep.EndMs + ep.DrainMs
-	var gapMs float64
+	gapMs := c.Graph.RNG.Uniform(300.0, 700.0)
 	if anyUnk {
 		if c.Graph.LockInEpochsRun < 4 {
 			gapMs = 100.0
 		} else {
-			gapMs = 1400.0
+			gapMs = 1200.0
 		}
-	} else {
-		gapMs = c.Graph.RNG.Uniform(300.0, 700.0)
 	}
 	c.Graph.NextLockInAllowedMs = nowMs + gapMs
 }

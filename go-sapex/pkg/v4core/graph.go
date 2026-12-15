@@ -153,22 +153,19 @@ type LockInEpoch struct {
 	AssignedSign map[int]float64
 }
 
-// PairSbdTracker maintains active directional + passive prime-Z_17 e-processes for a path pair.
+// PairSbdTracker maintains active directional W_16 e-processes for a path pair (plus baseline cadence timestamp).
 type PairSbdTracker struct {
 	MpIJ          LagMixtureEProcess
 	MpJI          LagMixtureEProcess
-	MpPas         LagMixtureEProcess
 	State         SbdState
 	StateExpiryMs float64
-	UseECNNextPas bool // Strictly F_{k-1}-predictable channel selector
-	LastPasEvalMs float64
+	LastPasEvalMs float64 // Used strictly by matched RFC 8382 / UMCC SBD baselines
 }
 
 func newPairSbdTracker() *PairSbdTracker {
 	return &PairSbdTracker{
 		MpIJ:          NewLagMixtureEProcess([]int{-2, -1, 0, 1, 2}),
 		MpJI:          NewLagMixtureEProcess([]int{-2, -1, 0, 1, 2}),
-		MpPas:         NewLagMixtureEProcess([]int{-10, -5, 0, 5, 10}),
 		State:         SbdUnderpoweredUnknown,
 		StateExpiryMs: -1e9,
 		LastPasEvalMs: -1e9,
@@ -179,6 +176,7 @@ func newPairSbdTracker() *PairSbdTracker {
 type PathSelfPower struct {
 	MpSelf     StartTimeMixtureEProcess
 	RecentLogE []float64 // bounded <= 24 epochs
+	RecentRMS  []float64 // bounded <= 12 epochs (symmetric observability parity!)
 }
 
 func newPathSelfPower() *PathSelfPower {
@@ -189,10 +187,11 @@ func newPathSelfPower() *PathSelfPower {
 
 // BwObs stores one path bandwidth observation for synchronous Min-Plus Edge Peeling.
 type BwObs struct {
-	PathID int
-	TsMs   float64
-	Edges  []ScionEdge
-	PBW    float64
+	PathID     int
+	TsMs       float64
+	Edges      []ScionEdge
+	PBW        float64
+	AllowUpper bool
 }
 
 // ScaleFreeInterfaceGraph maintains inter-AS beliefs, peeling bounds, SBD e-processes, and telemetry rings.
@@ -352,30 +351,30 @@ func (g *ScaleFreeInterfaceGraph) ExonerateEdge(ue ScionEdge, nowMs, factor floa
 	}
 }
 
-// EdgeSuspicionNow returns the decayed effective suspicion score in [0, 1] (thresholded at 0.25).
-func (g *ScaleFreeInterfaceGraph) EdgeSuspicionNow(ue ScionEdge, nowMs float64) float64 {
-	eb, ok := g.EdgeBeliefs[ue]
+// EdgeSuspicionNow returns the decayed effective suspicion score in [0, 1] for directed edge de.
+func (g *ScaleFreeInterfaceGraph) EdgeSuspicionNow(de ScionEdge, nowMs float64) float64 {
+	eb, ok := g.EdgeBeliefs[de]
 	if !ok || eb.Suspicion <= 0.0 {
 		return 0.0
 	}
 	dtS := math.Max(0.0, (nowMs-eb.SuspicionTs)*0.001)
 	v := eb.Suspicion * math.Exp(-dtS/24.0)
-	if v >= 0.25 {
+	if v >= 1e-3 {
 		return math.Min(1.0, v)
 	}
 	return 0.0
 }
 
-// SblFraction returns the mean active edge suspicion across p's undirected inter-AS interfaces.
+// SblFraction returns the mean active edge suspicion across p's directed inter-AS interfaces (CE-5).
 func (g *ScaleFreeInterfaceGraph) SblFraction(p *ScionPathInfo, nowMs float64) float64 {
-	if len(p.UndirEdges) == 0 {
+	if len(p.DirEdges) == 0 {
 		return 0.0
 	}
 	sum := 0.0
-	for _, ue := range p.UndirEdges {
-		sum += g.EdgeSuspicionNow(ue, nowMs)
+	for _, de := range p.DirEdges {
+		sum += g.EdgeSuspicionNow(de, nowMs)
 	}
-	return sum / float64(len(p.UndirEdges))
+	return sum / float64(len(p.DirEdges))
 }
 
 // IsEdgeQuarantined reports whether ue is currently quarantined.
@@ -456,7 +455,22 @@ func (g *ScaleFreeInterfaceGraph) ReferenceBwMbps(nowMs float64, candIDs []int) 
 	return bws[0]
 }
 
-// HasBwDifferentiation reports whether measured paths exhibit >= 1.8x max-to-median bandwidth spread.
+// MedianBwMbps returns the 50%-breakdown-point median measured path bandwidth in Mbps.
+func (g *ScaleFreeInterfaceGraph) MedianBwMbps(nowMs float64) float64 {
+	var bws []float64
+	for _, ps := range g.PathStats {
+		if ps.BWMeasured && ps.BWMbps > 0.01 && (nowMs-ps.LastTs) < 20000.0 {
+			bws = append(bws, ps.BWMbps)
+		}
+	}
+	if len(bws) == 0 {
+		return 0.0
+	}
+	sort.Float64s(bws)
+	return bws[len(bws)/2]
+}
+
+// HasBwDifferentiation reports whether measured paths exhibit >= 1.8x bandwidth spread (exact min for n<6, 50%-breakdown median for n>=6).
 func (g *ScaleFreeInterfaceGraph) HasBwDifferentiation(nowMs float64, candIDs []int) bool {
 	var bws []float64
 	if candIDs != nil {
@@ -476,18 +490,28 @@ func (g *ScaleFreeInterfaceGraph) HasBwDifferentiation(nowMs float64, candIDs []
 		return false
 	}
 	sort.Float64s(bws)
-	return bws[len(bws)-1] >= 1.80*math.Max(0.01, bws[len(bws)/2])
+	refLo := bws[len(bws)/2]
+	if len(bws) < 6 {
+		refLo = bws[0]
+	}
+	return bws[len(bws)-1] >= 1.80*math.Max(0.01, refLo)
 }
 
 // RecordBwObs updates the latest bandwidth observation per path_id in O(1) without per-ACK FIFO eviction.
-func (g *ScaleFreeInterfaceGraph) RecordBwObs(pathID int, nowMs float64, edges []ScionEdge, pbw float64) {
+func (g *ScaleFreeInterfaceGraph) RecordBwObs(pathID int, nowMs float64, edges []ScionEdge, pbw float64, allowUpper bool) {
 	if prev, ok := g.BWObsByPID[pathID]; ok {
+		if !allowUpper && prev.AllowUpper && pbw < prev.PBW {
+			prev.TsMs = nowMs
+			g.BWObsByPID[pathID] = prev
+			return
+		}
 		prev.TsMs = nowMs
 		prev.PBW = pbw
+		prev.AllowUpper = allowUpper
 		g.BWObsByPID[pathID] = prev
 	} else {
 		g.BWObsByPID[pathID] = BwObs{
-			PathID: pathID, TsMs: nowMs, Edges: edges, PBW: pbw,
+			PathID: pathID, TsMs: nowMs, Edges: edges, PBW: pbw, AllowUpper: allowUpper,
 		}
 	}
 }
@@ -550,7 +574,7 @@ func (g *ScaleFreeInterfaceGraph) RecomputeMinPlusPeeling(nowMs float64) {
 		clear(strikes)
 		for _, pid := range pids {
 			o := g.BWObsByPID[pid]
-			if o.PBW >= elimThresh {
+			if !o.AllowUpper || o.PBW >= elimThresh {
 				continue
 			}
 			var suspects []ScionEdge
@@ -790,23 +814,31 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 			ap = 1
 		}
 		ent.RoundDelivered += int(ap)
-		dMbps := ent.DelivEst.OnAck(nowMs, pktBytes, minRTTNow, ap)
+		rxMs := math.NaN()
+		if txTimeMs > 0.0 && !math.IsNaN(relOWDMs) && !math.IsInf(relOWDMs, 0) {
+			rxMs = txTimeMs + relOWDMs
+		}
+		dMbps := ent.DelivEst.OnAckWithRx(nowMs, pktBytes, minRTTNow, ap, rxMs)
 		if dMbps > 0.01 {
 			ent.BWCurMbps = dMbps
 			ent.BWFromData = true
 			ent.BWMeasured = true
 			ent.BWMbps = ent.BWMaxFilter.Update(ent.RoundID, dMbps)
-			g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.BWMbps)
+			tpE := PktSerMs(math.Max(0.1, ent.BWMbps), pktBytes)
+			dataCong := (ent.QStandMs > math.Max(4.0*tpE, 2.0*ent.JitterMs)) ||
+				(ent.ECNEWMA > 0.01) || ((nowMs - ent.LastLossMs) < 1200.0)
+			g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.BWMbps, !dataCong)
 		}
 	}
 	if effPair > 0.05 {
+		bwMedNow := g.MedianBwMbps(nowMs)
 		bwRefNow := g.ReferenceBwMbps(nowMs, nil)
 		if ent.PairBWObs == 0 {
 			ent.PairBWMbps = effPair
 			ent.PairBWObs = 1
-			if !ent.BWFromData && bwRefNow > 0.01 && effPair > 1.50*bwRefNow {
-				// Anti-compression 2-probe min-filter (M3): confirm high-BW dispersion spikes
-				// with a 2nd independent probe before certifying or recording in BWObsByPID.
+			if !ent.BWFromData && bwMedNow > 0.01 && effPair > 1.50*bwMedNow {
+				// Anti-compression 2-probe min-filter (M3): confirm any dispersion spike
+				// > 1.5x median (50% breakdown point) with a 2nd independent probe before certifying.
 				ent.PairConfirmNeeded = true
 			} else {
 				ent.PairConfirmNeeded = false
@@ -814,7 +846,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 					ent.BWMbps = ent.PairBWMbps
 					ent.BWMeasured = true
 				}
-				g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.PairBWMbps)
+				g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.PairBWMbps, true)
 			}
 		} else {
 			if ent.PairConfirmNeeded {
@@ -833,7 +865,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 					g.HighBWDiscoveryFlag = true
 				}
 			}
-			g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.PairBWMbps)
+			g.RecordBwObs(pinfo.PathID, nowMs, pinfo.DirEdges, ent.PairBWMbps, true)
 		}
 	}
 

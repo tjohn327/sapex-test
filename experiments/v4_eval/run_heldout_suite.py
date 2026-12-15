@@ -23,7 +23,10 @@ from pathlib import Path
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 NS3_BIN = os.environ.get(
     "SAPEX_NS3_BIN",
-    os.path.join(REPO_ROOT, "ns3", "build", "scratch", "sapex_v4", "ns3.49-sapex_v4_shootout-optimized"),
+    os.environ.get(
+        "SAPEX_V4_BIN",
+        os.path.join(REPO_ROOT, "ns3", "build", "scratch", "sapex_v4", "ns3.49-sapex_v4_shootout-optimized"),
+    ),
 )
 NS3_LIB = os.environ.get(
     "SAPEX_NS3_LIB",
@@ -134,7 +137,7 @@ def build_jobs(heldout_seed: int, parts: set[str]):
         s30 = list(range(101, 131))
         s20 = list(range(101, 121))
         s10 = list(range(101, 111))
-        for sub in ("disjoint_300s", "disjoint_sync_burst_300s"):
+        for sub in ("disjoint_300s", "disjoint_sync_burst_300s", "disjoint_sync_burst_300ep"):
             for algo in ("sapex_v4", "rfc8382_sbd", "umcc_sbd"):
                 add("S-SBD-LIFE", sub, algo, s30)
         for algo in ("sapex_v4", "rfc8382_sbd", "umcc_sbd", "oracle_sbd"):
@@ -254,10 +257,8 @@ def summarize(records):
         entry = {"n": len(mlist)}
         for mk in keys:
             vals = [m[mk] for m in mlist if mk in m]
-            m, sd, ci = mean_ci95(vals)
-            entry[mk] = {"mean": round(m, 4), "sd": round(sd, 4), "ci95": round(ci, 4)}
             if mk in ("lifetime_fp", "false_pos", "sbd_confirmed", "sbd_active_confirmed", "sbd_passive_confirmed", "sbd_exonerated", "lifetime_tp"):
-                # Hard Invariant #8: compute event rates & Clopper-Pearson bounds strictly over eligible opportunities!
+                # Hard Invariant #8: compute binary indicator rates, CIs & Clopper-Pearson bounds strictly over eligible opportunities!
                 elig_list = [
                     mv for mv in mlist
                     if mk in mv
@@ -265,11 +266,35 @@ def summarize(records):
                     and (mv.get("eligible_disjoint_opp", 1.0) > 0.5)
                     and not (mk in ("sbd_confirmed", "sbd_active_confirmed", "sbd_passive_confirmed", "lifetime_tp") and mv.get("is_fq_codel", 0.0) > 0.5)
                 ]
-                k_cnt = sum(1 for mv in elig_list if mv[mk] > 0.5)
+                bin_vals = [1.0 if mv[mk] > 0.5 else 0.0 for mv in elig_list]
+                raw_vals = [float(mv[mk]) for mv in elig_list]
+                k_cnt = sum(1 for v in bin_vals if v > 0.5)
                 n_elig = len(elig_list)
-                entry[mk]["count"] = k_cnt
-                entry[mk]["eligible_n"] = n_elig
-                entry[mk]["cp_ub95"] = round(exact_cp_ub95(k_cnt, n_elig), 5) if n_elig > 0 else 1.0
+                m_e, sd_e, ci_e = mean_ci95(bin_vals)
+                raw_mean = (sum(raw_vals) / n_elig) if n_elig > 0 else 0.0
+                entry[mk] = {
+                    "mean": round(m_e, 4),
+                    "sd": round(sd_e, 4),
+                    "ci95": round(ci_e, 4),
+                    "eligible_rate": round(k_cnt / n_elig, 5) if n_elig > 0 else 0.0,
+                    "raw_count_mean": round(raw_mean, 4),
+                    "count": k_cnt,
+                    "eligible_n": n_elig,
+                    "cp_ub95": round(exact_cp_ub95(k_cnt, n_elig), 5) if n_elig > 0 else 1.0,
+                }
+                if mk in ("lifetime_fp", "false_pos") and n_elig > 0:
+                    tot_ep = int(round(sum(float(mv.get("sbd_epochs", 0.0)) for mv in elig_list)))
+                    tot_pe = int(round(sum(float(mv.get("sbd_passive_evals", 0.0)) for mv in elig_list)))
+                    tot_fp_events = int(round(sum(raw_vals)))
+                    entry[mk]["total_sbd_epochs"] = tot_ep
+                    entry[mk]["total_passive_evals"] = tot_pe
+                    if tot_ep > 0:
+                        k_ep = min(tot_fp_events, tot_ep)
+                        entry[mk]["per_epoch_fp_rate"] = round(k_ep / tot_ep, 6)
+                        entry[mk]["per_epoch_cp_ub95"] = round(exact_cp_ub95(k_ep, tot_ep), 6)
+            else:
+                m, sd, ci = mean_ci95(vals)
+                entry[mk] = {"mean": round(m, 4), "sd": round(sd, 4), "ci95": round(ci, 4)}
         summary[key] = entry
     return summary
 
@@ -304,7 +329,7 @@ def main():
         scen, sub = j[0], j[1]
         if sub.startswith("m100_"):
             return 0
-        if sub.startswith("m50_"):
+        if sub.startswith("m50_") or "300ep" in sub:
             return 1
         if "300s" in sub or sub == "rate_1g" or sub == "rate_1g_wire1":
             return 2

@@ -6,7 +6,7 @@
 // Strict SCION Visibility Guarantee:
 //   - Controller sees ONLY inter-AS border interfaces (ASU, IFU, ASV, IFV), expiry, MTU.
 //   - Zero intra-AS router IDs, zero hidden hop counts, zero oracle RTT/capacity.
-//   - Deterministic bit-consistent parity with ns3/sapex_v4_core.h via SplitMix64.
+//   - Deterministic cross-language numeric parity (tol <= 1e-6) with ns3/sapex_v4_core.h via SplitMix64.
 package v4core
 
 import (
@@ -358,7 +358,6 @@ const (
 type ResearchKnobs struct {
 	EnablePeeling           bool
 	EnableActiveSbd         bool
-	EnablePassiveSbd        bool
 	EnableNullPowerCoupling bool
 	EnableEdgeExon          bool
 	EnableClusterCubicP4    bool
@@ -378,7 +377,6 @@ func DefaultResearchKnobs() ResearchKnobs {
 	return ResearchKnobs{
 		EnablePeeling:           true,
 		EnableActiveSbd:         true,
-		EnablePassiveSbd:        true,
 		EnableNullPowerCoupling: true,
 		EnableEdgeExon:          true,
 		EnableClusterCubicP4:    true,
@@ -388,7 +386,7 @@ func DefaultResearchKnobs() ResearchKnobs {
 		EnableL4sFallback:       true,
 		SbdAlpha:                0.01,
 		LockInEps:               0.16,
-		P4DeepQRatio:            0.75,
+		P4DeepQRatio:            1.00,
 		WrxSafety:               0.80,
 	}
 }

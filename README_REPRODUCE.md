@@ -1,12 +1,12 @@
 # SAPEX-NG v4.0 Artifact Evaluation & Reproducibility Guide
 
-This repository contains the complete frozen **SAPEX-NG v4.0** artifact: canonical C++20 `ns-3.49` core & shootout harness, production Go v4.0 SCION library (`go-sapex/pkg/v4core`, `pkg/snetshim`, `cmd/sapex-ng`), 22-snapshot C++20 <-> Go bit-consistent parity suite, automated scientific gate checker, live 19-AS Linux/SCION testbed harness, theory-to-code assumption ledger, cryptographic freeze manifest, and all frozen experimental JSON archives.
+This repository contains the complete frozen **SAPEX-NG v4.0** artifact: canonical C++20 `ns-3.49` core & shootout harness, production Go v4.0 SCION library (`go-sapex/pkg/v4core`, `pkg/snetshim`, `cmd/sapex-ng`), 29-snapshot C++20 <-> Go cross-language numeric parity suite (`tol <= 1e-6`), automated scientific gate checker, live 19-AS Linux/SCION testbed harness, theory-to-code assumption ledger, cryptographic freeze manifest, and all frozen experimental JSON archives.
 
 ---
 
 ## 1. One-Command Artifact Verification (No Root / No `ns-3` Required)
 
-Verifies C++20 `-Wall -Wextra -Werror` header compilation, all Go `-race` unit tests, the 22-snapshot C++20 <-> Go golden-vector parity suite (`tol <= 1e-6`), all mechanical scientific gates (`scripts/scientific_gate_check.py`), and JSON completeness of all frozen v4.0 archives:
+Verifies C++20 `-Wall -Wextra -Werror` header compilation, all Go `-race` unit tests, the 29-snapshot C++20 <-> Go golden-vector numeric parity suite (`tol <= 1e-6`), all mechanical scientific gates (`scripts/scientific_gate_check.py`), and JSON completeness of all frozen v4.0 archives:
 
 ```bash
 ./scripts/verify_artifact.sh
