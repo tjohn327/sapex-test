@@ -1131,6 +1131,7 @@ def check_gate2_heldout(repo_root: Path, rep: GateReport) -> None:
         for extra_rel in (
             "ns3/sapex_v4_shootout.cc",
             "go-sapex/pkg/controller/v4bridge.go",
+            "go-sapex/pkg/graph/graph.go",
             "go-sapex/pkg/snetshim/snet_transport.go",
             "go-sapex/pkg/snetshim/window.go",
             "go-sapex/pkg/snetshim/wire.go",
@@ -1138,6 +1139,7 @@ def check_gate2_heldout(repo_root: Path, rep: GateReport) -> None:
             "go-sapex/pkg/mpquic/mpquic.go",
             "go-sapex/cmd/sapex-ng/main.go",
             "experiments/v4_eval/run_heldout_suite.py",
+            "testbed/setup_scion_100paths.py",
             "testbed/run_v4_testbed_eval.py",
         ):
             if (repo_root / extra_rel).is_file():

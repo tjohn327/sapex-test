@@ -131,6 +131,7 @@ func MakePathPairKey(x, y int) PathPairKey {
 type ScionPathInfo struct {
 	PathID          int
 	DstAS           uint32
+	LocalIfaceID    uint32 // v4.1: local OS physical NIC index (0 = unknown/single -> fail-closed v4.0)
 	DirEdges        []ScionEdge
 	UndirEdges      []ScionEdge // sorted unique
 	ASes            []uint32    // sorted unique
@@ -138,6 +139,14 @@ type ScionPathInfo struct {
 	StaticLatencyMs float64     // <0 if absent
 	StaticBWMbps    float64     // <0 if absent
 	MTU             uint16
+}
+
+// SrcAS returns the source AS of the path's first border hop (0 if empty).
+func (p *ScionPathInfo) SrcAS() uint32 {
+	if len(p.DirEdges) == 0 {
+		return 0
+	}
+	return p.DirEdges[0].ASU
 }
 
 // Finalize computes sorted unique UndirEdges and ASes from DirEdges.
@@ -365,14 +374,16 @@ type ResearchKnobs struct {
 	EnableP2Handover        bool
 	EnableWrxGate           bool
 	EnableL4sFallback       bool
+	EnableIfaceAwareSbd     bool
 
-	SbdAlpha     float64
-	LockInEps    float64
-	P4DeepQRatio float64
-	WrxSafety    float64
+	SbdAlpha       float64
+	LockInEps      float64
+	P4DeepQRatio   float64
+	WrxSafety      float64
+	SlowVetoThresh float64
 }
 
-// DefaultResearchKnobs returns the frozen v4.0 dimensionless defaults.
+// DefaultResearchKnobs returns the frozen v4.1 dimensionless defaults.
 func DefaultResearchKnobs() ResearchKnobs {
 	return ResearchKnobs{
 		EnablePeeling:           true,
@@ -384,10 +395,12 @@ func DefaultResearchKnobs() ResearchKnobs {
 		EnableP2Handover:        true,
 		EnableWrxGate:           true,
 		EnableL4sFallback:       true,
+		EnableIfaceAwareSbd:     true,
 		SbdAlpha:                0.01,
 		LockInEps:               0.16,
 		P4DeepQRatio:            1.00,
 		WrxSafety:               0.80,
+		SlowVetoThresh:          0.36,
 	}
 }
 

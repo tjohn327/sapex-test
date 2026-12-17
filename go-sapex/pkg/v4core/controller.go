@@ -2032,12 +2032,33 @@ func containsInt(s []int, x int) bool {
 	return false
 }
 
+func (c *SapexV4Controller) hasMultipleLocalIfaces(ids []int) bool {
+	var firstIf uint32
+	for _, pid := range ids {
+		pi, ok := c.PathCatalog[pid]
+		if !ok || pi.LocalIfaceID == 0 {
+			continue
+		}
+		if firstIf == 0 {
+			firstIf = pi.LocalIfaceID
+		} else if pi.LocalIfaceID != firstIf {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *SapexV4Controller) selectStaticEdgeDisjoint(k int) []int {
 	if len(c.AllCandidateIDs) == 0 || k <= 0 {
 		return nil
 	}
+	multiIf := c.hasMultipleLocalIfaces(c.AllCandidateIDs)
 	sel := []int{c.AllCandidateIDs[0]}
 	used := make(map[ScionEdge]struct{})
+	usedIf := make(map[uint32]struct{})
+	if multiIf && c.PathCatalog[sel[0]].LocalIfaceID > 0 {
+		usedIf[c.PathCatalog[sel[0]].LocalIfaceID] = struct{}{}
+	}
 	for _, ue := range c.PathCatalog[sel[0]].UndirEdges {
 		if _, br := c.CachedEBridge[ue]; !br {
 			used[ue] = struct{}{}
@@ -2051,7 +2072,13 @@ func (c *SapexV4Controller) selectStaticEdgeDisjoint(k int) []int {
 				continue
 			}
 			ov := 0
-			for _, ue := range c.PathCatalog[pid].UndirEdges {
+			pi := c.PathCatalog[pid]
+			if multiIf && pi.LocalIfaceID > 0 {
+				if _, u := usedIf[pi.LocalIfaceID]; u {
+					ov++
+				}
+			}
+			for _, ue := range pi.UndirEdges {
 				if _, br := c.CachedEBridge[ue]; !br {
 					if _, u := used[ue]; u {
 						ov++
@@ -2070,6 +2097,9 @@ func (c *SapexV4Controller) selectStaticEdgeDisjoint(k int) []int {
 			break
 		}
 		sel = append(sel, bestP)
+		if multiIf && c.PathCatalog[bestP].LocalIfaceID > 0 {
+			usedIf[c.PathCatalog[bestP].LocalIfaceID] = struct{}{}
+		}
 		for _, ue := range c.PathCatalog[bestP].UndirEdges {
 			if _, br := c.CachedEBridge[ue]; !br {
 				used[ue] = struct{}{}
@@ -2206,11 +2236,18 @@ func (c *SapexV4Controller) curateWorkingSet(healthy []int, draining map[int]str
 			}
 		}
 	}
+	multiIf := c.hasMultipleLocalIfaces(pool)
 	effRankBW := func(p int) float64 {
 		b := c.pathEstBW(p, bwRef)
+		ps, hasPS := c.Graph.PathStats[p]
+		// Multi-NIC active-incumbent capacity alignment (100% bypassed on single-NIC -> bit-identical v4.0):
+		if multiIf && hasPS && ps.BWFromData && ps.PairBWObs > 0 && !ps.PairConfirmNeeded &&
+			ps.PairBWMbps > b && (nowMs-ps.PairBWTs) <= 12000.0 {
+			b = ps.PairBWMbps
+		}
 		if len(c.EBridge) > 0 && sumBridgeWSBW > b {
 			if _, coupled := bridgeCoupledWS[p]; coupled {
-				if ps, ok := c.Graph.PathStats[p]; ok && ps.BWFromData {
+				if hasPS && ps.BWFromData {
 					b = sumBridgeWSBW
 				}
 			}
@@ -2319,14 +2356,148 @@ func (c *SapexV4Controller) curateWorkingSet(healthy []int, draining map[int]str
 	}
 
 	candM := make([]int, 0, 24)
-	for _, p := range ranked {
-		if len(candM) < 20 {
-			candM = append(candM, p)
+	byIf := make(map[uint32][]int)
+	if multiIf {
+		var ifOrder []uint32
+		for _, p := range ranked {
+			ifID := c.PathCatalog[p].LocalIfaceID
+			if _, ok := byIf[ifID]; !ok {
+				ifOrder = append(ifOrder, ifID)
+			}
+			byIf[ifID] = append(byIf[ifID], p)
+		}
+		ptr := make(map[uint32]int, len(ifOrder))
+		progressed := true
+		for len(candM) < 20 && progressed {
+			progressed = false
+			for _, ifID := range ifOrder {
+				if len(candM) >= 20 {
+					break
+				}
+				vec := byIf[ifID]
+				if ptr[ifID] < len(vec) {
+					candM = append(candM, vec[ptr[ifID]])
+					ptr[ifID]++
+					progressed = true
+				}
+			}
+		}
+	} else {
+		for _, p := range ranked {
+			if len(candM) < 20 {
+				candM = append(candM, p)
+			}
 		}
 	}
 	for _, wp := range c.WorkingSet {
 		if len(candM) < 24 && containsInt(pool, wp) && !containsInt(candM, wp) {
 			candM = append(candM, wp)
+		}
+	}
+
+	isPairShared := func(a, b int) bool {
+		if trk, ok := c.Graph.PairSBD[MakePathPairKey(a, b)]; ok && trk.State == SbdShared && nowMs < trk.StateExpiryMs {
+			return true
+		}
+		return false
+	}
+	dstIngressIf := func(pi *ScionPathInfo) uint64 {
+		if pi == nil || len(pi.DirEdges) == 0 {
+			return 0
+		}
+		e := pi.DirEdges[len(pi.DirEdges)-1]
+		return (uint64(e.ASV) << 16) | uint64(e.IFV)
+	}
+	type tierASharedInfo struct {
+		count        int
+		egressIfaces map[uint64]struct{}
+		transitASes  map[uint32]struct{}
+	}
+	collectTierAShared := func(s int, targetIf uint32) tierASharedInfo {
+		info := tierASharedInfo{
+			egressIfaces: make(map[uint64]struct{}),
+			transitASes:  make(map[uint32]struct{}),
+		}
+		if !multiIf || targetIf == 0 {
+			return info
+		}
+		for pk, trk := range c.Graph.PairSBD {
+			if trk.State != SbdShared || nowMs >= trk.StateExpiryMs {
+				continue
+			}
+			other := -1
+			if pk.A == s {
+				other = pk.B
+			} else if pk.B == s {
+				other = pk.A
+			}
+			if other < 0 {
+				continue
+			}
+			opi, okO := c.PathCatalog[other]
+			if !okO || opi.LocalIfaceID != targetIf || !c.isTierADisjoint(other, s) {
+				continue
+			}
+			info.count++
+			if dif := dstIngressIf(opi); dif != 0 {
+				info.egressIfaces[dif] = struct{}{}
+			}
+			oSrc, oDst := opi.SrcAS(), opi.DstAS
+			for _, a := range opi.ASes {
+				if a != oSrc && a != oDst {
+					info.transitASes[a] = struct{}{}
+				}
+			}
+		}
+		return info
+	}
+	if multiIf && c.Cfg.CurationAlgo != CurationGreedyDisjoint {
+		for _, wp := range c.WorkingSet {
+			if len(candM) >= 24 {
+				break
+			}
+			wpi, okW := c.PathCatalog[wp]
+			if !okW || wpi.LocalIfaceID == 0 {
+				continue
+			}
+			wpIf := wpi.LocalIfaceID
+			vec, okV := byIf[wpIf]
+			if !okV {
+				continue
+			}
+			wpDif := dstIngressIf(wpi)
+			for _, s := range c.WorkingSet {
+				if s == wp || len(candM) >= 24 {
+					continue
+				}
+				if !c.isTierADisjoint(wp, s) || !isPairShared(wp, s) {
+					continue
+				}
+				if collectTierAShared(s, wpIf).count >= 2 {
+					continue
+				}
+				altDiffEg, altAny := -1, -1
+				for _, alt := range vec {
+					if containsInt(candM, alt) || isPairShared(alt, s) {
+						continue
+					}
+					if altAny < 0 {
+						altAny = alt
+					}
+					aDif := dstIngressIf(c.PathCatalog[alt])
+					if wpDif != 0 && aDif != 0 && aDif != wpDif {
+						altDiffEg = alt
+						break
+					}
+				}
+				pick := altDiffEg
+				if pick < 0 {
+					pick = altAny
+				}
+				if pick >= 0 && len(candM) < 24 {
+					candM = append(candM, pick)
+				}
+			}
 		}
 	}
 
@@ -2347,15 +2518,34 @@ func (c *SapexV4Controller) curateWorkingSet(healthy []int, draining map[int]str
 	}
 	sel := []int{candM[0]}
 	used := make(map[ScionEdge]struct{})
-	for _, ue := range c.PathCatalog[sel[0]].UndirEdges {
-		if _, br := c.EBridge[ue]; !br {
-			used[ue] = struct{}{}
+	usedIf := make(map[uint32]struct{})
+	usedTransitAS := make(map[uint32]struct{})
+	recordSelResources := func(pid int) {
+		pi := c.PathCatalog[pid]
+		if multiIf && pi.LocalIfaceID > 0 {
+			usedIf[pi.LocalIfaceID] = struct{}{}
+		}
+		for _, ue := range pi.UndirEdges {
+			if _, br := c.EBridge[ue]; !br {
+				used[ue] = struct{}{}
+			}
+		}
+		if multiIf {
+			dstAS := pi.DstAS
+			for _, a := range pi.ASes {
+				if a != dstAS {
+					usedTransitAS[a] = struct{}{}
+				}
+			}
 		}
 	}
+	recordSelResources(sel[0])
 	for len(sel) < kEff {
 		bestP := -1
 		bestOv := int(1e9)
+		bestShEg := int(1e9)
 		bestTier := int(1e9)
+		bestASOv := int(1e9)
 		bestRTT := 1e18
 		bestHops := int(1e9)
 		for _, p := range candM {
@@ -2363,38 +2553,100 @@ func (c *SapexV4Controller) curateWorkingSet(healthy []int, draining map[int]str
 				continue
 			}
 			ov := 0
-			for _, ue := range c.PathCatalog[p].UndirEdges {
+			shEgressOv := 0
+			piP := c.PathCatalog[p]
+			pIf := piP.LocalIfaceID
+			if multiIf && pIf > 0 {
+				if _, u := usedIf[pIf]; u {
+					ov++
+				}
+			}
+			for _, ue := range piP.UndirEdges {
 				if _, br := c.EBridge[ue]; !br {
 					if _, u := used[ue]; u {
 						ov++
 					}
 				}
 			}
+			asOv := 0
+			if multiIf {
+				dstAS := piP.DstAS
+				for _, a := range piP.ASes {
+					if a != dstAS {
+						if _, u := usedTransitAS[a]; u {
+							asOv++
+						}
+					}
+				}
+			}
 			if c.Cfg.CurationAlgo != CurationGreedyDisjoint {
+				hasAltTierA := false
+				if multiIf && pIf > 0 {
+					for _, q := range candM {
+						if containsInt(sel, q) || c.PathCatalog[q].LocalIfaceID != pIf {
+							continue
+						}
+						shAny := false
+						for _, s := range sel {
+							if isPairShared(q, s) {
+								shAny = true
+								break
+							}
+						}
+						if !shAny {
+							hasAltTierA = true
+							break
+						}
+					}
+				}
 				for _, s := range sel {
-					if trk, ok := c.Graph.PairSBD[MakePathPairKey(p, s)]; ok &&
-						trk.State == SbdShared && nowMs < trk.StateExpiryMs {
+					if multiIf && c.isTierADisjoint(p, s) {
+						info := collectTierAShared(s, pIf)
+						if info.count > 0 && info.count < 2 && hasAltTierA {
+							if isPairShared(p, s) {
+								ov += 2
+							} else {
+								if dif := dstIngressIf(piP); dif != 0 {
+									if _, okE := info.egressIfaces[dif]; okE {
+										shEgressOv++
+									}
+								}
+								pSrc, pDst := piP.SrcAS(), piP.DstAS
+								for _, a := range piP.ASes {
+									if a != pSrc && a != pDst {
+										if _, okA := info.transitASes[a]; okA {
+											asOv++
+										}
+									}
+								}
+							}
+						}
+					} else if isPairShared(p, s) {
 						ov += 2
 					}
 				}
 			}
 			sblPen := 1.0
 			if c.Cfg.CurationAlgo != CurationGreedyDisjoint {
-				sblPen = 1.0 / (1.0 + 3.0*c.Graph.SblFraction(c.PathCatalog[p], nowMs))
+				sblPen = 1.0 / (1.0 + 3.0*c.Graph.SblFraction(piP, nowMs))
 			}
 			tier := 0
 			if useBWTier {
 				tier = bwTier(effRankBW(p)*sblPen, maxCandBW)
 			}
 			rtt := effRankRTT(p)
-			hops := len(c.PathCatalog[p].DirEdges)
+			hops := len(piP.DirEdges)
 			better := false
 			if bestP < 0 {
 				better = true
 			} else if ov != bestOv {
 				better = ov < bestOv
+			} else if shEgressOv != bestShEg {
+				better = shEgressOv < bestShEg
 			} else if tier != bestTier {
 				better = tier < bestTier
+			} else if asOv != bestASOv {
+				better = asOv < bestASOv
 			} else if rtt != bestRTT {
 				better = rtt < bestRTT
 			} else if hops != bestHops {
@@ -2404,7 +2656,9 @@ func (c *SapexV4Controller) curateWorkingSet(healthy []int, draining map[int]str
 			}
 			if better {
 				bestOv = ov
+				bestShEg = shEgressOv
 				bestTier = tier
+				bestASOv = asOv
 				bestRTT = rtt
 				bestHops = hops
 				bestP = p
@@ -2414,9 +2668,122 @@ func (c *SapexV4Controller) curateWorkingSet(healthy []int, draining map[int]str
 			break
 		}
 		sel = append(sel, bestP)
-		for _, ue := range c.PathCatalog[bestP].UndirEdges {
-			if _, br := c.EBridge[ue]; !br {
-				used[ue] = struct{}{}
+		recordSelResources(bestP)
+	}
+	if multiIf && c.Cfg.CurationAlgo != CurationGreedyDisjoint && len(sel) >= 2 {
+		s0 := sel[0]
+		if0 := c.PathCatalog[s0].LocalIfaceID
+		if if0 > 0 {
+			shPeer := -1
+			for j := 1; j < len(sel); j++ {
+				sj := sel[j]
+				if c.isTierADisjoint(s0, sj) && isPairShared(s0, sj) {
+					if collectTierAShared(s0, c.PathCatalog[sj].LocalIfaceID).count < 2 {
+						shPeer = sj
+						break
+					}
+				}
+			}
+			if shPeer >= 0 {
+				info0 := collectTierAShared(shPeer, if0)
+				if info0.count < 2 {
+					restEdges := make(map[ScionEdge]struct{})
+					restASes := make(map[uint32]struct{})
+					for j := 1; j < len(sel); j++ {
+						pj := c.PathCatalog[sel[j]]
+						for _, ue := range pj.UndirEdges {
+							if _, br := c.EBridge[ue]; !br {
+								restEdges[ue] = struct{}{}
+							}
+						}
+						for _, a := range pj.ASes {
+							if a != pj.DstAS {
+								restASes[a] = struct{}{}
+							}
+						}
+					}
+					bestAlt, bestEg, bestT, bestAS := -1, int(1e9), int(1e9), int(1e9)
+					bestR := 1e18
+					bestH := int(1e9)
+					for _, alt := range candM {
+						if containsInt(sel, alt) {
+							continue
+						}
+						pa := c.PathCatalog[alt]
+						if pa.LocalIfaceID != if0 {
+							continue
+						}
+						bad := false
+						for j := 1; j < len(sel); j++ {
+							if isPairShared(alt, sel[j]) {
+								bad = true
+								break
+							}
+						}
+						if !bad {
+							for _, ue := range pa.UndirEdges {
+								if _, br := c.EBridge[ue]; !br {
+									if _, okE := restEdges[ue]; okE {
+										bad = true
+										break
+									}
+								}
+							}
+						}
+						if bad {
+							continue
+						}
+						eg := 0
+						if aDif := dstIngressIf(pa); aDif != 0 {
+							if _, okE := info0.egressIfaces[aDif]; okE {
+								eg = 1
+							}
+						}
+						aso := 0
+						aSrc, aDst := pa.SrcAS(), pa.DstAS
+						for _, a := range pa.ASes {
+							if a != aDst {
+								if _, okA := restASes[a]; okA {
+									aso++
+								}
+							}
+							if a != aSrc && a != aDst {
+								if _, okA := info0.transitASes[a]; okA {
+									aso++
+								}
+							}
+						}
+						sp := 1.0 / (1.0 + 3.0*c.Graph.SblFraction(pa, nowMs))
+						tr := 0
+						if useBWTier {
+							tr = bwTier(effRankBW(alt)*sp, maxCandBW)
+						}
+						rt := effRankRTT(alt)
+						hp := len(pa.DirEdges)
+						bet := false
+						if bestAlt < 0 {
+							bet = true
+						} else if eg != bestEg {
+							bet = eg < bestEg
+						} else if tr != bestT {
+							bet = tr < bestT
+						} else if aso != bestAS {
+							bet = aso < bestAS
+						} else if rt != bestR {
+							bet = rt < bestR
+						} else if hp != bestH {
+							bet = hp < bestH
+						} else {
+							bet = alt < bestAlt
+						}
+						if bet {
+							bestAlt, bestEg, bestT, bestAS, bestR, bestH = alt, eg, tr, aso, rt, hp
+						}
+					}
+					if bestAlt >= 0 {
+						sel[0] = bestAlt
+					}
+				}
 			}
 		}
 	}
@@ -2582,49 +2949,8 @@ func (c *SapexV4Controller) maybeProbe(
 		return outProbes
 	}
 
-	bwRef := c.Graph.ReferenceBwMbps(nowMs, nil)
-	bwDiff := c.Graph.HasBwDifferentiation(nowMs, nil)
-	hiThr, elimThr := 0.0, 0.0
-	if bwRef > 0.01 && bwDiff {
-		hiThr = 0.55 * bwRef
-		elimThr = 0.45 * bwRef
-	}
+	multiIf := c.hasMultipleLocalIfaces(healthy)
 	dstSent := c.Graph.DstShadowProbesSent[dstAS]
-
-	hiEdges := make(map[ScionEdge]struct{})
-	hiDisj := 0
-	if hiThr > 0.0 {
-		for _, ap := range active {
-			if ps, ok := c.Graph.PathStats[ap]; ok && ps.BWMeasured && ps.BWMbps >= hiThr {
-				ov := false
-				for _, ue := range c.PathCatalog[ap].UndirEdges {
-					if _, br := c.EBridge[ue]; !br {
-						if _, used := hiEdges[ue]; used {
-							ov = true
-							break
-						}
-					}
-				}
-				if !ov {
-					hiDisj++
-					for _, ue := range c.PathCatalog[ap].UndirEdges {
-						if _, br := c.EBridge[ue]; !br {
-							hiEdges[ue] = struct{}{}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	anyConfirm := false
-	for _, p := range explore {
-		if ps, ok := c.Graph.PathStats[p]; ok && ps.PairConfirmNeeded && (nowMs-ps.LastProbeMs) >= 120.0 {
-			anyConfirm = true
-			break
-		}
-	}
-
 	edgeCap := len(c.CachedAllEdges)
 	if edgeCap < 28 {
 		edgeCap = 28
@@ -2632,27 +2958,6 @@ func (c *SapexV4Controller) maybeProbe(
 	if edgeCap > 96 {
 		edgeCap = 96
 	}
-	targetDisj := c.Cfg.KMax
-	if profile.MaxKCap < targetDisj {
-		targetDisj = profile.MaxKCap
-	}
-	if 2 < targetDisj {
-		targetDisj = 2
-	}
-	needMore := anyConfirm || ((dstSent < edgeCap) && ((!bwDiff && len(explore) >= 4) || (bwDiff && hiDisj < targetDisj)))
-	interval := 300.0
-	if needMore && dstSent < 96 {
-		interval = 60.0
-	}
-	if (nowMs - c.Graph.LastShadowProbeMs) < interval {
-		return outProbes
-	}
-	if !needMore && hiDisj >= targetDisj {
-		c.Graph.NextProbeAllowedMs = nowMs + 1200.0
-		return outProbes
-	}
-	c.Graph.NextProbeAllowedMs = nowMs + interval
-
 	usePair := c.Cfg.AllowPeerCoop &&
 		(profile.Name == "bulk" || profile.Name == "scavenger" || profile.Name == "constant_rate") &&
 		len(healthy) > 2
@@ -2672,6 +2977,135 @@ func (c *SapexV4Controller) maybeProbe(
 	if db < 1 {
 		db = 1
 	}
+
+	// Multi-NIC active-incumbent self-capacity calibration (100% bypassed on single-NIC -> bit-identical v4.0):
+	if multiIf && usePair {
+		emittedCal := false
+		addedBytes := uint64(0)
+		for _, wp := range active {
+			if _, dr := draining[wp]; dr {
+				continue
+			}
+			budgetOK := (dstSent < coldCap) || (float64(shadowBytesSent+addedBytes+bytesEach) <= 0.01*float64(db))
+			if !budgetOK {
+				break
+			}
+			pe := c.Graph.GetPath(wp, c.PriorD0(c.PathCatalog[wp]))
+			needInit := (pe.PairBWObs == 0) && ((nowMs - pe.LastProbeMs) >= 400.0)
+			needConfirm := pe.PairConfirmNeeded && ((nowMs - pe.LastProbeMs) >= 120.0)
+			needRefresh := (pe.PairBWObs > 0) && !pe.PairConfirmNeeded &&
+				(((nowMs - pe.PairBWTs) >= 4000.0) || (pe.ConsecShrunkRounds >= 3 && (nowMs-pe.PairBWTs) >= 1000.0)) &&
+				((nowMs - pe.LastProbeMs) >= 1000.0)
+			if needInit || needConfirm || needRefresh {
+				pe.LastProbeMs = nowMs
+				outProbes = append(outProbes, ProbeOrder{PathID: wp, PacketPair: true, PairSize: pairSz})
+				c.Graph.ShadowProbesSent++
+				c.Graph.DstShadowProbesSent[dstAS]++
+				dstSent++
+				addedBytes += bytesEach
+				c.Graph.LastShadowProbeMs = nowMs
+				c.Graph.NextProbeAllowedMs = nowMs + 60.0
+				emittedCal = true
+			}
+		}
+		if emittedCal {
+			return outProbes
+		}
+	}
+
+	bwRef := c.Graph.ReferenceBwMbps(nowMs, nil)
+	bwDiff := c.Graph.HasBwDifferentiation(nowMs, nil)
+	hiThr, elimThr := 0.0, 0.0
+	if bwRef > 0.01 && bwDiff {
+		hiThr = 0.55 * bwRef
+		elimThr = 0.45 * bwRef
+	}
+
+	hiEdges := make(map[ScionEdge]struct{})
+	hiDisj := 0
+	if hiThr > 0.0 {
+		for _, ap := range active {
+			if ps, ok := c.Graph.PathStats[ap]; ok && ps.BWMeasured {
+				apBW := ps.BWMbps
+				if multiIf && ps.BWFromData && ps.PairBWObs > 0 && !ps.PairConfirmNeeded &&
+					(nowMs-ps.PairBWTs) <= 12000.0 && ps.PairBWMbps > apBW {
+					apBW = ps.PairBWMbps
+				}
+				if apBW >= hiThr {
+					ov := false
+					for _, ue := range c.PathCatalog[ap].UndirEdges {
+						if _, br := c.EBridge[ue]; !br {
+							if _, used := hiEdges[ue]; used {
+								ov = true
+								break
+							}
+						}
+					}
+					if !ov {
+						hiDisj++
+						for _, ue := range c.PathCatalog[ap].UndirEdges {
+							if _, br := c.EBridge[ue]; !br {
+								hiEdges[ue] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	anyConfirm := false
+	for _, p := range explore {
+		if ps, ok := c.Graph.PathStats[p]; ok && ps.PairConfirmNeeded && (nowMs-ps.LastProbeMs) >= 120.0 {
+			anyConfirm = true
+			break
+		}
+	}
+
+	verifiedIfaces := make(map[uint32]struct{})
+	anyUnseenIface := false
+	if multiIf {
+		for _, p := range healthy {
+			ifID := c.PathCatalog[p].LocalIfaceID
+			if ifID == 0 {
+				continue
+			}
+			if ps, ok := c.Graph.PathStats[p]; ok && ps.Verified {
+				verifiedIfaces[ifID] = struct{}{}
+			}
+		}
+		for _, p := range explore {
+			ifID := c.PathCatalog[p].LocalIfaceID
+			if ifID > 0 {
+				if _, ok := verifiedIfaces[ifID]; !ok {
+					anyUnseenIface = true
+					break
+				}
+			}
+		}
+	}
+
+	targetDisj := c.Cfg.KMax
+	if profile.MaxKCap < targetDisj {
+		targetDisj = profile.MaxKCap
+	}
+	if 2 < targetDisj {
+		targetDisj = 2
+	}
+	needMore := anyConfirm || ((dstSent < edgeCap) && (anyUnseenIface || (!bwDiff && len(explore) >= 4) || (bwDiff && hiDisj < targetDisj)))
+	interval := 300.0
+	if needMore && dstSent < 96 {
+		interval = 60.0
+	}
+	if (nowMs - c.Graph.LastShadowProbeMs) < interval {
+		return outProbes
+	}
+	if !needMore && hiDisj >= targetDisj {
+		c.Graph.NextProbeAllowedMs = nowMs + 1200.0
+		return outProbes
+	}
+	c.Graph.NextProbeAllowedMs = nowMs + interval
+
 	if dstSent >= coldCap && float64(shadowBytesSent+bytesEach) > 0.01*float64(db) {
 		return outProbes
 	}
@@ -2681,6 +3115,7 @@ func (c *SapexV4Controller) maybeProbe(
 		burst = 4
 	}
 	testedTick := make(map[ScionEdge]struct{})
+	probedIfTick := make(map[uint32]struct{})
 	for b := 0; b < burst; b++ {
 		bestP := -1
 		bestSc := -1e18
@@ -2770,6 +3205,13 @@ func (c *SapexV4Controller) maybeProbe(
 					sc += 400.0
 				}
 			}
+			if multiIf && pi.LocalIfaceID > 0 {
+				_, verIf := verifiedIfaces[pi.LocalIfaceID]
+				_, prbIf := probedIfTick[pi.LocalIfaceID]
+				if !verIf && !prbIf {
+					sc += 3000.0
+				}
+			}
 			if sc > bestSc {
 				bestSc = sc
 				bestP = p
@@ -2783,6 +3225,9 @@ func (c *SapexV4Controller) maybeProbe(
 		outProbes = append(outProbes, ProbeOrder{PathID: bestP, PacketPair: usePair, PairSize: pairSz})
 		c.Graph.ShadowProbesSent++
 		c.Graph.DstShadowProbesSent[dstAS]++
+		if multiIf && c.PathCatalog[bestP].LocalIfaceID > 0 {
+			probedIfTick[c.PathCatalog[bestP].LocalIfaceID] = struct{}{}
+		}
 		for _, e := range c.PathCatalog[bestP].DirEdges {
 			ee := c.Graph.GetEdge(e)
 			ee.LastProbeMs = nowMs
@@ -3175,9 +3620,199 @@ func (c *SapexV4Controller) applyDisjointExoneration(pi, pj int, nowMs float64) 
 	}
 }
 
+// isTierADisjoint checks Layer-0 strict Tier-A topological disjointness (distinct OS NIC +
+// distinct SrcAS + zero shared border edges + zero shared transit ASes). Fails closed when LocalIfaceID == 0.
+func (c *SapexV4Controller) isTierADisjoint(pi, pj int) bool {
+	p1, ok1 := c.PathCatalog[pi]
+	p2, ok2 := c.PathCatalog[pj]
+	if !ok1 || !ok2 {
+		return false
+	}
+	if p1.DstAS != p2.DstAS {
+		return false
+	}
+	if p1.LocalIfaceID == 0 || p2.LocalIfaceID == 0 || p1.LocalIfaceID == p2.LocalIfaceID {
+		return false
+	}
+	s1, s2 := p1.SrcAS(), p2.SrcAS()
+	if s1 == 0 || s2 == 0 || s1 == s2 {
+		return false
+	}
+	a, b := 0, 0
+	for a < len(p1.UndirEdges) && b < len(p2.UndirEdges) {
+		if p1.UndirEdges[a] == p2.UndirEdges[b] {
+			return false
+		}
+		if p1.UndirEdges[a].Less(p2.UndirEdges[b]) {
+			a++
+		} else {
+			b++
+		}
+	}
+	// Exact non-destination AS disjointness (s1 != s2 already checked above; also rejects
+	// Path B transiting through Path A's SrcAS and vice versa!).
+	for _, as1 := range p1.ASes {
+		if as1 == p1.DstAS {
+			continue
+		}
+		for _, as2 := range p2.ASes {
+			if as2 == p2.DstAS {
+				continue
+			}
+			if as1 == as2 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (c *SapexV4Controller) pathMinRttMs(pid int) float64 {
+	ps, ok := c.Graph.PathStats[pid]
+	if !ok {
+		return 40.0
+	}
+	if ps.MinRTTWin.HasVal() {
+		return ps.MinRTTWin.Value(ps.SRTTMs)
+	}
+	return ps.SRTTMs
+}
+
+type slowVetoEval struct {
+	valid  bool
+	vetoed bool
+	owdR   float64
+	ecnR   float64
+}
+
+func tailObsFrac(tr ringTrace, nO int) float64 {
+	if nO <= 0 || len(tr.obsCov) < nO {
+		return 0.0
+	}
+	off := len(tr.obsCov) - nO
+	cnt := 0
+	for i := off; i < len(tr.obsCov); i++ {
+		if tr.obsCov[i] != 0 {
+			cnt++
+		}
+	}
+	return float64(cnt) / float64(nO)
+}
+
+func (c *SapexV4Controller) evalSlowPassiveVeto(pi, pj int, nowMs, dRTT, thresh float64) slowVetoEval {
+	var ev slowVetoEval
+	if dRTT > 350.0 {
+		return ev
+	}
+	tiO := c.extractPassiveRing(pi, nowMs, 600)
+	tjO := c.extractPassiveRing(pj, nowMs, 600)
+	nO := len(tiO.owd)
+	if len(tjO.owd) < nO {
+		nO = len(tjO.owd)
+	}
+	if nO < 450 || tailObsFrac(tiO, nO) < 0.75 || tailObsFrac(tjO, nO) < 0.75 {
+		return ev
+	}
+	maxLagT := int(math.Round((dRTT + 120.0) / 10.0))
+	if maxLagT < 18 {
+		maxLagT = 18
+	}
+	if maxLagT > 35 {
+		maxLagT = 35
+	}
+	r100Owd := MaxAllLagSlowCorr(tiO.owd, tjO.owd, maxLagT, 10, 0.02)
+	r200Owd := MaxAllLagSlowCorr(tiO.owd, tjO.owd, maxLagT, 20, 0.02)
+	f100Owd := !math.IsNaN(r100Owd) && !math.IsInf(r100Owd, 0)
+	f200Owd := !math.IsNaN(r200Owd) && !math.IsInf(r200Owd, 0)
+	owdPow := f100Owd || f200Owd
+	if owdPow {
+		mx := -1.0
+		if f100Owd && r100Owd > mx {
+			mx = r100Owd
+		}
+		if f200Owd && r200Owd > mx {
+			mx = r200Owd
+		}
+		ev.owdR = mx
+	}
+	ecnPow := false
+	ecnOog := false
+	if c.Cfg.AllowECN {
+		mei, mej := 0.0, 0.0
+		offI := len(tiO.ecn) - nO
+		offJ := len(tjO.ecn) - nO
+		for k := 0; k < nO; k++ {
+			mei += tiO.ecn[offI+k]
+			mej += tjO.ecn[offJ+k]
+		}
+		mei /= float64(nO)
+		mej /= float64(nO)
+		if mei >= 0.01 && mej >= 0.01 {
+			r100E := MaxAllLagSlowCorr(tiO.ecn, tjO.ecn, maxLagT, 10, 0.0025)
+			r200E := MaxAllLagSlowCorr(tiO.ecn, tjO.ecn, maxLagT, 20, 0.0025)
+			f100E := !math.IsNaN(r100E) && !math.IsInf(r100E, 0)
+			f200E := !math.IsNaN(r200E) && !math.IsInf(r200E, 0)
+			ecnPow = f100E || f200E
+			if ecnPow {
+				mx := -1.0
+				if f100E && r100E > mx {
+					mx = r100E
+				}
+				if f200E && r200E > mx {
+					mx = r200E
+				}
+				ev.ecnR = mx
+			}
+			ecnOog = HasOogSkewPeak(tiO.ecn, tjO.ecn, 0.005, 0.0025)
+		}
+	}
+	oogHit := HasOogSkewPeak(tiO.owd, tjO.owd, 0.04, 0.02) || ecnOog
+	if oogHit {
+		ev.valid = true
+		ev.vetoed = true
+		return ev
+	}
+	if !owdPow && !ecnPow {
+		return ev
+	}
+	ev.valid = true
+	ev.vetoed = (owdPow && ev.owdR >= thresh) || (ecnPow && ev.ecnR >= thresh)
+	return ev
+}
+
 func (c *SapexV4Controller) stepHybridSbd(active []int, nowMs float64) {
 	if c.Cfg.SbdAlgo == SbdDisabled || c.Cfg.SbdAlgo == SbdOracle || len(active) < 2 {
 		return
+	}
+
+	// v4.1 (CE-10): Continuous 1-second passive revocation guard on active Tier-A soft exoneration leases!
+	if c.Cfg.RK.EnableIfaceAwareSbd {
+		for i := 0; i < len(active); i++ {
+			for j := i + 1; j < len(active); j++ {
+				pi, pj := active[i], active[j]
+				trk, ok := c.Graph.PairSBD[MakePathPairKey(pi, pj)]
+				if !ok {
+					continue
+				}
+				if trk.State == SbdExoneratedDisjoint && trk.IsSoftExon &&
+					nowMs < trk.StateExpiryMs && (nowMs-trk.LastSoftRevokeChkMs) >= 1000.0 {
+					trk.LastSoftRevokeChkMs = nowMs
+					dRTT := math.Abs(c.pathEstRTT(pi) - c.pathEstRTT(pj))
+					ev := c.evalSlowPassiveVeto(pi, pj, nowMs, dRTT, c.Cfg.RK.SlowVetoThresh)
+					if ev.valid && ev.vetoed {
+						trk.State = SbdUnderpoweredUnknown
+						trk.StateExpiryMs = nowMs
+						trk.IsSoftExon = false
+						trk.SoftCleanStreak = 0
+						c.Graph.SoftExonRevokes++
+						c.Graph.SoftExonVetoes++
+						if nowMs < c.Graph.NextLockInAllowedMs {
+							c.Graph.NextLockInAllowedMs = nowMs
+						}
+					}
+				}
+			}
+		}
 	}
 	var cong []int
 	for _, p := range active {
@@ -3298,24 +3933,64 @@ func (c *SapexV4Controller) stepHybridSbd(active []int, nowMs float64) {
 	chipMs := clampFloat(math.Round(1.5*maxD0), 40.0, 60.0)
 	c.Graph.LastLockInChipMs = chipMs
 	ep := LockInEpoch{
-		L:            16,
-		Eps:          c.Cfg.RK.LockInEps,
-		ChipMs:       chipMs,
-		StartMs:      nowMs,
-		EndMs:        nowMs + 16.0*chipMs,
-		DrainMs:      math.Max(80.0, 1.3*maxSRTT),
-		AssignedRow:  make(map[int]int, 4),
-		AssignedSign: make(map[int]float64, 4),
+		L:                 16,
+		Eps:               c.Cfg.RK.LockInEps,
+		ChipMs:            chipMs,
+		StartMs:           nowMs,
+		EndMs:             nowMs + 16.0*chipMs,
+		DrainMs:           math.Max(80.0, 1.3*maxSRTT),
+		AssignedRow:       make(map[int]int, 4),
+		AssignedSign:      make(map[int]float64, 4),
+		PairBaseHalfChips: make(map[PathPairKey]int, 6),
 	}
-	rows := append([]int(nil), c.W16...)
-	c.Graph.RNG.Shuffle(rows)
 	kUse := len(cong)
 	if kUse > 4 {
 		kUse = 4
 	}
 	for idx := 0; idx < kUse; idx++ {
-		p := cong[idx]
-		ep.Paths = append(ep.Paths, p)
+		ep.Paths = append(ep.Paths, cong[idx])
+	}
+
+	// v4.1 (CE-10): Strictly F_{e-1}-predictable destination-aligned lag centering for Tier-A pairs!
+	// Snapshotted BEFORE drawing random Walsh rows or Rademacher signs -> exact E_{H0}[E] == 1.0!
+	if c.Cfg.RK.EnableIfaceAwareSbd {
+		maxExtraShiftMs := 0.0
+		for i := 0; i < len(ep.Paths); i++ {
+			for j := i + 1; j < len(ep.Paths); j++ {
+				pa, pb := ep.Paths[i], ep.Paths[j]
+				if pa > pb {
+					pa, pb = pb, pa
+				}
+				if c.isTierADisjoint(pa, pb) {
+					fwdDiffMs := clampFloat(0.5*(c.pathMinRttMs(pb)-c.pathMinRttMs(pa)), -240.0, 240.0)
+					baseHC := int(math.Round(fwdDiffMs / (0.5 * ep.ChipMs)))
+					if baseHC < -8 {
+						baseHC = -8
+					}
+					if baseHC > 8 {
+						baseHC = 8
+					}
+					ep.PairBaseHalfChips[PathPairKey{A: pa, B: pb}] = baseHC
+					absHC := baseHC
+					if absHC < 0 {
+						absHC = -absHC
+					}
+					shiftSpanMs := 0.5 * float64(absHC+2) * ep.ChipMs
+					if shiftSpanMs > maxExtraShiftMs {
+						maxExtraShiftMs = shiftSpanMs
+					}
+				}
+			}
+		}
+		if maxExtraShiftMs > 0.0 && maxExtraShiftMs+1.3*maxSRTT > ep.DrainMs {
+			ep.DrainMs = maxExtraShiftMs + 1.3*maxSRTT
+		}
+	}
+
+	rows := append([]int(nil), c.W16...)
+	c.Graph.RNG.Shuffle(rows)
+	for idx := 0; idx < kUse; idx++ {
+		p := ep.Paths[idx]
 		ep.AssignedRow[p] = rows[idx]
 		ep.AssignedSign[p] = float64(c.Graph.RNG.CoinSign())
 	}
@@ -3379,27 +4054,37 @@ func (c *SapexV4Controller) evalActiveLockIn(nowMs float64) {
 				}
 			}
 
+			pk := MakePathPairKey(pi, pj)
+			baseHC := 0
+			if bh, ok := ep.PairBaseHalfChips[pk]; ok {
+				if pi < pj {
+					baseHC = bh
+				} else {
+					baseHC = -bh
+				}
+			}
 			lags := trk.MpIJ.Lags()
 			eIJ := make([]float64, len(lags))
 			eJI := make([]float64, len(lags))
 			for li, lag := range lags {
 				eIJ[li], eJI[li] = 1.0, 1.0
-				shMs := 0.5 * float64(lag) * ep.ChipMs
+				effLag := baseHC + lag
+				shMs := 0.5 * float64(effLag) * ep.ChipMs
 				var ci, cj chipSeriesRaw
-				if lag == 0 {
+				if effLag == 0 {
 					ci, cj = ser0[pi], ser0[pj]
 				} else {
 					ci = c.extractChipsNonCircular(pi, ep.StartMs+shMs, ep.L, ep.ChipMs)
 					cj = c.extractChipsNonCircular(pj, ep.StartMs-shMs, ep.L, ep.ChipMs)
 				}
 				if ci.valid {
-					el := ComputeV4EValueShifted(ci.lvl, ci.mask, c.H16, rj, sj, poolIJ, nuisIJ, 0.08, ri, lag)
-					es := ComputeV4EValueShifted(ci.slp, ci.mask, c.H16, rj, sj, poolIJ, nuisIJ, 0.08, ri, lag)
+					el := ComputeV4EValueShifted(ci.lvl, ci.mask, c.H16, rj, sj, poolIJ, nuisIJ, 0.08, ri, effLag)
+					es := ComputeV4EValueShifted(ci.slp, ci.mask, c.H16, rj, sj, poolIJ, nuisIJ, 0.08, ri, effLag)
 					eIJ[li] = 0.15*el + 0.85*es
 				}
 				if cj.valid {
-					el := ComputeV4EValueShifted(cj.lvl, cj.mask, c.H16, ri, si, poolJI, nuisJI, 0.08, rj, -lag)
-					es := ComputeV4EValueShifted(cj.slp, cj.mask, c.H16, ri, si, poolJI, nuisJI, 0.08, rj, -lag)
+					el := ComputeV4EValueShifted(cj.lvl, cj.mask, c.H16, ri, si, poolJI, nuisJI, 0.08, rj, -effLag)
+					es := ComputeV4EValueShifted(cj.slp, cj.mask, c.H16, ri, si, poolJI, nuisJI, 0.08, rj, -effLag)
 					eJI[li] = 0.15*el + 0.85*es
 				}
 			}
@@ -3408,7 +4093,8 @@ func (c *SapexV4Controller) evalActiveLockIn(nowMs float64) {
 			xPair := 0.5 * (wIJ + wJI)
 
 			if xPair >= activeThresh {
-				if trk.State != SbdShared {
+				wasNotShared := trk.State != SbdShared
+				if wasNotShared {
 					c.Graph.LockInConfirmedPairs++
 					if c.Graph.FirstSBDConfirmMs < 0.0 {
 						c.Graph.FirstSBDConfirmMs = nowMs
@@ -3416,10 +4102,19 @@ func (c *SapexV4Controller) evalActiveLockIn(nowMs float64) {
 				}
 				trk.State = SbdShared
 				trk.StateExpiryMs = nowMs + 24000.0
+				trk.IsSoftExon = false
+				trk.SoftCleanStreak = 0
 				if c.applySharedLocalization(pi, pj, nowMs) {
 					reCurate = true
 				}
+				if wasNotShared && c.isTierADisjoint(pi, pj) {
+					reCurate = true
+				}
 			} else {
+				if trk.State == SbdExoneratedDisjoint && trk.IsSoftExon && nowMs >= trk.StateExpiryMs {
+					trk.IsSoftExon = false
+					trk.SoftCleanStreak = 0
+				}
 				spi := c.Graph.getSelfPower(pi)
 				spj := c.Graph.getSelfPower(pj)
 				recentMeanLogE := func(dq []float64) float64 {
@@ -3467,40 +4162,91 @@ func (c *SapexV4Controller) evalActiveLockIn(nowMs float64) {
 				rmsJ := medianSlice(spj.RecentRMS)
 				rmsParity := (rmsJ <= 1.7*math.Max(rmsI, 0.25)) && (rmsI <= 1.7*math.Max(rmsJ, 0.25))
 				dRTT := math.Abs(c.pathEstRTT(pi) - c.pathEstRTT(pj))
-				noContradict := wIJ < 4.0 && wJI < 4.0 &&
-					trk.MpIJ.MaxLagWealth() < 40.0 && trk.MpJI.MaxLagWealth() < 40.0 &&
-					dRTT <= 1.0*ep.ChipMs
+				isTierA := c.Cfg.RK.EnableIfaceAwareSbd && c.isTierADisjoint(pi, pj)
+				maxCoveredSkew := 1.0 * ep.ChipMs
+				if isTierA {
+					absHC := baseHC
+					if absHC < 0 {
+						absHC = -absHC
+					}
+					maxCoveredSkew = 0.5 * float64(absHC+2) * ep.ChipMs
+				}
+				activeQuiet := wIJ < 4.0 && wJI < 4.0 &&
+					trk.MpIJ.MaxLagWealth() < 40.0 && trk.MpJI.MaxLagWealth() < 40.0
+				noContradict := activeQuiet && (dRTT <= maxCoveredSkew)
 				oogOk := false
 				if spIOk && spJOk && rmsParity && noContradict && trk.MpIJ.Steps() >= 2 {
 					tiO := c.extractPassiveRing(pi, nowMs, 600)
 					tjO := c.extractPassiveRing(pj, nowMs, 600)
-					if len(tiO.owd) >= 244 && len(tjO.owd) >= 244 &&
-						tiO.obsFrac >= 0.85 && tjO.obsFrac >= 0.85 &&
+					nO := len(tiO.owd)
+					if len(tjO.owd) < nO {
+						nO = len(tjO.owd)
+					}
+					if nO >= 244 && tailObsFrac(tiO, nO) >= 0.85 && tailObsFrac(tjO, nO) >= 0.85 &&
 						!HasOogSkewPeak(tiO.owd, tjO.owd, 0.04, 0.02) {
 						ecnOog := false
 						if c.Cfg.AllowECN {
 							mei, mej := 0.0, 0.0
-							for _, x := range tiO.ecn {
-								mei += x
+							offI := len(tiO.ecn) - nO
+							offJ := len(tjO.ecn) - nO
+							for k := 0; k < nO; k++ {
+								mei += tiO.ecn[offI+k]
+								mej += tjO.ecn[offJ+k]
 							}
-							for _, x := range tjO.ecn {
-								mej += x
-							}
-							mei /= float64(len(tiO.ecn))
-							mej /= float64(len(tjO.ecn))
+							mei /= float64(nO)
+							mej /= float64(nO)
 							if mei >= 0.01 && mej >= 0.01 && HasOogSkewPeak(tiO.ecn, tjO.ecn, 0.005, 0.0025) {
 								ecnOog = true
 							}
 						}
-						oogOk = !ecnOog
+						if !ecnOog {
+							if baseHC != 0 {
+								evH := c.evalSlowPassiveVeto(pi, pj, nowMs, dRTT, c.Cfg.RK.SlowVetoThresh)
+								oogOk = evH.valid && !evH.vetoed
+							} else {
+								oogOk = true
+							}
+						}
 					}
 				}
-				if oogOk {
+
+				// v4.1 (CE-10): Layer 2 Tier-A soft exoneration (veto-only multi-scale 100/200ms OWD/ECN + 2-epoch hysteresis)
+				softExonOk := false
+				if !oogOk && isTierA && trk.MpIJ.Steps() >= 2 && activeQuiet {
+					ev := c.evalSlowPassiveVeto(pi, pj, nowMs, dRTT, c.Cfg.RK.SlowVetoThresh)
+					if ev.valid {
+						if !ev.vetoed {
+							trk.SoftCleanStreak++
+							if trk.SoftCleanStreak >= 2 {
+								softExonOk = true
+							}
+						} else {
+							trk.SoftCleanStreak = 0
+							c.Graph.SoftExonVetoes++
+						}
+					} else {
+						trk.SoftCleanStreak = 0
+					}
+				} else if !oogOk {
+					trk.SoftCleanStreak = 0
+				}
+
+				if oogOk || softExonOk {
 					if trk.State != SbdExoneratedDisjoint {
 						c.Graph.ExoneratedDisjointPairs++
 					}
+					if softExonOk {
+						c.Graph.SoftExoneratedPairs++
+					}
 					trk.State = SbdExoneratedDisjoint
-					trk.StateExpiryMs = nowMs + 20000.0
+					trk.IsSoftExon = !oogOk && softExonOk
+					trk.LastSoftRevokeChkMs = nowMs
+					if oogOk {
+						trk.SoftCleanStreak = 0
+						trk.StateExpiryMs = nowMs + 20000.0
+					} else {
+						trk.StateExpiryMs = nowMs + 10000.0
+					}
 					c.applyDisjointExoneration(pi, pj, nowMs)
 				} else {
 					anyUnk = true

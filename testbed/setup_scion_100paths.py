@@ -142,7 +142,19 @@ def teardown(workdir):
         run(f"sudo ip netns del as{key} 2>/dev/null || true", check=False)
     run("sudo ip netns del as101_l4s 2>/dev/null || true", check=False)
     run("sudo ip netns del as101_rtr 2>/dev/null || true", check=False)
-    for dev in ("v101_l4s", "vl4s_101", "v101_rtr", "vrtr_101", "vrtr_l4s", "vl4s_rtr"):
+    run("sudo ip netns del ue_dual 2>/dev/null || true", check=False)
+    run("sudo ip netns del wifi_comp 2>/dev/null || true", check=False)
+    run("sudo ip netns del cell_comp 2>/dev/null || true", check=False)
+    run("sudo ip netns del as201_rtr 2>/dev/null || true", check=False)
+    run("sudo ip netns del as201_dst 2>/dev/null || true", check=False)
+    run("sudo ip netns del as201_comp 2>/dev/null || true", check=False)
+    for dev in (
+        "v101_l4s", "vl4s_101", "v101_rtr", "vrtr_101", "vrtr_l4s", "vl4s_rtr",
+        "v_ue_wifi", "v101_ue", "v_ue_5g", "v102_ue",
+        "v_wcmp", "v101_wcmp", "v_ccmp", "v102_ccmp",
+        "v201_rtr", "vrtr_201", "vrtr_201dst", "v201dst_rtr",
+        "vrtr_201cmp", "v201cmp_rtr",
+    ):
         run(f"sudo ip link del {dev} 2>/dev/null || true", check=False)
     for a, _, _, b, _, _, _, _, _, _ in LINKS:
         run(f"sudo ip link del v{a}_{b} 2>/dev/null || true", check=False)
@@ -284,6 +296,64 @@ def configure_profile(profile):
         apply_tc("as101", "v101_113", 12, 6, aqm="tbf")
         for a, b, d in (("101", "110", 6), ("110", "120", 6), ("120", "130", 6), ("130", "140", 6), ("140", "201", 6)):
             apply_tc(f"as{a}", f"v{a}_{b}", d, 55, aqm="tbf")
+    elif profile == "mobile_wifi_5g_disjoint":
+        # v4.1 L13: Real dual-NIC UE (ue_dual): Wi-Fi (as101->110, 30M 65p FIFO + CUBIC)
+        # + 5G (as102->112, 25M 150p FIFO + non-reordering Linux netem slot 2-16ms RLC/TXOP burst jitter + CUBIC),
+        # with uncongested 65M transit core so Wi-Fi and 5G traverse completely disjoint paths and bottlenecks!
+        for a, _, _, b, _, _, _, d, r, aqm in LINKS:
+            apply_tc(f"as{a}", f"v{a}_{b}", 3, 65, aqm="tbf", limit_override=350)
+            apply_tc(f"as{b}", f"v{b}_{a}", 3, 65, aqm="tbf", limit_override=350)
+        for b in ("111", "112", "113"):
+            apply_tc("as101", f"v101_{b}", 12, 5, aqm="tbf", limit_override=65)
+            apply_tc(f"as{b}", f"v{b}_101", 12, 5, aqm="tbf", limit_override=65)
+        for ns, dev in (("ue_dual", "v_ue_wifi"), ("as101", "v101_ue"), ("ue_dual", "v_ue_5g"), ("as102", "v102_ue"),
+                        ("as101", "v101_wcmp"), ("as102", "v102_ccmp"), ("as201_rtr", "vrtr_201cmp"),
+                        ("as201_rtr", "vrtr_201dst"), ("as201_dst", "v201dst_rtr")):
+            run(f"sudo ip netns exec {ns} tc qdisc del dev {dev} root 2>/dev/null || true", check=False)
+        # Wi-Fi ISP access bottleneck (30M 65p FIFO on as101->as110, ~32 ms RTT)
+        apply_tc("as101", "v101_110", 4, 30, aqm="tbf", limit_override=65)
+        apply_tc("as110", "v110_101", 4, 30, aqm="tbf", limit_override=120)
+        # Dedicated Wi-Fi competitor (wifi_comp -> as101 -> as110): zero sender-local netem, fq pacing, 32 ms RTT parity!
+        run("sudo ip netns exec wifi_comp tc qdisc replace dev v_wcmp root fq quantum 1514 initial_quantum 1514")
+        run("sudo ip netns exec as101 tc qdisc add dev v101_wcmp root netem delay 24ms rate 200mbit limit 500")
+        # 5G cellular access bottleneck (25M 150p FIFO + FIFO-ordered 2-16 ms slot burst jitter on as102->as112, ~70 ms RTT)
+        run("sudo ip netns exec as102 tc qdisc del dev v102_112 root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as102 tc qdisc add dev v102_112 root netem delay 20ms slot 2ms 16ms packets 48 rate 25mbit limit 150")
+        run("sudo ip netns exec as112 tc qdisc del dev v112_102 root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as112 tc qdisc add dev v112_102 root netem delay 18ms rate 25mbit limit 150")
+        # Dedicated 5G competitor (cell_comp -> as102 -> as112): zero sender-local netem, fq pacing, ~70 ms RTT parity!
+        run("sudo ip netns exec cell_comp tc qdisc replace dev v_ccmp root fq quantum 1514 initial_quantum 1514")
+        run("sudo ip netns exec as102 tc qdisc add dev v102_ccmp root netem delay 24ms rate 200mbit limit 500")
+    elif profile == "mobile_wifi_5g_dst_bn":
+        # v4.1 L14: Identical dual-NIC UE (as101 Wi-Fi 85M + as102 5G 75M with slot burst jitter) converging onto
+        # a shared 40M 120p FIFO bottleneck inside Destination AS 201 (as201_rtr:vrtr_201dst)!
+        for a, _, _, b, _, _, _, d, r, aqm in LINKS:
+            apply_tc(f"as{a}", f"v{a}_{b}", 3, 85, aqm="tbf", limit_override=400)
+            apply_tc(f"as{b}", f"v{b}_{a}", 3, 85, aqm="tbf", limit_override=400)
+        for b in ("111", "112", "113"):
+            apply_tc("as101", f"v101_{b}", 12, 5, aqm="tbf", limit_override=65)
+            apply_tc(f"as{b}", f"v{b}_101", 12, 5, aqm="tbf", limit_override=65)
+        for ns, dev in (("ue_dual", "v_ue_wifi"), ("as101", "v101_ue"), ("ue_dual", "v_ue_5g"), ("as102", "v102_ue"),
+                        ("as101", "v101_wcmp"), ("as102", "v102_ccmp"), ("as201_rtr", "vrtr_201cmp")):
+            run(f"sudo ip netns exec {ns} tc qdisc del dev {dev} root 2>/dev/null || true", check=False)
+        apply_tc("as101", "v101_110", 4, 85, aqm="tbf", limit_override=400)
+        apply_tc("as110", "v110_101", 4, 85, aqm="tbf", limit_override=400)
+        run("sudo ip netns exec as102 tc qdisc del dev v102_112 root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as102 tc qdisc add dev v102_112 root netem delay 20ms slot 2ms 14ms packets 80 rate 75mbit limit 250")
+        run("sudo ip netns exec as112 tc qdisc del dev v112_102 root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as112 tc qdisc add dev v112_102 root netem delay 18ms rate 75mbit limit 250")
+        # Shared opaque Destination-AS 40 Mbps 160-pkt decoupled DropTail FIFO on as201_rtr:vrtr_201dst
+        # (same decoupled netem -> htb -> pfifo DropTail router model validated in cubic_fifo_45m_iso!).
+        run("sudo ip netns exec as201_rtr tc qdisc del dev vrtr_201dst root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as201_rtr tc qdisc add dev vrtr_201dst root handle 1: netem delay 2ms limit 1000")
+        run("sudo ip netns exec as201_rtr tc qdisc add dev vrtr_201dst parent 1: handle 10: htb default 1")
+        run("sudo ip netns exec as201_rtr tc class add dev vrtr_201dst parent 10: classid 10:1 htb rate 40mbit ceil 40mbit burst 16kb cburst 16kb")
+        run("sudo ip netns exec as201_rtr tc qdisc add dev vrtr_201dst parent 10:1 handle 100: pfifo limit 160")
+        run("sudo ip netns exec as201_dst tc qdisc del dev v201dst_rtr root 2>/dev/null || true", check=False)
+        run("sudo ip netns exec as201_dst tc qdisc add dev v201dst_rtr root netem delay 2ms rate 100mbit limit 300")
+        # Dedicated Destination-AS competitor (as201_comp -> as201_rtr -> as201_dst): zero sender-local netem, fq pacing, 40 ms RTT!
+        run("sudo ip netns exec as201_comp tc qdisc replace dev v201cmp_rtr root fq quantum 1514 initial_quantum 1514")
+        run("sudo ip netns exec as201_rtr tc qdisc add dev vrtr_201cmp root netem delay 36ms rate 200mbit limit 500")
     print(f"Applied tc profile '{profile}'.")
 
 
@@ -476,7 +546,7 @@ connection = "{as_dir}/db/sd.trust.db"
 connection = "{as_dir}/db/sd.path.db"
 
 [sd]
-address = "127.0.0.1:30255"
+address = "{"0.0.0.0:30255" if key in ("101", "102") else "127.0.0.1:30255"}"
 """)
 
         with open(os.path.join(as_dir, "disp.toml"), "w") as f:
@@ -536,6 +606,118 @@ connection = "{l4s_dir}/db/sd.path.db"
 address = "127.0.0.1:30255"
 """)
 
+    # v4.1: Provision dual-NIC multi-homed UE netns (ue_dual -> as101 Wi-Fi & as102 5G) + Destination-AS
+    # routed bottleneck (as201 <-> as201_rtr <-> as201_dst) for real-SCION L13 & L14 validation!
+    run("sudo ip netns add ue_dual")
+    run("sudo ip netns exec ue_dual ip link set lo up")
+    run("sudo ip link add v_ue_wifi type veth peer name v101_ue")
+    run("sudo ip link add v_ue_5g type veth peer name v102_ue")
+    run("sudo ip link set v_ue_wifi netns ue_dual")
+    run("sudo ip link set v101_ue netns as101")
+    run("sudo ip link set v_ue_5g netns ue_dual")
+    run("sudo ip link set v102_ue netns as102")
+    run("sudo ip netns exec ue_dual ip addr add 10.250.1.1/30 dev v_ue_wifi")
+    run("sudo ip netns exec as101 ip addr add 10.250.1.2/30 dev v101_ue")
+    run("sudo ip netns exec ue_dual ip addr add 10.250.2.1/30 dev v_ue_5g")
+    run("sudo ip netns exec as102 ip addr add 10.250.2.2/30 dev v102_ue")
+    for ns, dev in (("ue_dual", "v_ue_wifi"), ("as101", "v101_ue"), ("ue_dual", "v_ue_5g"), ("as102", "v102_ue")):
+        run(f"sudo ip netns exec {ns} ip link set {dev} up")
+        run(f"sudo ip netns exec {ns} ethtool -K {dev} tso off gso off gro off 2>/dev/null || true", check=False)
+    for ns in ("ue_dual", "as101", "as102", "as110", "as112"):
+        run(f"sudo ip netns exec {ns} sysctl -q -w net.ipv4.conf.all.rp_filter=0", check=False)
+        run(f"sudo ip netns exec {ns} sysctl -q -w net.ipv4.conf.default.rp_filter=0", check=False)
+    run("sudo ip netns exec as101 sysctl -q -w net.ipv4.ip_forward=1")
+    run("sudo ip netns exec as102 sysctl -q -w net.ipv4.ip_forward=1")
+    run("sudo ip netns exec ue_dual ip route replace 10.101.0.1/32 via 10.250.1.2 dev v_ue_wifi")
+    run("sudo ip netns exec ue_dual ip route replace 10.102.0.1/32 via 10.250.2.2 dev v_ue_5g")
+
+    # Dedicated L13 routed competitors (wifi_comp -> as101 -> as110; cell_comp -> as102 -> as112):
+    # eliminates sender-local netem TSQ/NET_XMIT_DROP artifacts and matches SAPEX Wi-Fi/5G RTTs!
+    run("sudo ip netns add wifi_comp")
+    run("sudo ip netns add cell_comp")
+    run("sudo ip netns exec wifi_comp ip link set lo up")
+    run("sudo ip netns exec cell_comp ip link set lo up")
+    run("sudo ip link add v_wcmp type veth peer name v101_wcmp")
+    run("sudo ip link add v_ccmp type veth peer name v102_ccmp")
+    run("sudo ip link set v_wcmp netns wifi_comp")
+    run("sudo ip link set v101_wcmp netns as101")
+    run("sudo ip link set v_ccmp netns cell_comp")
+    run("sudo ip link set v102_ccmp netns as102")
+    run("sudo ip netns exec wifi_comp ip addr add 10.250.3.1/30 dev v_wcmp")
+    run("sudo ip netns exec as101 ip addr add 10.250.3.2/30 dev v101_wcmp")
+    run("sudo ip netns exec cell_comp ip addr add 10.250.4.1/30 dev v_ccmp")
+    run("sudo ip netns exec as102 ip addr add 10.250.4.2/30 dev v102_ccmp")
+    for ns, dev in (("wifi_comp", "v_wcmp"), ("as101", "v101_wcmp"), ("cell_comp", "v_ccmp"), ("as102", "v102_ccmp")):
+        run(f"sudo ip netns exec {ns} ip link set {dev} up")
+        run(f"sudo ip netns exec {ns} ethtool -K {dev} tso off gso off gro off 2>/dev/null || true", check=False)
+    for ns, dev in (("wifi_comp", "v_wcmp"), ("cell_comp", "v_ccmp")):
+        run(f"sudo ip netns exec {ns} ip link set dev {dev} gso_max_segs 1 gso_max_size 1514 2>/dev/null || true", check=False)
+        run(f"sudo ip netns exec {ns} sysctl -q -w net.ipv4.tcp_min_tso_segs=1 net.ipv4.tcp_no_metrics_save=1", check=False)
+        run(f"sudo ip netns exec {ns} sysctl -q -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0", check=False)
+    run("sudo ip netns exec wifi_comp ip route replace 10.200.2.0/30 via 10.250.3.2 dev v_wcmp")
+    run("sudo ip netns exec as110 ip route replace 10.250.3.0/30 via 10.200.2.1 dev v110_101")
+    run("sudo ip netns exec cell_comp ip route replace 10.200.1.0/30 via 10.250.4.2 dev v_ccmp")
+    run("sudo ip netns exec as112 ip route replace 10.250.4.0/30 via 10.200.1.1 dev v112_102")
+
+    run("sudo ip netns add as201_rtr")
+    run("sudo ip netns add as201_dst")
+    run("sudo ip netns add as201_comp")
+    run("sudo ip netns exec as201_rtr ip link set lo up")
+    run("sudo ip netns exec as201_dst ip link set lo up")
+    run("sudo ip netns exec as201_comp ip link set lo up")
+    run("sudo ip netns exec as201_rtr sysctl -q -w net.ipv4.ip_forward=1")
+    run("sudo ip netns exec as201 sysctl -q -w net.ipv4.ip_forward=1")
+    for ns in ("as201", "as201_rtr", "as201_dst", "as201_comp"):
+        run(f"sudo ip netns exec {ns} sysctl -q -w net.ipv4.conf.all.rp_filter=0", check=False)
+        run(f"sudo ip netns exec {ns} sysctl -q -w net.ipv4.conf.default.rp_filter=0", check=False)
+    run("sudo ip link add v201_rtr type veth peer name vrtr_201")
+    run("sudo ip link add vrtr_201dst type veth peer name v201dst_rtr")
+    run("sudo ip link add vrtr_201cmp type veth peer name v201cmp_rtr")
+    run("sudo ip link set v201_rtr netns as201")
+    run("sudo ip link set vrtr_201 netns as201_rtr")
+    run("sudo ip link set vrtr_201dst netns as201_rtr")
+    run("sudo ip link set v201dst_rtr netns as201_dst")
+    run("sudo ip link set vrtr_201cmp netns as201_rtr")
+    run("sudo ip link set v201cmp_rtr netns as201_comp")
+    run("sudo ip netns exec as201 ip addr add 10.201.200.1/30 dev v201_rtr")
+    run("sudo ip netns exec as201_rtr ip addr add 10.201.200.2/30 dev vrtr_201")
+    run("sudo ip netns exec as201_rtr ip addr add 10.201.201.1/30 dev vrtr_201dst")
+    run("sudo ip netns exec as201_dst ip addr add 10.201.201.2/30 dev v201dst_rtr")
+    run("sudo ip netns exec as201_rtr ip addr add 10.201.202.1/30 dev vrtr_201cmp")
+    run("sudo ip netns exec as201_comp ip addr add 10.201.202.2/30 dev v201cmp_rtr")
+    for ns, dev in (("as201", "v201_rtr"), ("as201_rtr", "vrtr_201"), ("as201_rtr", "vrtr_201dst"), ("as201_dst", "v201dst_rtr"),
+                    ("as201_rtr", "vrtr_201cmp"), ("as201_comp", "v201cmp_rtr")):
+        run(f"sudo ip netns exec {ns} ip link set {dev} up")
+        run(f"sudo ip netns exec {ns} ethtool -K {dev} tso off gso off gro off 2>/dev/null || true", check=False)
+    run("sudo ip netns exec as201_comp ip link set dev v201cmp_rtr gso_max_segs 1 gso_max_size 1514 2>/dev/null || true", check=False)
+    run("sudo ip netns exec as201_comp sysctl -q -w net.ipv4.tcp_min_tso_segs=1 net.ipv4.tcp_no_metrics_save=1", check=False)
+    run("sudo ip netns exec as201 ip route replace 10.201.201.0/30 via 10.201.200.2 dev v201_rtr")
+    run("sudo ip netns exec as201_rtr ip route replace 10.201.0.1/32 via 10.201.200.1 dev vrtr_201")
+    run("sudo ip netns exec as201_dst ip route replace 10.201.200.0/30 via 10.201.201.1 dev v201dst_rtr")
+    run("sudo ip netns exec as201_dst ip route replace 10.201.0.1/32 via 10.201.201.1 dev v201dst_rtr")
+    run("sudo ip netns exec as201_dst ip route replace 10.201.202.0/30 via 10.201.201.1 dev v201dst_rtr")
+    run("sudo ip netns exec as201_comp ip route replace 10.201.201.0/30 via 10.201.202.1 dev v201cmp_rtr")
+    dst201_dir = os.path.join(workdir, "as201_dst")
+    os.makedirs(os.path.join(dst201_dir, "db"), exist_ok=True)
+    with open(os.path.join(dst201_dir, "sd.toml"), "w") as f:
+        f.write(f"""
+[general]
+id = "sd-201-dst"
+config_dir = "{os.path.join(workdir, 'as201')}"
+
+[log.console]
+level = "error"
+
+[trust_db]
+connection = "{dst201_dir}/db/sd.trust.db"
+
+[path_db]
+connection = "{dst201_dir}/db/sd.path.db"
+
+[sd]
+address = "127.0.0.1:30255"
+""")
+
     log_dir = os.path.join(workdir, "logs")
     os.makedirs(log_dir, exist_ok=True)
     for key in ASES:
@@ -555,8 +737,13 @@ address = "127.0.0.1:30255"
         f"--config {l4s_dir}/sd.toml > {log_dir}/as101_l4s_sd.log 2>&1 &",
         check=True,
     )
+    run(
+        f"sudo ip netns exec as201_dst nohup {os.path.join(bin_dir, 'sciond')} "
+        f"--config {dst201_dir}/sd.toml > {log_dir}/as201_dst_sd.log 2>&1 &",
+        check=True,
+    )
 
-    print(f"Started {len(ASES) * 4 + 1} real SCION v0.11 daemons across {len(ASES) + 2} Linux netns ({len(LINKS) + 2} veth links). Waiting 12s for beaconing...")
+    print(f"Started {len(ASES) * 4 + 2} real SCION v0.11 daemons across {len(ASES) + 8} Linux netns ({len(LINKS) + 9} veth links). Waiting 12s for beaconing...")
     time.sleep(12.0)
 
     scion_cli = os.path.join(bin_dir, "scion")

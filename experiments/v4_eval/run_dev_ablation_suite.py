@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SAPEX-NG v4.0 Phase B Development, Matched-Baseline & Occam's Razor Ablation Runner.
+SAPEX-NG v4.1 Phase B Development, Matched-Baseline & Occam's Razor Ablation Runner.
 
 Runs strictly on the labeled DEV suite (NEVER touches S-HELDOUT!).
 Designed for 128-240 parallel workers on 256-core gpuserver using the optimized
@@ -54,6 +54,10 @@ def build_jobs(mode: str, n_seeds: int):
         add("T2-3", "vs_bbr3_fifo", ["sapex_v4"], max(1, min(n_seeds, 2)))
         add("T2-4", "iid_3pct", ["sapex_v4"], max(1, min(n_seeds, 3)))
         add("T2-4", "leo_handover", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-4", "wifi_5g_disjoint", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-4", "wifi_5g_disjoint", ["sapex_v4"], max(1, min(n_seeds, 2)), ["--ablate=iface_aware"], "ablate=iface_aware")
+        add("T2-4", "wifi_5g_dst_bn", ["sapex_v4"], max(1, min(n_seeds, 2)))
+        add("T2-4", "wifi_5g_dst_bn", ["sapex_v4"], max(1, min(n_seeds, 2)), ["--ablate=iface_aware"], "ablate=iface_aware")
         add("T2-5", "tp_transit", ["sapex_v4"], max(1, min(n_seeds, 3)))
         add("T2-5", "fp_i3a_sync", ["sapex_v4"], max(1, min(n_seeds, 3)))
         add("T2-6", "n500_gem", ["sapex_v4"], max(1, min(n_seeds, 2)))
@@ -95,6 +99,8 @@ def build_jobs(mode: str, n_seeds: int):
             add("T2-3", sc, ["sapex_v4", "mp_bbrv3_uncoupled", "mpquic_olia", "mp_balia", "oracle_sbd"], n_seeds)
         for sc in ["wifi_80211ax", "iid_3pct", "ge_fading", "leo_handover", "cap_swing", "tbf_policer"]:
             add("T2-4", sc, ["sapex_v4", "mp_bbrv3_uncoupled", "mpquic_olia", "leocc_sp", "bbrv3_sp", "sp_cubic"], n_seeds)
+        for sc in ["wifi_5g_disjoint", "wifi_5g_dst_bn"]:
+            add("T2-4", sc, ["sapex_v4", "mp_bbrv3_uncoupled", "mpquic_olia", "rfc8382_sbd", "oracle_sbd"], n_seeds)
         for sc in ["tp_src", "tp_transit", "tp_dst", "tp_asym_pre", "fp_i3a_sync", "fp_uncong_bridge", "vis_boundary"]:
             add("T2-5", sc, ["sapex_v4", "rfc8382_sbd", "umcc_sbd"], max(n_seeds, 10))
         for sc in ["n3", "n5", "n500_gem", "n500_collapse"]:
@@ -131,6 +137,8 @@ def build_jobs(mode: str, n_seeds: int):
             ("T2-4", "leo_handover", "p2_handover", n_seeds),
             ("T2-10", "wrx_128_skew10", "wrx_gate", n_seeds),
             ("T2-2", "l4s_codel", "l4s_fallback", n_seeds),
+            ("T2-4", "wifi_5g_disjoint", "iface_aware", n_seeds),
+            ("T2-4", "wifi_5g_dst_bn", "iface_aware", n_seeds),
         ]
         for sc, sub, ab, ab_seeds in abl_matrix:
             add(sc, sub, ["sapex_v4"], ab_seeds, [f"--ablate={ab}"], f"ablate={ab}")
@@ -149,11 +157,15 @@ def build_jobs(mode: str, n_seeds: int):
             ("wrx_safety=0.95", ["--wrx_safety=0.95"]),
             ("b_slew=0.16", ["--b_slew=0.16"]),
             ("b_slew=0.28", ["--b_slew=0.28"]),
+            ("slow_veto_thresh=0.27", ["--slow_veto_thresh=0.27"]),
+            ("slow_veto_thresh=0.45", ["--slow_veto_thresh=0.45"]),
         ]
         probe_cases = [
             ("T2-2", "deep_fifo"),
             ("T2-3", "vs_bbr3_fifo"),
             ("T2-4", "iid_3pct"),
+            ("T2-4", "wifi_5g_disjoint"),
+            ("T2-4", "wifi_5g_dst_bn"),
             ("T2-5", "tp_transit"),
             ("T2-5", "fp_i3a_sync"),
             ("T2-6", "n500_gem"),
@@ -307,7 +319,7 @@ def main():
     args = ap.parse_args()
 
     jobs = build_jobs(args.mode, args.seeds)
-    print(f"[SAPEX-NG v4.0 {args.mode.upper()}] Launching {len(jobs)} ns-3.49 jobs across {args.workers} workers...", flush=True)
+    print(f"[SAPEX-NG v4.1 {args.mode.upper()}] Launching {len(jobs)} ns-3.49 jobs across {args.workers} workers...", flush=True)
     t0 = time.time()
     records, errors = [], []
     with ThreadPoolExecutor(max_workers=args.workers) as ex:

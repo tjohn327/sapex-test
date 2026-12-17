@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-SAPEX-NG v4.0 — Phase B Live 19-AS Linux/SCION Testbed Evaluation & Controlled
+SAPEX-NG v4.1 — Phase B Live 19-AS Linux/SCION Testbed Evaluation & Controlled
 Parameter-Matched ns-3.49 vs. Linux Emulation Reconciliation Suite.
 
-Runs the production Go `sapex-ng` v4.0 binary (powered by go-sapex/pkg/v4core)
+Runs the production Go `sapex-ng` v4.1 binary (powered by go-sapex/pkg/v4core)
 over 76+ real SCION v0.11 daemons across 19+ Linux network namespaces shaped by
 real Linux kernel tc qdiscs (netem, tbf, fq_codel, codel, RFC 9332 dualpi2),
 and reconciles parameter-matched pairs directly against ns-3.49 `sapex_v4_shootout`.
@@ -103,6 +103,12 @@ def ensure_servers():
         f"-local 10.101.201.2:33000 -sciond 127.0.0.1:30255 "
         f"</dev/null >{log_dir}/server_as101_l4s.log 2>&1 &'"
     )
+    run(
+        f"sudo ip netns exec as201_dst sh -c 'nohup {SAPEX_BIN} -server "
+        f"-local 10.201.201.2:33000 -sciond 127.0.0.1:30255 "
+        f"</dev/null >{log_dir}/server_as201_dst.log 2>&1 &'",
+        check=False,
+    )
     time.sleep(0.7)
 
 
@@ -123,6 +129,10 @@ def run_client(
     local_ip,
     algo,
     remote="1-ff00:0:201,10.201.0.1:33000",
+    sciond="127.0.0.1:30255",
+    local2="",
+    sciond2="",
+    no_iface_aware=False,
     mode="cc",
     tclass="bulk",
     scmp="off",
@@ -142,10 +152,12 @@ def run_client(
     seed=42,
 ):
     w_flag = f" -warmup {warmup}" if warmup > 0 else ""
+    d2_flag = f" -local2 {local2}:0 -sciond2 {sciond2}" if (local2 and sciond2) else ""
+    nia_flag = " -no-iface-aware=true" if no_iface_aware else ""
     cmd = (
         f"sudo ip netns exec {ns} {SAPEX_BIN} "
         f"-local {local_ip}:0 -remote {remote} "
-        f"-sciond 127.0.0.1:30255 -algo {algo} -mode {mode} "
+        f"-sciond {sciond}{d2_flag}{nia_flag} -algo {algo} -mode {mode} "
         f"-class {tclass} -scmp {scmp} "
         f"-l4s={'true' if l4s else 'false'} -deadline-ms {deadline_ms} "
         f"-allow-rxts={'true' if allow_rxts else 'false'} "
@@ -163,7 +175,7 @@ def run_client(
 
 def run_iperf3_bg(server_ns, server_ip, client_ns, duration=14, cc="cubic", port=5201, overlap_slice=(2, 12), mss=0):
     out = {"mbps": 0.0, "full_mbps": 0.0, "retransmits": 0}
-    run(f"sudo ip netns exec {server_ns} pkill -x iperf3 || true", check=False)
+    run(f"sudo pkill -f '[i]perf3 -s -1 -p {port} ' || true", check=False)
     run(f"sudo ip netns exec {client_ns} sysctl -q -w net.ipv4.tcp_no_metrics_save=1 || true", check=False)
     run(f"sudo ip netns exec {client_ns} ip tcp_metrics flush || true", check=False)
     srv = subprocess.Popen(
@@ -414,7 +426,7 @@ def exp_RECONCILE(results):
         [x["metrics"]["share_pct"] for x in sim_4],
         [x["share_pct"] for x in live_4],
         sim_4, live_4,
-        notes="SAPEX-NG v4.0 (K=1, P5->P4 CUBIC) vs TCP CUBIC on 45Mbps 30ms RTT deep FIFO",
+        notes="SAPEX-NG v4.1 (K=1, P5->P4 CUBIC) vs TCP CUBIC on 45Mbps 30ms RTT deep FIFO",
         post_sim_vals=[x["metrics"]["share_pct"] for x in sim_4_iso],
         post_live_vals=[x["share_pct"] for x in live_4_iso],
         post_sim_raw=sim_4_iso,
@@ -449,7 +461,7 @@ def exp_RECONCILE(results):
         [x["metrics"]["share_pct"] for x in sim_5],
         [x["share_pct"] for x in live_5],
         sim_5, live_5,
-        notes="SAPEX-NG v4.0 vs TCP CUBIC on 45Mbps 30ms RTT FQ-CoDel (target 5ms, interval 50ms, ECN)",
+        notes="SAPEX-NG v4.1 vs TCP CUBIC on 45Mbps 30ms RTT FQ-CoDel (target 5ms, interval 50ms, ECN)",
     )
 
     # 6. TCP BBR Coexistence on 45 Mbps Deep FIFO (30ms RTT)
@@ -472,7 +484,7 @@ def exp_RECONCILE(results):
             "bbr_fifo_45m", "share_pct",
             sim_6_vals, live_6_vals,
             sim_6, live_6,
-            notes="SAPEX-NG v4.0 vs TCP BBR on 45Mbps 30ms RTT deep FIFO (directly reconciled <=10%)",
+            notes="SAPEX-NG v4.1 vs TCP BBR on 45Mbps 30ms RTT deep FIFO (directly reconciled <=10%)",
         )
     else:
         sim_6_iso = run_ns3_reconcile_trials("bbr_fifo_45m_iso", seeds_hi)
@@ -529,7 +541,7 @@ def exp_RECONCILE(results):
             "bbr_fifo_45m", "share_pct",
             sim_6_vals, live_6_vals,
             sim_6, live_6,
-            notes="SAPEX-NG v4.0 vs TCP BBR on 45Mbps 30ms RTT deep FIFO",
+            notes="SAPEX-NG v4.1 vs TCP BBR on 45Mbps 30ms RTT deep FIFO",
             post_sim_vals=[x["metrics"]["share_pct"] for x in sim_6_iso],
             post_live_vals=[x["share_pct"] for x in live_6_iso],
             post_sim_raw=sim_6_iso,
@@ -593,11 +605,12 @@ def exp_RECONCILE(results):
     set_profile("hidden_gems")
     recon_manifest = {
         "schema_version": 1,
-        "core_version": "sapex-ng-v4.0",
+        "core_version": "sapex-ng-v4.1",
         "git_commit": git_head_commit(),
         "matched_pairs": pairs_summary,
     }
-    with open(os.path.join(RECON_DIR, "SIM_LIVE_RECONCILIATION.json"), "w") as f:
+    recon_manifest_out = os.path.join(os.path.dirname(os.path.abspath(OUT_JSON)), "SIM_LIVE_RECONCILIATION.json")
+    with open(recon_manifest_out, "w") as f:
         json.dump(recon_manifest, f, indent=2)
     results["RECONCILE"] = recon_manifest
 
@@ -1085,6 +1098,108 @@ def exp_L12(results):
     results["L12_live_overhead_summary"] = summary
 
 
+def exp_L13(results):
+    print("\n=== [L13] v4.1 Dual-NIC Real SCION Disjoint Wi-Fi + 5G Jitter (ue_dual -> as101 + as102 -> as201) ===")
+    set_profile("mobile_wifi_5g_disjoint")
+    l13 = {}
+    configs = [
+        ("sapex-v4", "sapex-v4", False),
+        ("sapex-v4_no_iface", "sapex-v4", True),
+        ("mp-bbrv3-uncoupled", "mp-bbrv3-uncoupled", False),
+        ("mpquic-olia", "mpquic-olia", False),
+        ("rfc8382-sbd", "rfc8382-sbd", False),
+    ]
+    for label, algo, no_if in configs:
+        recs = []
+        for t in range(3):
+            th1, bg1 = run_iperf3_bg("as110", "10.200.2.2", "wifi_comp", duration=26, cc="cubic", port=5211, overlap_slice=(6, 24))
+            th2, bg2 = run_iperf3_bg("as112", "10.200.1.2", "cell_comp", duration=26, cc="cubic", port=5212, overlap_slice=(6, 24))
+            time.sleep(0.5)
+            rep = run_client(
+                "ue_dual",
+                "10.250.1.1",
+                algo,
+                remote="1-ff00:0:201,10.201.0.1:33000",
+                sciond="10.101.0.1:30255",
+                local2="10.250.2.1",
+                sciond2="10.102.0.1:30255",
+                no_iface_aware=no_if,
+                tclass="bulk",
+                pkts=0,
+                rwnd=4096,
+                k=2,
+                dur=24.0,
+                warmup=6.0,
+                seed=710 + t,
+            )
+            th1.join()
+            th2.join()
+            inc_tot = bg1.get("mbps", 0.0) + bg2.get("mbps", 0.0)
+            gp = rep.get("steady_goodput_mbps", rep["goodput_mbps"])
+            sh = 100.0 * gp / max(0.01, gp + inc_tot)
+            recs.append({"sapex": rep, "wifi_cubic": bg1, "cell_cubic": bg2, "steady_mbps": round(gp, 2), "share_pct": round(sh, 1)})
+        l13[label] = recs
+        print(
+            f"  [L13 Disjoint] {label:20s}: SteadyGp={mean([x['steady_mbps'] for x in recs]):5.2f}M "
+            f"IncTot={mean([x['wifi_cubic'].get('mbps', 0.0) + x['cell_cubic'].get('mbps', 0.0) for x in recs]):5.2f}M "
+            f"Share={mean([x['share_pct'] for x in recs]):4.1f}% "
+            f"SoftEx={mean([x['sapex'].get('sbd_soft_exonerated', 0) for x in recs]):4.1f} "
+            f"FP={sum(1 for x in recs if x['sapex'].get('lockin_confirmations', 0) > 0)}/3"
+        )
+    set_profile("hidden_gems")
+    results["L13_dual_nic_mobile_disjoint"] = l13
+
+
+def exp_L14(results):
+    print("\n=== [L14] v4.1 Dual-NIC Real SCION Shared Destination-AS 40M FIFO Counterexample (ue_dual -> as201_dst) ===")
+    set_profile("mobile_wifi_5g_dst_bn")
+    l14 = {}
+    configs = [
+        ("sapex-v4", "sapex-v4", False),
+        ("sapex-v4_no_iface", "sapex-v4", True),
+        ("mp-bbrv3-uncoupled", "mp-bbrv3-uncoupled", False),
+        ("mpquic-olia", "mpquic-olia", False),
+        ("rfc8382-sbd", "rfc8382-sbd", False),
+    ]
+    for label, algo, no_if in configs:
+        recs = []
+        for t in range(3):
+            th, bg = run_iperf3_bg("as201_dst", "10.201.201.2", "as201_comp", duration=26, cc="cubic", port=5215, overlap_slice=(6, 24))
+            time.sleep(0.5)
+            rep = run_client(
+                "ue_dual",
+                "10.250.1.1",
+                algo,
+                remote="1-ff00:0:201,10.201.201.2:33000",
+                sciond="10.101.0.1:30255",
+                local2="10.250.2.1",
+                sciond2="10.102.0.1:30255",
+                no_iface_aware=no_if,
+                tclass="bulk",
+                pkts=0,
+                rwnd=4096,
+                k=2,
+                dur=24.0,
+                warmup=6.0,
+                seed=750 + t,
+            )
+            th.join()
+            gp = rep.get("steady_goodput_mbps", rep["goodput_mbps"])
+            cg = bg.get("mbps", 0.0)
+            sh = 100.0 * gp / max(0.01, gp + cg)
+            recs.append({"sapex": rep, "dest_cubic": bg, "steady_mbps": round(gp, 2), "share_pct": round(sh, 1)})
+        l14[label] = recs
+        print(
+            f"  [L14 Dest-BN ] {label:20s}: SteadyGp={mean([x['steady_mbps'] for x in recs]):5.2f}M "
+            f"DestCUBIC={mean([x['dest_cubic'].get('mbps', 0.0) for x in recs]):5.2f}M "
+            f"Share={mean([x['share_pct'] for x in recs]):4.1f}% "
+            f"SoftEx={mean([x['sapex'].get('sbd_soft_exonerated', 0) for x in recs]):4.1f} "
+            f"Vetoes={mean([x['sapex'].get('sbd_soft_vetoes', 0) for x in recs]):4.1f}"
+        )
+    set_profile("hidden_gems")
+    results["L14_dual_nic_mobile_dst_bn"] = l14
+
+
 EXPS = {
     "RECONCILE": exp_RECONCILE,
     "L1": exp_L1,
@@ -1099,6 +1214,8 @@ EXPS = {
     "L10": exp_L10,
     "L11": exp_L11,
     "L12": exp_L12,
+    "L13": exp_L13,
+    "L14": exp_L14,
 }
 
 
@@ -1140,14 +1257,14 @@ def main():
     elif args.part == "live1":
         todo = ["L1", "L2", "L3", "L4", "L5"]
     elif args.part == "live2":
-        todo = ["L6", "L7", "L8", "L9", "L10", "L11", "L12"]
+        todo = ["L6", "L7", "L8", "L9", "L10", "L11", "L12", "L13", "L14"]
     elif args.part == "live":
-        todo = ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9", "L10", "L11", "L12"]
+        todo = ["L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9", "L10", "L11", "L12", "L13", "L14"]
     else:
         todo = list(EXPS.keys())
 
     results["meta"] = {
-        "core_version": "sapex-ng-v4.0",
+        "core_version": "sapex-ng-v4.1",
         "git_commit": git_head_commit(),
         "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -1157,7 +1274,7 @@ def main():
         with open(OUT_JSON, "w") as f:
             json.dump(results, f, indent=2)
 
-    print(f"\nSaved SAPEX-NG v4.0 live SCION testbed results ({', '.join(todo)}) to {OUT_JSON}")
+    print(f"\nSaved SAPEX-NG v4.1 live SCION testbed results ({', '.join(todo)}) to {OUT_JSON}")
 
 
 if __name__ == "__main__":

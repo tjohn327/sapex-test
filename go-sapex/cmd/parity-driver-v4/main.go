@@ -111,15 +111,21 @@ func main() {
 			lastProbes = nil
 			causalQ = make(map[int]float64)
 			lastSilence = -1
-		case "PATH":
-			expV := parseFloat(toks[3])
+		case "PATH", "PATH_IF":
+			var localIf uint32
+			off := 0
+			if toks[0] == "PATH_IF" {
+				localIf = uint32(parseUint64(toks[3]))
+				off = 1
+			}
+			expV := parseFloat(toks[3+off])
 			expMs := expV
 			if expV < 0 {
 				expMs = math.Inf(1)
 			}
-			nEdges := parseInt(toks[7])
+			nEdges := parseInt(toks[7+off])
 			edges := make([]v4core.ScionEdge, 0, nEdges)
-			idx := 8
+			idx := 8 + off
 			for i := 0; i < nEdges; i++ {
 				edges = append(edges, v4core.ScionEdge{
 					ASU: uint32(parseUint64(toks[idx])),
@@ -132,11 +138,12 @@ func main() {
 			pendingPaths = append(pendingPaths, v4core.ScionPathInfo{
 				PathID:          parseInt(toks[1]),
 				DstAS:           uint32(parseUint64(toks[2])),
+				LocalIfaceID:    localIf,
 				DirEdges:        edges,
 				ExpiryMs:        expMs,
-				StaticLatencyMs: parseFloat(toks[4]),
-				StaticBWMbps:    parseFloat(toks[5]),
-				MTU:             uint16(parseUint64(toks[6])),
+				StaticLatencyMs: parseFloat(toks[4+off]),
+				StaticBWMbps:    parseFloat(toks[5+off]),
+				MTU:             uint16(parseUint64(toks[6+off])),
 			})
 		case "END_PATHS":
 			ctrl.SetPaths(pendingPaths)
@@ -365,13 +372,16 @@ func main() {
 			for _, st := range ctrl.CCState {
 				p3Revokes += st.P3Guard.RevokeCount
 			}
-			fmt.Fprintf(out, `],"sbd":[%d,%d,%d,%d,%d,%d],"bw_upper_cnt":%d,"max_cl_nc":%d,"p4_cnt":%d,"p3_revokes":%d,"unk_f_min":%s,"cbr_scale":%s,"strat_n":%d,"strat_head":[`,
+			fmt.Fprintf(out, `],"sbd":[%d,%d,%d,%d,%d,%d],"soft_sbd":[%d,%d,%d],"bw_upper_cnt":%d,"max_cl_nc":%d,"p4_cnt":%d,"p3_revokes":%d,"unk_f_min":%s,"cbr_scale":%s,"strat_n":%d,"strat_head":[`,
 				ctrl.Graph.LockInEpochsRun,
 				ctrl.Graph.LockInConfirmedPairs,
 				ctrl.Graph.PassiveConfirmedPairs,
 				ctrl.Graph.ExoneratedDisjointPairs,
 				ctrl.Graph.SBDSBLAvoidances,
 				ctrl.Graph.PassiveEvals,
+				ctrl.Graph.SoftExoneratedPairs,
+				ctrl.Graph.SoftExonVetoes,
+				ctrl.Graph.SoftExonRevokes,
 				bwUpperCnt,
 				maxClNc,
 				p4Cnt,

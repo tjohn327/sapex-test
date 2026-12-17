@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SAPEX-NG v4.0 — Post-Freeze Strictly Unseen Held-Out, Multi-Flow Scale (M=1..100),
+SAPEX-NG v4.1 — Post-Freeze Strictly Unseen Held-Out, Multi-Flow Scale (M=1..100),
 Simultaneous Combined-Impairment, Lifetime SBD FWER, and Publication T2-1..T2-10 Suite.
 
 Enforces Hard Invariant #4:
@@ -106,6 +106,10 @@ def build_jobs(heldout_seed: int, parts: set[str]):
             add("S-HELDOUT", "unseen_rand_disjoint", algo, s20, {"heldout_seed": heldout_seed})
         for algo in ("sapex_v4", "dpp_v32", "greedy_disjoint", "random_probe", "oracle_path", "mp_bbrv3_uncoupled", "mpquic_olia"):
             add("S-HELDOUT", "unseen_rand_n500", algo, s20, {"heldout_seed": heldout_seed})
+        for sub in ("unseen_rand_mobile_disjoint", "unseen_rand_mobile_dst_bn"):
+            for algo in ("sapex_v4", "mp_bbrv3_uncoupled", "mpquic_olia", "rfc8382_sbd", "oracle_sbd"):
+                add("S-HELDOUT", sub, algo, s20, {"heldout_seed": heldout_seed})
+            add("S-HELDOUT", sub, "sapex_v4", s20, {"heldout_seed": heldout_seed, "ablate": "iface_aware"})
 
     if "scale" in parts:
         # Strictly non-overlapping held-out seeds (101..105 / 101..103; zero overlap with DEV seeds 1..5!)
@@ -170,6 +174,10 @@ def build_jobs(heldout_seed: int, parts: set[str]):
                 if algo == "leocc_sp" and sub not in ("leo_handover", "iid_3pct"):
                     continue
                 add("T2-4", sub, algo, s10)
+        for sub in ("wifi_5g_disjoint", "wifi_5g_dst_bn"):
+            for algo in ("sapex_v4", "mp_bbrv3_uncoupled", "mpquic_olia", "rfc8382_sbd", "oracle_sbd"):
+                add("T2-4", sub, algo, s10)
+            add("T2-4", sub, "sapex_v4", s10, {"ablate": "iface_aware"})
         # T2-5: SBD TP & FP
         for sub in ("tp_src", "tp_transit", "tp_dst", "tp_asym_pre", "fp_i3a_sync", "fp_uncong_bridge"):
             for algo in ("sapex_v4", "rfc8382_sbd", "umcc_sbd", "oracle_sbd"):

@@ -168,23 +168,27 @@ func ComputeV4EValueShiftedWithRMS(
 		nuis = append(nuis, nv)
 	}
 	if lagHalfChips != 0 {
-		dir := -1
-		if lagHalfChips > 0 {
-			dir = 1
-		}
-		addShifted := func(nr int) {
-			if nr < 0 || nr >= len(H) || len(nuis)+2 >= lObs {
+		kLo := int(math.Floor(0.5 * float64(lagHalfChips)))
+		halfOdd := (lagHalfChips % 2) != 0
+		addShift := func(nr, sh int) {
+			if sh == 0 || nr < 0 || nr >= len(H) || len(nuis)+2 >= lObs {
 				return
 			}
 			hLen := len(H[nr])
 			nvSh := make([]float64, lObs)
 			for i, k := range idx {
-				pos := k + dir
+				pos := k + sh
 				if pos >= 0 && pos < hLen {
 					nvSh[i] = float64(H[nr][pos])
 				}
 			}
 			nuis = append(nuis, nvSh)
+		}
+		addShifted := func(nr int) {
+			addShift(nr, kLo)
+			if halfOdd {
+				addShift(nr, kLo+1)
+			}
 		}
 		if selfRow >= 0 {
 			addShifted(selfRow)
@@ -398,14 +402,17 @@ func HasOogSkewPeak(si, sj []float64, minStdRaw, minStdSm float64) bool {
 	if nO < 244 {
 		return false
 	}
+	// Tail-align series (both end at end_bid = floor(now_ms / bucket_ms), preserving alignment on staggered joins!)
+	offI := len(si) - nO
+	offJ := len(sj) - nO
 	// (a) Raw 4-tick diff OOG peak (sharp narrow-queue / L4S spikes)
 	{
 		ld := nO - 4
 		di := make([]float64, ld)
 		dj := make([]float64, ld)
 		for i := 0; i < ld; i++ {
-			di[i] = si[i+4] - si[i]
-			dj[i] = sj[i+4] - sj[i]
+			di[i] = si[offI+i+4] - si[offI+i]
+			dj[i] = sj[offJ+i+4] - sj[offJ+i]
 		}
 		wo := ld / 3
 		if wo > 120 {
@@ -474,8 +481,8 @@ func HasOogSkewPeak(si, sj []float64, minStdRaw, minStdSm float64) bool {
 		sis := make([]float64, ns)
 		sjs := make([]float64, ns)
 		for i := 0; i < ns; i++ {
-			sis[i] = 0.25 * (si[i] + si[i+1] + si[i+2] + si[i+3])
-			sjs[i] = 0.25 * (sj[i] + sj[i+1] + sj[i+2] + sj[i+3])
+			sis[i] = 0.25 * (si[offI+i] + si[offI+i+1] + si[offI+i+2] + si[offI+i+3])
+			sjs[i] = 0.25 * (sj[offJ+i] + sj[offJ+i+1] + sj[offJ+i+2] + sj[offJ+i+3])
 		}
 		lds := ns - 4
 		dis := make([]float64, lds)
@@ -570,6 +577,105 @@ func HasOogSkewPeak(si, sj []float64, minStdRaw, minStdSm float64) bool {
 		}
 	}
 	return false
+}
+
+// MaxAllLagSlowCorr computes the all-lag max positive Pearson correlation of boxcar-smoothed
+// boxcar-lagged differences. Tail-aligned across staggered joins; returns math.NaN() when
+// boxTicks < 1, insufficient samples, or zero/sub-threshold variance on either series (Invariant #3).
+// Used STRICTLY as a passive veto on Tier-A soft exoneration (NEVER confirms Shared -> exact Theorem 1 FWER preserved!).
+func MaxAllLagSlowCorr(si, sj []float64, maxLagTicks, boxTicks int, minStd float64) float64 {
+	if boxTicks < 1 {
+		return math.NaN()
+	}
+	nO := len(si)
+	if len(sj) < nO {
+		nO = len(sj)
+	}
+	if nO < 200+2*boxTicks {
+		return math.NaN()
+	}
+	offI := len(si) - nO
+	offJ := len(sj) - nO
+	ns := nO - boxTicks + 1
+	sis := make([]float64, ns)
+	sjs := make([]float64, ns)
+	sumI, sumJ := 0.0, 0.0
+	for i := 0; i < boxTicks; i++ {
+		sumI += si[offI+i]
+		sumJ += sj[offJ+i]
+	}
+	sis[0] = sumI / float64(boxTicks)
+	sjs[0] = sumJ / float64(boxTicks)
+	for i := 1; i < ns; i++ {
+		sumI += si[offI+i+boxTicks-1] - si[offI+i-1]
+		sumJ += sj[offJ+i+boxTicks-1] - sj[offJ+i-1]
+		sis[i] = sumI / float64(boxTicks)
+		sjs[i] = sumJ / float64(boxTicks)
+	}
+	lds := ns - boxTicks
+	if lds < 120 {
+		return math.NaN()
+	}
+	di := make([]float64, lds)
+	dj := make([]float64, lds)
+	for i := 0; i < lds; i++ {
+		di[i] = sis[i+boxTicks] - sis[i]
+		dj[i] = sjs[i+boxTicks] - sjs[i]
+	}
+	ws := maxLagTicks
+	if ws < 12 {
+		ws = 12
+	}
+	if lds/3 < ws {
+		ws = lds / 3
+	}
+	cs := lds - 2*ws
+	if cs < 80 {
+		return math.NaN()
+	}
+	ma := 0.0
+	for i := 0; i < cs; i++ {
+		ma += di[ws+i]
+	}
+	ma /= float64(cs)
+	a := make([]float64, cs)
+	va := 0.0
+	for i := 0; i < cs; i++ {
+		a[i] = di[ws+i] - ma
+		va += a[i] * a[i]
+	}
+	sa := math.Sqrt(va / float64(cs))
+	if !(sa > minStd) {
+		return math.NaN()
+	}
+	best := -1.0
+	anyPowered := false
+	for sh := -ws; sh <= ws; sh++ {
+		b0 := ws + sh
+		mb := 0.0
+		for i := 0; i < cs; i++ {
+			mb += dj[b0+i]
+		}
+		mb /= float64(cs)
+		vb, dot := 0.0, 0.0
+		for i := 0; i < cs; i++ {
+			v := dj[b0+i] - mb
+			vb += v * v
+			dot += a[i] * v
+		}
+		sb := math.Sqrt(vb / float64(cs))
+		if sb > minStd {
+			anyPowered = true
+			rv := dot / (float64(cs) * sa * sb)
+			if rv > best {
+				best = rv
+			}
+		}
+	}
+	if !anyPowered {
+		return math.NaN()
+	}
+	return best
 }
 
 // Rfc8382Grouped implements the faithful RFC 8382 Sec 3.2-3.3 SBD baseline.

@@ -127,6 +127,7 @@ struct PathPairKeyHash {
 struct ScionPathInfo {
     int path_id = 0;
     uint32_t dst_as = 0;
+    uint32_t local_iface_id = 0;          // v4.1: local OS physical NIC index (0 = unknown/single -> fail-closed v4.0)
     std::vector<ScionEdge> dir_edges;
     std::vector<ScionEdge> undir_edges;   // sorted unique
     std::vector<uint32_t> ases;           // sorted unique
@@ -134,6 +135,8 @@ struct ScionPathInfo {
     double static_latency_ms = -1.0;      // <0 if absent
     double static_bw_mbps = -1.0;         // <0 if absent
     uint16_t mtu = 1500;
+
+    uint32_t SrcAS() const noexcept { return dir_edges.empty() ? 0u : dir_edges.front().as_u; }
 
     void Finalize() {
         undir_edges.clear();
@@ -653,21 +656,27 @@ inline double ComputeV4EValue(const std::vector<double>& y,
         for (size_t i = 0; i < l_obs; ++i) nv[i] = static_cast<double>(H[nr][idx[i]]);
         nuis.push_back(std::move(nv));
     }
-    // CE-1(b): At nonzero half-chip/full-chip shifts, project out adjacent-chip shifted columns
-    // H[nr][k + dir] for self_row AND all nuisance_rows (fixed prior to drawing target_row -> exact E_H0[E] == 1.0!).
+    // CE-1(b) & CE-10(d): At nonzero half-chip/full-chip shifts, project out floor-aligned shifted
+    // columns H[nr][k + k_lo] (and H[nr][k + k_lo + 1] if odd half-chip) for self_row AND all nuisance_rows
+    // (fixed prior to drawing target_row -> exact E_H0[E] == 1.0! Bit-identical to v4.0 for |lag| <= 2).
     if (lag_half_chips != 0) {
-        int dir = (lag_half_chips > 0) ? 1 : -1;
-        auto add_shifted = [&](int nr) {
-            if (nr < 0 || static_cast<size_t>(nr) >= H.size() || nuis.size() + 2 >= l_obs) return;
+        int k_lo = static_cast<int>(std::floor(0.5 * static_cast<double>(lag_half_chips)));
+        bool half_odd = ((lag_half_chips % 2) != 0);
+        auto add_shift = [&](int nr, int sh) {
+            if (sh == 0 || nr < 0 || static_cast<size_t>(nr) >= H.size() || nuis.size() + 2 >= l_obs) return;
             const size_t h_len = H[static_cast<size_t>(nr)].size();
             std::vector<double> nv_sh(l_obs, 0.0);
             for (size_t i = 0; i < l_obs; ++i) {
-                int pos = static_cast<int>(idx[i]) + dir;
+                int pos = static_cast<int>(idx[i]) + sh;
                 if (pos >= 0 && static_cast<size_t>(pos) < h_len) {
                     nv_sh[i] = static_cast<double>(H[static_cast<size_t>(nr)][static_cast<size_t>(pos)]);
                 }
             }
             nuis.push_back(std::move(nv_sh));
+        };
+        auto add_shifted = [&](int nr) {
+            add_shift(nr, k_lo);
+            if (half_odd) add_shift(nr, k_lo + 1);
         };
         if (self_row >= 0) add_shifted(self_row);
         for (int nr : nuisance_rows) {
@@ -803,13 +812,16 @@ inline bool HasOogSkewPeak(const std::vector<double>& si,
                            double min_std_sm = 0.02) {
     const int n_o = static_cast<int>(std::min(si.size(), sj.size()));
     if (n_o < 244) return false;
+    // Tail-align series (both end at end_bid = floor(now_ms / bucket_ms), preserving alignment on staggered joins!)
+    const size_t off_i = si.size() - static_cast<size_t>(n_o);
+    const size_t off_j = sj.size() - static_cast<size_t>(n_o);
     // (a) Raw 4-tick diff OOG peak (sharp narrow-queue / L4S spikes)
     {
         int ld = n_o - 4;
         std::vector<double> di(ld), dj(ld);
         for (int i = 0; i < ld; ++i) {
-            di[i] = si[i + 4] - si[i];
-            dj[i] = sj[i + 4] - sj[i];
+            di[i] = si[off_i + i + 4] - si[off_i + i];
+            dj[i] = sj[off_j + i + 4] - sj[off_j + i];
         }
         int wo = std::min(ld / 3, 120);
         int co = ld - 2 * wo;
@@ -852,8 +864,8 @@ inline bool HasOogSkewPeak(const std::vector<double>& si,
         if (ns < 241) return false;
         std::vector<double> sis(ns), sjs(ns);
         for (int i = 0; i < ns; ++i) {
-            sis[i] = 0.25 * (si[i] + si[i + 1] + si[i + 2] + si[i + 3]);
-            sjs[i] = 0.25 * (sj[i] + sj[i + 1] + sj[i + 2] + sj[i + 3]);
+            sis[i] = 0.25 * (si[off_i + i] + si[off_i + i + 1] + si[off_i + i + 2] + si[off_i + i + 3]);
+            sjs[i] = 0.25 * (sj[off_j + i] + sj[off_j + i + 1] + sj[off_j + i + 2] + sj[off_j + i + 3]);
         }
         int lds = ns - 4;
         std::vector<double> dis(lds), djs(lds);
@@ -920,6 +932,80 @@ inline bool HasOogSkewPeak(const std::vector<double>& si,
         }
     }
     return false;
+}
+
+// v4.1 (CE-10): All-lag slow-trend (boxcar + boxcar-lagged diff) max positive cross-correlation.
+// Tail-aligned across staggered joins; returns NaN (fail-closed unpowered!) when box_ticks < 1,
+// insufficient samples, or zero/sub-threshold variance on either series (Invariant #3).
+// Used STRICTLY as a passive veto on Tier-A soft exoneration (NEVER confirms Shared -> exact Theorem 1 FWER intact!).
+inline double MaxAllLagSlowCorr(const std::vector<double>& si,
+                                const std::vector<double>& sj,
+                                int max_lag_ticks = 25,
+                                int box_ticks = 10,
+                                double min_std = 0.02) {
+    const double kNaN = std::numeric_limits<double>::quiet_NaN();
+    if (box_ticks < 1) return kNaN;
+    const int n_o = static_cast<int>(std::min(si.size(), sj.size()));
+    if (n_o < 200 + 2 * box_ticks) return kNaN;
+    const size_t off_i = si.size() - static_cast<size_t>(n_o);
+    const size_t off_j = sj.size() - static_cast<size_t>(n_o);
+    const int ns = n_o - box_ticks + 1;
+    std::vector<double> sis(ns, 0.0), sjs(ns, 0.0);
+    double sum_i = 0.0, sum_j = 0.0;
+    for (int i = 0; i < box_ticks; ++i) {
+        sum_i += si[off_i + static_cast<size_t>(i)];
+        sum_j += sj[off_j + static_cast<size_t>(i)];
+    }
+    sis[0] = sum_i / static_cast<double>(box_ticks);
+    sjs[0] = sum_j / static_cast<double>(box_ticks);
+    for (int i = 1; i < ns; ++i) {
+        sum_i += si[off_i + static_cast<size_t>(i + box_ticks - 1)] - si[off_i + static_cast<size_t>(i - 1)];
+        sum_j += sj[off_j + static_cast<size_t>(i + box_ticks - 1)] - sj[off_j + static_cast<size_t>(i - 1)];
+        sis[static_cast<size_t>(i)] = sum_i / static_cast<double>(box_ticks);
+        sjs[static_cast<size_t>(i)] = sum_j / static_cast<double>(box_ticks);
+    }
+    const int lds = ns - box_ticks;
+    if (lds < 120) return kNaN;
+    std::vector<double> di(static_cast<size_t>(lds)), dj(static_cast<size_t>(lds));
+    for (int i = 0; i < lds; ++i) {
+        di[static_cast<size_t>(i)] = sis[static_cast<size_t>(i + box_ticks)] - sis[static_cast<size_t>(i)];
+        dj[static_cast<size_t>(i)] = sjs[static_cast<size_t>(i + box_ticks)] - sjs[static_cast<size_t>(i)];
+    }
+    int ws = std::min(lds / 3, std::max(12, max_lag_ticks));
+    int cs = lds - 2 * ws;
+    if (cs < 80) return kNaN;
+    double ma = 0.0;
+    for (int i = 0; i < cs; ++i) ma += di[static_cast<size_t>(ws + i)];
+    ma /= static_cast<double>(cs);
+    std::vector<double> a(static_cast<size_t>(cs));
+    double va = 0.0;
+    for (int i = 0; i < cs; ++i) {
+        a[static_cast<size_t>(i)] = di[static_cast<size_t>(ws + i)] - ma;
+        va += a[static_cast<size_t>(i)] * a[static_cast<size_t>(i)];
+    }
+    double sa = std::sqrt(va / static_cast<double>(cs));
+    if (!(sa > min_std)) return kNaN;
+    double best = -1.0;
+    bool any_powered = false;
+    for (int sh = -ws; sh <= ws; ++sh) {
+        int b0 = ws + sh;
+        double mb = 0.0;
+        for (int i = 0; i < cs; ++i) mb += dj[static_cast<size_t>(b0 + i)];
+        mb /= static_cast<double>(cs);
+        double vb = 0.0, dot = 0.0;
+        for (int i = 0; i < cs; ++i) {
+            double v = dj[static_cast<size_t>(b0 + i)] - mb;
+            vb += v * v;
+            dot += a[static_cast<size_t>(i)] * v;
+        }
+        double sb = std::sqrt(vb / static_cast<double>(cs));
+        if (sb > min_std) {
+            any_powered = true;
+            double rv = dot / (static_cast<double>(cs) * sa * sb);
+            if (rv > best) best = rv;
+        }
+    }
+    return any_powered ? best : kNaN;
 }
 
 // Faithful RFC 8382 (Hayes, Ferlin, Welzl) Sec 3.2-3.3 SBD Baseline (for matched evaluation!)
@@ -1025,6 +1111,7 @@ struct PathStats {
     double bw_mbps = 0.0;
     double bw_cur_mbps = 0.0;
     double pair_bw_mbps = 0.0;
+    double pair_bw_ts = -1e9;
     int pair_bw_obs = 0;
     bool pair_confirm_needed = false;
     bool bw_measured = false;
@@ -1078,6 +1165,7 @@ struct LockInEpoch {
     std::vector<int> paths;
     std::unordered_map<int, int> assigned_row;
     std::unordered_map<int, double> assigned_sign;
+    std::unordered_map<PathPairKey, int, PathPairKeyHash> pair_base_half_chips;  // v4.1 F_{e-1}-predictable dest-aligned center
 };
 
 struct PairSbdTracker {
@@ -1086,6 +1174,10 @@ struct PairSbdTracker {
     LagMixtureEProcess mp_ij{std::vector<int>{-2, -1, 0, 1, 2}};
     LagMixtureEProcess mp_ji{std::vector<int>{-2, -1, 0, 1, 2}};
     double last_pas_eval_ms = -1e9;  // Used strictly by matched RFC 8382 / UMCC baselines
+    // v4.1 Tier-A soft exoneration hysteresis & 1 s continuous revocation state
+    int soft_clean_streak = 0;
+    bool is_soft_exon = false;
+    double last_soft_revoke_chk_ms = -1e9;
 };
 
 struct PathSelfPower {
@@ -1121,6 +1213,9 @@ class ScaleFreeInterfaceGraph {
     int lockin_confirmed_pairs = 0;
     int passive_confirmed_pairs = 0;
     int exonerated_disjoint_pairs = 0;
+    int soft_exonerated_pairs = 0;
+    int soft_exon_vetoes = 0;
+    int soft_exon_revokes = 0;
     int sbd_sbl_avoidances = 0;
     double first_sbd_confirm_ms = -1.0;
 
@@ -1563,6 +1658,7 @@ class ScaleFreeInterfaceGraph {
             double bw_ref_now = ReferenceBwMbps(now_ms);
             if (ent.pair_bw_obs == 0) {
                 ent.pair_bw_mbps = eff_pair;
+                ent.pair_bw_ts = now_ms;
                 ent.pair_bw_obs = 1;
                 if (!ent.bw_from_data && bw_med_now > 0.01 && eff_pair > 1.50 * bw_med_now) {
                     // Anti-compression 2-probe min-filter (M3): confirm any dispersion spike
@@ -1583,6 +1679,7 @@ class ScaleFreeInterfaceGraph {
                 } else {
                     ent.pair_bw_mbps = 0.65 * ent.pair_bw_mbps + 0.35 * eff_pair;
                 }
+                ent.pair_bw_ts = now_ms;
                 ent.pair_bw_obs += 1;
                 if (!ent.bw_from_data) {
                     ent.bw_mbps = ent.pair_bw_mbps;
@@ -2207,12 +2304,14 @@ struct ResearchKnobs {
     bool enable_p2_handover = true;
     bool enable_wrx_gate = true;
     bool enable_l4s_fallback = true;
+    bool enable_iface_aware_sbd = true;
 
     // Perturbation knobs for Step 4 +/-25% sensitivity checks
     double sbd_alpha = 0.01;
     double lockin_eps = 0.16;
     double p4_deep_q_ratio = 1.00;
     double wrx_safety = 0.80;
+    double slow_veto_thresh = 0.36;
 };
 
 // --- Draft-Exact IETF BBRv3 (used by Uncoupled MP-BBRv3, Single-Path BBRv3, and LeoCC SP) ---
@@ -4388,11 +4487,27 @@ class SapexV4Controller {
         return 2.0 * PriorD0(path_catalog.at(p));
     }
 
+    bool HasMultipleLocalIfaces(const std::vector<int>& ids) const {
+        uint32_t first_if = 0;
+        for (int pid : ids) {
+            auto it = path_catalog.find(pid);
+            if (it == path_catalog.end() || it->second.local_iface_id == 0) continue;
+            if (first_if == 0) first_if = it->second.local_iface_id;
+            else if (it->second.local_iface_id != first_if) return true;
+        }
+        return false;
+    }
+
     std::vector<int> SelectStaticEdgeDisjoint(int k) const {
         std::vector<int> sel;
         if (all_candidate_ids.empty() || k <= 0) return sel;
+        const bool multi_if = HasMultipleLocalIfaces(all_candidate_ids);
         sel.push_back(all_candidate_ids[0]);
         std::set<ScionEdge> used;
+        std::unordered_set<uint32_t> used_if;
+        if (multi_if && path_catalog.at(sel[0]).local_iface_id > 0) {
+            used_if.insert(path_catalog.at(sel[0]).local_iface_id);
+        }
         for (const auto& ue : path_catalog.at(sel[0]).undir_edges) {
             if (!cached_e_bridge.count(ue)) used.insert(ue);
         }
@@ -4401,7 +4516,9 @@ class SapexV4Controller {
             for (int pid : all_candidate_ids) {
                 if (std::find(sel.begin(), sel.end(), pid) != sel.end()) continue;
                 int ov = 0;
-                for (const auto& ue : path_catalog.at(pid).undir_edges) {
+                const auto& pi = path_catalog.at(pid);
+                if (multi_if && pi.local_iface_id > 0 && used_if.count(pi.local_iface_id)) ++ov;
+                for (const auto& ue : pi.undir_edges) {
                     if (!cached_e_bridge.count(ue) && used.count(ue)) ++ov;
                 }
                 if (ov < best_ov) {
@@ -4412,6 +4529,9 @@ class SapexV4Controller {
             }
             if (best_p < 0) break;
             sel.push_back(best_p);
+            if (multi_if && path_catalog.at(best_p).local_iface_id > 0) {
+                used_if.insert(path_catalog.at(best_p).local_iface_id);
+            }
             for (const auto& ue : path_catalog.at(best_p).undir_edges) {
                 if (!cached_e_bridge.count(ue)) used.insert(ue);
             }
@@ -4513,10 +4633,19 @@ class SapexV4Controller {
                 }
             }
         }
+        const bool multi_if = HasMultipleLocalIfaces(pool);
         auto eff_rank_bw = [&](int p) {
             double b = PathEstBw(p, bw_ref);
+            auto pit = graph.path_stats.find(p);
+            // Multi-NIC active-incumbent capacity alignment (100% bypassed on single-NIC -> bit-identical v4.0):
+            // Compare capacity-to-capacity using fresh own Pathrate dispersion within 12 s TTL instead of
+            // comparing congested fair-share goodput against unloaded shadow dispersion!
+            if (multi_if && pit != graph.path_stats.end() && pit->second.bw_from_data &&
+                pit->second.pair_bw_obs > 0 && !pit->second.pair_confirm_needed &&
+                pit->second.pair_bw_mbps > b && (now_ms - pit->second.pair_bw_ts) <= 12000.0) {
+                b = pit->second.pair_bw_mbps;
+            }
             if (!e_bridge.empty() && bridge_coupled_ws.count(p) && sum_bridge_ws_bw > b) {
-                auto pit = graph.path_stats.find(p);
                 if (pit != graph.path_stats.end() && pit->second.bw_from_data) {
                     b = sum_bridge_ws_bw;
                 }
@@ -4597,14 +4726,108 @@ class SapexV4Controller {
 
         std::vector<int> cand_m;
         cand_m.reserve(24);
-        for (int p : ranked) {
-            if (cand_m.size() < 20) cand_m.push_back(p);
+        std::unordered_map<uint32_t, std::vector<int>> by_if;
+        if (multi_if) {
+            // Balanced round-robin per-NIC shortlist: prevents a single fast NIC from starving
+            // other physical NICs (e.g., 5G) out of the 20-candidate curation pool.
+            std::vector<uint32_t> if_order;
+            for (int p : ranked) {
+                uint32_t if_id = path_catalog.at(p).local_iface_id;
+                if (!by_if.count(if_id)) if_order.push_back(if_id);
+                by_if[if_id].push_back(p);
+            }
+            std::unordered_map<uint32_t, size_t> ptr;
+            bool progressed = true;
+            while (cand_m.size() < 20 && progressed) {
+                progressed = false;
+                for (uint32_t if_id : if_order) {
+                    if (cand_m.size() >= 20) break;
+                    auto& vec = by_if[if_id];
+                    size_t& idx = ptr[if_id];
+                    if (idx < vec.size()) {
+                        cand_m.push_back(vec[idx++]);
+                        progressed = true;
+                    }
+                }
+            }
+        } else {
+            for (int p : ranked) {
+                if (cand_m.size() < 20) cand_m.push_back(p);
+            }
         }
         // Keep current healthy anchor/working set members in polish pool for hysteresis stability
         for (int wp : working_set) {
             if (cand_m.size() < 24 && std::find(pool.begin(), pool.end(), wp) != pool.end() &&
                 std::find(cand_m.begin(), cand_m.end(), wp) == cand_m.end()) {
                 cand_m.push_back(wp);
+            }
+        }
+
+        auto is_pair_shared = [&](int a, int b) -> bool {
+            auto sit = graph.pair_sbd.find(PathPairKey(a, b));
+            return (sit != graph.pair_sbd.end() && sit->second.state == SbdState::Shared && now_ms < sit->second.state_expiry_ms);
+        };
+        auto dst_ingress_if = [](const ScionPathInfo& pi) -> uint64_t {
+            if (pi.dir_edges.empty()) return 0;
+            const auto& e = pi.dir_edges.back();
+            return (static_cast<uint64_t>(e.as_v) << 16) | static_cast<uint64_t>(e.if_v);
+        };
+        struct TierASharedInfo {
+            int count = 0;
+            std::unordered_set<uint64_t> egress_ifaces;
+            std::unordered_set<uint32_t> transit_ases;
+        };
+        auto collect_tier_a_shared = [&](int s, uint32_t target_if) -> TierASharedInfo {
+            TierASharedInfo info;
+            if (!multi_if || target_if == 0) return info;
+            for (const auto& kv : graph.pair_sbd) {
+                if (kv.second.state != SbdState::Shared || now_ms >= kv.second.state_expiry_ms) continue;
+                int other = (kv.first.a == s) ? kv.first.b : ((kv.first.b == s) ? kv.first.a : -1);
+                if (other < 0) continue;
+                auto oit = path_catalog.find(other);
+                if (oit == path_catalog.end() || oit->second.local_iface_id != target_if) continue;
+                if (!IsTierADisjoint(other, s)) continue;
+                info.count += 1;
+                const auto& opi = oit->second;
+                if (uint64_t dif = dst_ingress_if(opi); dif != 0) info.egress_ifaces.insert(dif);
+                uint32_t o_src = opi.SrcAS(), o_dst = opi.dst_as;
+                for (uint32_t a : opi.ases) {
+                    if (a != o_src && a != o_dst) info.transit_ases.insert(a);
+                }
+            }
+            return info;
+        };
+        // Egress-diverse candidate injection for bounded Tier-A rotation (multi_if only):
+        // Prevents clone-heavy catalogs from starving an unshared alternate DstAS border router out of cand_m!
+        if (multi_if && cfg.curation_algo != CurationAlgo::GreedyDisjoint) {
+            for (int wp : working_set) {
+                if (cand_m.size() >= 24) break;
+                auto wpit = path_catalog.find(wp);
+                if (wpit == path_catalog.end() || wpit->second.local_iface_id == 0) continue;
+                uint32_t wp_if = wpit->second.local_iface_id;
+                auto bit = by_if.find(wp_if);
+                if (bit == by_if.end()) continue;
+                uint64_t wp_dif = dst_ingress_if(wpit->second);
+                for (int s : working_set) {
+                    if (s == wp || cand_m.size() >= 24) continue;
+                    if (!IsTierADisjoint(wp, s) || !is_pair_shared(wp, s)) continue;
+                    if (collect_tier_a_shared(s, wp_if).count >= 2) continue;
+                    int alt_diff_eg = -1, alt_any = -1;
+                    for (int alt : bit->second) {
+                        if (std::find(cand_m.begin(), cand_m.end(), alt) != cand_m.end()) continue;
+                        if (is_pair_shared(alt, s)) continue;
+                        if (alt_any < 0) alt_any = alt;
+                        uint64_t a_dif = dst_ingress_if(path_catalog.at(alt));
+                        if (wp_dif != 0 && a_dif != 0 && a_dif != wp_dif) {
+                            alt_diff_eg = alt;
+                            break;
+                        }
+                    }
+                    int pick = (alt_diff_eg >= 0) ? alt_diff_eg : alt_any;
+                    if (pick >= 0 && cand_m.size() < 24) {
+                        cand_m.push_back(pick);
+                    }
+                }
             }
         }
 
@@ -4623,46 +4846,108 @@ class SapexV4Controller {
         }
         std::vector<int> sel = {cand_m[0]};
         std::set<ScionEdge> used;
-        for (const auto& ue : path_catalog.at(sel[0]).undir_edges) {
-            if (!e_bridge.count(ue)) used.insert(ue);
-        }
+        std::unordered_set<uint32_t> used_if;
+        std::unordered_set<uint32_t> used_transit_as;
+        auto record_sel_resources = [&](int pid) {
+            const auto& pi = path_catalog.at(pid);
+            if (multi_if && pi.local_iface_id > 0) used_if.insert(pi.local_iface_id);
+            for (const auto& ue : pi.undir_edges) {
+                if (!e_bridge.count(ue)) used.insert(ue);
+            }
+            if (multi_if) {
+                uint32_t dst_as = pi.dst_as;
+                for (uint32_t a : pi.ases) {
+                    if (a != dst_as) used_transit_as.insert(a);
+                }
+            }
+        };
+        record_sel_resources(sel[0]);
         while (static_cast<int>(sel.size()) < k_eff) {
             int best_p = -1;
             int best_ov = 1e9;
+            int best_sh_eg = 1e9;
             int best_tier = 1e9;
+            int best_as_ov = 1e9;
             double best_rtt = 1e18;
             size_t best_hops = 1e9;
             for (int p : cand_m) {
                 if (std::find(sel.begin(), sel.end(), p) != sel.end()) continue;
                 int ov = 0;
-                for (const auto& ue : path_catalog.at(p).undir_edges) {
+                int sh_egress_ov = 0;
+                const auto& pi_p = path_catalog.at(p);
+                uint32_t p_if = pi_p.local_iface_id;
+                // Hop-0 physical NIC counts as a shared link when multiple local NICs are present
+                if (multi_if && p_if > 0 && used_if.count(p_if)) ++ov;
+                for (const auto& ue : pi_p.undir_edges) {
                     if (!e_bridge.count(ue) && used.count(ue)) ++ov;
                 }
+                int as_ov = 0;
+                if (multi_if) {
+                    uint32_t dst_as = pi_p.dst_as;
+                    for (uint32_t a : pi_p.ases) {
+                        if (a != dst_as && used_transit_as.count(a)) ++as_ov;
+                    }
+                }
                 if (cfg.curation_algo != CurationAlgo::GreedyDisjoint) {
-                    // Headline v4.0 augments pure edge-disjointness with causal SBD shared-pair avoidance & SBL penalty!
+                    // Headline v4.0/v4.1 augments pure edge-disjointness with causal SBD shared-pair avoidance & SBL penalty!
+                    bool has_alt_tier_a = false;
+                    if (multi_if && p_if > 0) {
+                        for (int q : cand_m) {
+                            if (std::find(sel.begin(), sel.end(), q) != sel.end()) continue;
+                            if (path_catalog.at(q).local_iface_id != p_if) continue;
+                            bool sh_any = false;
+                            for (int s : sel) {
+                                if (is_pair_shared(q, s)) { sh_any = true; break; }
+                            }
+                            if (!sh_any) { has_alt_tier_a = true; break; }
+                        }
+                    }
                     for (int s : sel) {
-                        auto sit = graph.pair_sbd.find(PathPairKey(p, s));
-                        if (sit != graph.pair_sbd.end() && sit->second.state == SbdState::Shared && now_ms < sit->second.state_expiry_ms) {
+                        if (multi_if && IsTierADisjoint(p, s)) {
+                            // Bounded 2-witness Tier-A rotation: escape avoidable opaque L2 / dual-homed DstAS
+                            // bottlenecks on Rotation #1 (preferring distinct DstAS ingress edge & transit ASes),
+                            // while locking cleanly once 2 distinct Tier-A witnesses on this NIC confirm Shared!
+                            auto info = collect_tier_a_shared(s, p_if);
+                            if (info.count > 0 && info.count < 2 && has_alt_tier_a) {
+                                if (is_pair_shared(p, s)) {
+                                    ov += 2;
+                                } else {
+                                    if (uint64_t dif = dst_ingress_if(pi_p); dif != 0 && info.egress_ifaces.count(dif)) {
+                                        sh_egress_ov += 1;
+                                    }
+                                    uint32_t p_src = pi_p.SrcAS(), p_dst = pi_p.dst_as;
+                                    for (uint32_t a : pi_p.ases) {
+                                        if (a != p_src && a != p_dst && info.transit_ases.count(a)) {
+                                            as_ov += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (is_pair_shared(p, s)) {
                             ov += 2;
                         }
                     }
                 }
                 double sbl_pen = (cfg.curation_algo == CurationAlgo::GreedyDisjoint)
                                      ? 1.0
-                                     : (1.0 / (1.0 + 3.0 * graph.SblFraction(path_catalog.at(p), now_ms)));
+                                     : (1.0 / (1.0 + 3.0 * graph.SblFraction(pi_p, now_ms)));
                 int tier = use_bw_tier ? bw_tier(eff_rank_bw(p) * sbl_pen, max_cand_bw) : 0;
                 double rtt = eff_rank_rtt(p);
-                size_t hops = path_catalog.at(p).dir_edges.size();
+                size_t hops = pi_p.dir_edges.size();
                 bool better = false;
                 if (best_p < 0) better = true;
                 else if (ov != best_ov) better = (ov < best_ov);
+                else if (sh_egress_ov != best_sh_eg) better = (sh_egress_ov < best_sh_eg);
                 else if (tier != best_tier) better = (tier < best_tier);
+                else if (as_ov != best_as_ov) better = (as_ov < best_as_ov);
                 else if (rtt != best_rtt) better = (rtt < best_rtt);
                 else if (hops != best_hops) better = (hops < best_hops);
                 else better = (p < best_p);
                 if (better) {
                     best_ov = ov;
+                    best_sh_eg = sh_egress_ov;
                     best_tier = tier;
+                    best_as_ov = as_ov;
                     best_rtt = rtt;
                     best_hops = hops;
                     best_p = p;
@@ -4670,8 +4955,82 @@ class SapexV4Controller {
             }
             if (best_p < 0) break;
             sel.push_back(best_p);
-            for (const auto& ue : path_catalog.at(best_p).undir_edges) {
-                if (!e_bridge.count(ue)) used.insert(ue);
+            record_sel_resources(best_p);
+        }
+        // Anchor-side Tier-A escape post-check (multi_if only): if sel[0] is confirmed Shared with a
+        // Tier-A peer sel[j] whose NIC had no alternate (count < 2, NOT a 2-witness unavoidable DstAS lock),
+        // allow sel[0]'s NIC to rotate once (< 2 witnesses) to an unshared disjoint egress-diverse alternate!
+        if (multi_if && cfg.curation_algo != CurationAlgo::GreedyDisjoint && sel.size() >= 2) {
+            int s0 = sel[0];
+            uint32_t if0 = path_catalog.at(s0).local_iface_id;
+            if (if0 > 0) {
+                int sh_peer = -1;
+                for (size_t j = 1; j < sel.size(); ++j) {
+                    int sj = sel[j];
+                    if (IsTierADisjoint(s0, sj) && is_pair_shared(s0, sj)) {
+                        uint32_t ifj = path_catalog.at(sj).local_iface_id;
+                        if (collect_tier_a_shared(s0, ifj).count < 2) {
+                            sh_peer = sj;
+                            break;
+                        }
+                    }
+                }
+                if (sh_peer >= 0) {
+                    auto info0 = collect_tier_a_shared(sh_peer, if0);
+                    if (info0.count < 2) {
+                        std::set<ScionEdge> rest_edges;
+                        std::unordered_set<uint32_t> rest_ases;
+                        for (size_t j = 1; j < sel.size(); ++j) {
+                            const auto& pj = path_catalog.at(sel[j]);
+                            for (const auto& ue : pj.undir_edges) {
+                                if (!e_bridge.count(ue)) rest_edges.insert(ue);
+                            }
+                            for (uint32_t a : pj.ases) {
+                                if (a != pj.dst_as) rest_ases.insert(a);
+                            }
+                        }
+                        int best_alt = -1, best_eg = 1e9, best_t = 1e9, best_as = 1e9;
+                        double best_r = 1e18;
+                        size_t best_h = 1e9;
+                        for (int alt : cand_m) {
+                            if (std::find(sel.begin(), sel.end(), alt) != sel.end()) continue;
+                            const auto& pa = path_catalog.at(alt);
+                            if (pa.local_iface_id != if0) continue;
+                            bool bad = false;
+                            for (size_t j = 1; j < sel.size(); ++j) {
+                                if (is_pair_shared(alt, sel[j])) { bad = true; break; }
+                            }
+                            if (!bad) {
+                                for (const auto& ue : pa.undir_edges) {
+                                    if (!e_bridge.count(ue) && rest_edges.count(ue)) { bad = true; break; }
+                                }
+                            }
+                            if (bad) continue;
+                            uint64_t a_dif = dst_ingress_if(pa);
+                            int eg = (a_dif != 0 && info0.egress_ifaces.count(a_dif)) ? 1 : 0;
+                            int aso = 0;
+                            uint32_t a_src = pa.SrcAS(), a_dst = pa.dst_as;
+                            for (uint32_t a : pa.ases) {
+                                if (a != a_dst && rest_ases.count(a)) ++aso;
+                                if (a != a_src && a != a_dst && info0.transit_ases.count(a)) ++aso;
+                            }
+                            double sp = 1.0 / (1.0 + 3.0 * graph.SblFraction(pa, now_ms));
+                            int tr = use_bw_tier ? bw_tier(eff_rank_bw(alt) * sp, max_cand_bw) : 0;
+                            double rt = eff_rank_rtt(alt);
+                            size_t hp = pa.dir_edges.size();
+                            bool bet = (best_alt < 0) ||
+                                       (eg != best_eg ? eg < best_eg :
+                                        tr != best_t ? tr < best_t :
+                                        aso != best_as ? aso < best_as :
+                                        rt != best_r ? rt < best_r :
+                                        hp != best_h ? hp < best_h : alt < best_alt);
+                            if (bet) {
+                                best_alt = alt; best_eg = eg; best_t = tr; best_as = aso; best_r = rt; best_h = hp;
+                            }
+                        }
+                        if (best_alt >= 0) sel[0] = best_alt;
+                    }
+                }
             }
         }
         // Order anchor first (lowest RTT among top-capacity tier, strict weak ordering!)
@@ -4793,26 +5152,75 @@ class SapexV4Controller {
         for (int p : healthy) if (!draining.count(p) && !act_set.count(p)) explore.push_back(p);
         if (explore.empty()) return;
 
+        const bool multi_if = HasMultipleLocalIfaces(healthy);
+        int dst_sent = graph.dst_shadow_probes_sent[dst_as];
+        int edge_cap = std::min<int>(96, std::max<int>(28, static_cast<int>(cached_all_edges.size())));
+        bool use_pair = cfg.allow_peer_coop && (profile.name == "bulk" || profile.name == "scavenger" || profile.name == "constant_rate") && (healthy.size() > 2);
+        uint32_t pair_sz = 1024;
+        uint64_t bytes_each = use_pair ? (4ULL * pair_sz) : 64ULL;
+        int cold_cap = std::min<int>(static_cast<int>(explore.size()) * 2, std::max<int>(48, edge_cap));
+
+        // Multi-NIC active-incumbent self-capacity calibration (100% bypassed on single-NIC -> bit-identical v4.0):
+        // Probes active working-set paths at cold-start (60 ms before shadow exploration) and 4 s / shrink-triggered
+        // refresh so CurateWorkingSet compares capacity-to-capacity (pair_bw_mbps) rather than fair-share vs dispersion!
+        if (multi_if && use_pair) {
+            bool emitted_cal = false;
+            uint64_t added_bytes = 0;
+            for (int wp : active) {
+                if (draining.count(wp)) continue;
+                bool budget_ok = (dst_sent < cold_cap) ||
+                                 (static_cast<double>(shadow_bytes_sent + added_bytes + bytes_each) <=
+                                  0.01 * std::max<uint64_t>(1, data_bytes_sent));
+                if (!budget_ok) break;
+                auto& pe = graph.GetPath(wp, PriorD0(path_catalog.at(wp)));
+                bool need_init = (pe.pair_bw_obs == 0) && ((now_ms - pe.last_probe_ms) >= 400.0);
+                bool need_confirm = pe.pair_confirm_needed && ((now_ms - pe.last_probe_ms) >= 120.0);
+                bool need_refresh = (pe.pair_bw_obs > 0) && !pe.pair_confirm_needed &&
+                                    (((now_ms - pe.pair_bw_ts) >= 4000.0) ||
+                                     (pe.consec_shrunk_rounds >= 3 && (now_ms - pe.pair_bw_ts) >= 1000.0)) &&
+                                    ((now_ms - pe.last_probe_ms) >= 1000.0);
+                if (need_init || need_confirm || need_refresh) {
+                    pe.last_probe_ms = now_ms;
+                    out_probes.push_back({wp, true, pair_sz});
+                    graph.shadow_probes_sent += 1;
+                    graph.dst_shadow_probes_sent[dst_as] += 1;
+                    dst_sent += 1;
+                    added_bytes += bytes_each;
+                    graph.last_shadow_probe_ms = now_ms;
+                    graph.next_probe_allowed_ms = now_ms + 60.0;
+                    emitted_cal = true;
+                }
+            }
+            if (emitted_cal) return;
+        }
+
         double bw_ref = graph.ReferenceBwMbps(now_ms);
         bool bw_diff = graph.HasBwDifferentiation(now_ms);
         double hi_thr = (bw_ref > 0.01 && bw_diff) ? (0.55 * bw_ref) : 0.0;
         double elim_thr = (bw_ref > 0.01 && bw_diff) ? (0.45 * bw_ref) : 0.0;
-        int dst_sent = graph.dst_shadow_probes_sent[dst_as];
 
         std::set<ScionEdge> hi_edges;
         int hi_disj = 0;
         if (hi_thr > 0.0) {
             for (int ap : active) {
                 auto it = graph.path_stats.find(ap);
-                if (it != graph.path_stats.end() && it->second.bw_measured && it->second.bw_mbps >= hi_thr) {
-                    bool ov = false;
-                    for (const auto& ue : path_catalog.at(ap).undir_edges) {
-                        if (!e_bridge.count(ue) && hi_edges.count(ue)) { ov = true; break; }
+                if (it != graph.path_stats.end() && it->second.bw_measured) {
+                    double ap_bw = it->second.bw_mbps;
+                    if (multi_if && it->second.bw_from_data && it->second.pair_bw_obs > 0 &&
+                        !it->second.pair_confirm_needed && (now_ms - it->second.pair_bw_ts) <= 12000.0 &&
+                        it->second.pair_bw_mbps > ap_bw) {
+                        ap_bw = it->second.pair_bw_mbps;
                     }
-                    if (!ov) {
-                        ++hi_disj;
+                    if (ap_bw >= hi_thr) {
+                        bool ov = false;
                         for (const auto& ue : path_catalog.at(ap).undir_edges) {
-                            if (!e_bridge.count(ue)) hi_edges.insert(ue);
+                            if (!e_bridge.count(ue) && hi_edges.count(ue)) { ov = true; break; }
+                        }
+                        if (!ov) {
+                            ++hi_disj;
+                            for (const auto& ue : path_catalog.at(ap).undir_edges) {
+                                if (!e_bridge.count(ue)) hi_edges.insert(ue);
+                            }
                         }
                     }
                 }
@@ -4829,9 +5237,27 @@ class SapexV4Controller {
             }
         }
 
-        int edge_cap = std::min<int>(96, std::max<int>(28, static_cast<int>(cached_all_edges.size())));
+        std::unordered_set<uint32_t> verified_ifaces;
+        bool any_unseen_iface = false;
+        if (multi_if) {
+            for (int p : healthy) {
+                uint32_t if_id = path_catalog.at(p).local_iface_id;
+                if (if_id == 0) continue;
+                auto pit = graph.path_stats.find(p);
+                if (pit != graph.path_stats.end() && pit->second.verified) verified_ifaces.insert(if_id);
+            }
+            for (int p : explore) {
+                uint32_t if_id = path_catalog.at(p).local_iface_id;
+                if (if_id > 0 && !verified_ifaces.count(if_id)) {
+                    any_unseen_iface = true;
+                    break;
+                }
+            }
+        }
+
         bool need_more = any_confirm || ((dst_sent < edge_cap) &&
-                         ((!bw_diff && explore.size() >= 4) || (bw_diff && hi_disj < std::min({cfg.k_max, profile.max_k_cap, 2}))));
+                         (any_unseen_iface || (!bw_diff && explore.size() >= 4) ||
+                          (bw_diff && hi_disj < std::min({cfg.k_max, profile.max_k_cap, 2}))));
         double interval = (need_more && dst_sent < 96) ? 60.0 : 300.0;
         if ((now_ms - graph.last_shadow_probe_ms) < interval) return;
         if (!need_more && hi_disj >= std::min({cfg.k_max, profile.max_k_cap, 2})) {
@@ -4840,16 +5266,13 @@ class SapexV4Controller {
         }
         graph.next_probe_allowed_ms = now_ms + interval;
 
-        bool use_pair = cfg.allow_peer_coop && (profile.name == "bulk" || profile.name == "scavenger" || profile.name == "constant_rate") && (healthy.size() > 2);
-        uint32_t pair_sz = 1024;
-        uint64_t bytes_each = use_pair ? (4ULL * pair_sz) : 64ULL;
-        int cold_cap = std::min<int>(static_cast<int>(explore.size()) * 2, std::max<int>(48, edge_cap));
         if (dst_sent >= cold_cap && static_cast<double>(shadow_bytes_sent + bytes_each) > 0.01 * std::max<uint64_t>(1, data_bytes_sent)) {
             return;
         }
 
         int burst = (need_more && explore.size() >= 6 && dst_sent < 80) ? 4 : 1;
         std::unordered_set<ScionEdge, ScionEdgeHash> tested_tick;
+        std::unordered_set<uint32_t> probed_if_tick;
         for (int b = 0; b < burst; ++b) {
             int best_p = -1;
             double best_sc = -1e18;
@@ -4911,6 +5334,10 @@ class SapexV4Controller {
                          (disj_unk > 0 ? 200.0 : 0.0) +
                          (is_disj ? 400.0 : 0.0);
                 }
+                if (multi_if && pi.local_iface_id > 0 &&
+                    !verified_ifaces.count(pi.local_iface_id) && !probed_if_tick.count(pi.local_iface_id)) {
+                    sc += 3000.0;
+                }
                 if (sc > best_sc) { best_sc = sc; best_p = p; }
             }
             if (best_p < 0) break;
@@ -4919,6 +5346,9 @@ class SapexV4Controller {
             out_probes.push_back({best_p, use_pair, pair_sz});
             graph.shadow_probes_sent += 1;
             graph.dst_shadow_probes_sent[dst_as] += 1;
+            if (multi_if && path_catalog.at(best_p).local_iface_id > 0) {
+                probed_if_tick.insert(path_catalog.at(best_p).local_iface_id);
+            }
             for (const auto& e : path_catalog.at(best_p).dir_edges) {
                 auto& ee = graph.GetEdge(e);
                 ee.last_probe_ms = now_ms;
@@ -5220,8 +5650,147 @@ class SapexV4Controller {
         }
     }
 
+    // v4.1 (CE-10): Layer 0 strict Tier-A topological disjointness (distinct OS NIC + distinct SrcAS +
+    // zero shared inter-AS border edges + zero shared transit ASes). Fails closed to v4.0 whenever local_iface_id == 0!
+    bool IsTierADisjoint(int pi, int pj) const {
+        auto it1 = path_catalog.find(pi);
+        auto it2 = path_catalog.find(pj);
+        if (it1 == path_catalog.end() || it2 == path_catalog.end()) return false;
+        const auto& p1 = it1->second;
+        const auto& p2 = it2->second;
+        if (p1.dst_as != p2.dst_as) return false;
+        if (p1.local_iface_id == 0 || p2.local_iface_id == 0 || p1.local_iface_id == p2.local_iface_id) return false;
+        uint32_t s1 = p1.SrcAS(), s2 = p2.SrcAS();
+        if (s1 == 0 || s2 == 0 || s1 == s2) return false;
+        size_t a = 0, b = 0;
+        while (a < p1.undir_edges.size() && b < p2.undir_edges.size()) {
+            if (p1.undir_edges[a] == p2.undir_edges[b]) return false;
+            if (p1.undir_edges[a] < p2.undir_edges[b]) ++a;
+            else ++b;
+        }
+        // Exact non-destination AS disjointness (s1 != s2 already checked above; also rejects
+        // Path B transiting through Path A's SrcAS and vice versa!).
+        for (uint32_t as1 : p1.ases) {
+            if (as1 == p1.dst_as) continue;
+            for (uint32_t as2 : p2.ases) {
+                if (as2 == p2.dst_as) continue;
+                if (as1 == as2) return false;
+            }
+        }
+        return true;
+    }
+
+    double PathMinRttMs(int pid) const {
+        auto it = graph.path_stats.find(pid);
+        if (it == graph.path_stats.end()) return 40.0;
+        return it->second.min_rtt_win.HasVal() ? it->second.min_rtt_win.Value() : it->second.srtt_ms;
+    }
+
+    // v4.1 (CE-10): Layer 2 veto-only multi-scale (100 ms + 200 ms) OWD/ECN passive correlation guard.
+    struct SlowVetoEval {
+        bool valid = false;
+        bool vetoed = false;
+        double owd_r = 0.0;
+        double ecn_r = 0.0;
+    };
+
+    static double TailObsFrac(const RingTrace& tr, size_t n_o) {
+        if (n_o == 0 || tr.obs_cov.size() < n_o) return 0.0;
+        size_t off = tr.obs_cov.size() - n_o;
+        size_t cnt = 0;
+        for (size_t i = off; i < tr.obs_cov.size(); ++i) {
+            if (tr.obs_cov[i]) ++cnt;
+        }
+        return static_cast<double>(cnt) / static_cast<double>(n_o);
+    }
+
+    SlowVetoEval EvalSlowPassiveVeto(int pi, int pj, double now_ms, double d_rtt, double thresh) const {
+        SlowVetoEval ev;
+        if (d_rtt > 350.0) return ev;  // Fail-closed: lag grid max_lag_t <= 35 (350 ms) must cover d_rtt!
+        auto ti_o = ExtractPassiveRing(pi, now_ms, 600);
+        auto tj_o = ExtractPassiveRing(pj, now_ms, 600);
+        size_t n_o = std::min(ti_o.owd.size(), tj_o.owd.size());
+        if (n_o < 450 || TailObsFrac(ti_o, n_o) < 0.75 || TailObsFrac(tj_o, n_o) < 0.75) {
+            return ev;
+        }
+        int max_lag_t = std::clamp(static_cast<int>(std::round((d_rtt + 120.0) / 10.0)), 18, 35);
+        double r100_owd = MaxAllLagSlowCorr(ti_o.owd, tj_o.owd, max_lag_t, 10, 0.02);
+        double r200_owd = MaxAllLagSlowCorr(ti_o.owd, tj_o.owd, max_lag_t, 20, 0.02);
+        bool owd_pow = std::isfinite(r100_owd) || std::isfinite(r200_owd);
+        if (owd_pow) {
+            double mx = -1.0;
+            if (std::isfinite(r100_owd)) mx = std::max(mx, r100_owd);
+            if (std::isfinite(r200_owd)) mx = std::max(mx, r200_owd);
+            ev.owd_r = mx;
+        }
+        bool ecn_pow = false;
+        bool ecn_oog = false;
+        if (cfg.allow_ecn) {
+            double mei = 0.0, mej = 0.0;
+            size_t off_i = ti_o.ecn.size() - n_o;
+            size_t off_j = tj_o.ecn.size() - n_o;
+            for (size_t k = 0; k < n_o; ++k) {
+                mei += ti_o.ecn[off_i + k];
+                mej += tj_o.ecn[off_j + k];
+            }
+            mei /= static_cast<double>(n_o);
+            mej /= static_cast<double>(n_o);
+            if (mei >= 0.01 && mej >= 0.01) {
+                double r100_e = MaxAllLagSlowCorr(ti_o.ecn, tj_o.ecn, max_lag_t, 10, 0.0025);
+                double r200_e = MaxAllLagSlowCorr(ti_o.ecn, tj_o.ecn, max_lag_t, 20, 0.0025);
+                ecn_pow = std::isfinite(r100_e) || std::isfinite(r200_e);
+                if (ecn_pow) {
+                    double mx = -1.0;
+                    if (std::isfinite(r100_e)) mx = std::max(mx, r100_e);
+                    if (std::isfinite(r200_e)) mx = std::max(mx, r200_e);
+                    ev.ecn_r = mx;
+                }
+                ecn_oog = HasOogSkewPeak(ti_o.ecn, tj_o.ecn, 0.005, 0.0025);
+            }
+        }
+        // Invariant #3 Null-Power Discipline: OOG spike always vetoes; otherwise zero variance on both
+        // OWD & ECN (e.g. shared flat policer) is unpowered -> MUST fail closed (ev.valid = false)!
+        bool oog_hit = HasOogSkewPeak(ti_o.owd, tj_o.owd, 0.04, 0.02) || ecn_oog;
+        if (oog_hit) {
+            ev.valid = true;
+            ev.vetoed = true;
+            return ev;
+        }
+        if (!owd_pow && !ecn_pow) return ev;
+        ev.valid = true;
+        ev.vetoed = (owd_pow && ev.owd_r >= thresh) || (ecn_pow && ev.ecn_r >= thresh);
+        return ev;
+    }
+
     void StepHybridSbd(const std::vector<int>& active, double now_ms) {
         if (cfg.sbd_algo == SbdAlgo::Disabled || cfg.sbd_algo == SbdAlgo::OracleSbd || active.size() < 2) return;
+
+        // v4.1 (CE-10): Continuous 1-second passive revocation guard on active Tier-A soft exoneration leases!
+        if (cfg.rk.enable_iface_aware_sbd) {
+            for (size_t i = 0; i < active.size(); ++i) {
+                for (size_t j = i + 1; j < active.size(); ++j) {
+                    int pi = active[i], pj = active[j];
+                    auto pit = graph.pair_sbd.find(PathPairKey(pi, pj));
+                    if (pit == graph.pair_sbd.end()) continue;
+                    auto& trk = pit->second;
+                    if (trk.state == SbdState::ExoneratedDisjoint && trk.is_soft_exon &&
+                        now_ms < trk.state_expiry_ms && (now_ms - trk.last_soft_revoke_chk_ms) >= 1000.0) {
+                        trk.last_soft_revoke_chk_ms = now_ms;
+                        double d_rtt = std::abs(PathEstRtt(pi) - PathEstRtt(pj));
+                        auto ev = EvalSlowPassiveVeto(pi, pj, now_ms, d_rtt, cfg.rk.slow_veto_thresh);
+                        if (ev.valid && ev.vetoed) {
+                            trk.state = SbdState::UnderpoweredUnknown;
+                            trk.state_expiry_ms = now_ms;
+                            trk.is_soft_exon = false;
+                            trk.soft_clean_streak = 0;
+                            graph.soft_exon_revokes += 1;
+                            graph.soft_exon_vetoes += 1;
+                            graph.next_lockin_allowed_ms = std::min(graph.next_lockin_allowed_ms, now_ms);
+                        }
+                    }
+                }
+            }
+        }
 
         // Collect F_{e-1}-predictably congested active paths
         std::vector<int> cong;
@@ -5327,12 +5896,37 @@ class SapexV4Controller {
         ep.drain_ms = std::max(80.0, 1.3 * max_srtt);
         graph.last_lockin_chip_ms = ep.chip_ms;
 
-        std::vector<int> rows = W16;
-        graph.rng.Shuffle(rows);
         int k_use = std::min<int>(4, static_cast<int>(cong.size()));
         for (int idx = 0; idx < k_use; ++idx) {
-            int p = cong[idx];
-            ep.paths.push_back(p);
+            ep.paths.push_back(cong[static_cast<size_t>(idx)]);
+        }
+
+        // v4.1 (CE-10): Strictly F_{e-1}-predictable destination-aligned lag centering for Tier-A pairs!
+        // Snapshotted BEFORE drawing random Walsh rows or Rademacher signs -> exact E_{H0}[E] == 1.0!
+        if (cfg.rk.enable_iface_aware_sbd) {
+            double max_extra_shift_ms = 0.0;
+            for (size_t i = 0; i < ep.paths.size(); ++i) {
+                for (size_t j = i + 1; j < ep.paths.size(); ++j) {
+                    int pa = std::min(ep.paths[i], ep.paths[j]);
+                    int pb = std::max(ep.paths[i], ep.paths[j]);
+                    if (IsTierADisjoint(pa, pb)) {
+                        double fwd_diff_ms = std::clamp(0.5 * (PathMinRttMs(pb) - PathMinRttMs(pa)), -240.0, 240.0);
+                        int base_hc = std::clamp(static_cast<int>(std::round(fwd_diff_ms / (0.5 * ep.chip_ms))), -8, 8);
+                        ep.pair_base_half_chips[PathPairKey(pa, pb)] = base_hc;
+                        double shift_span_ms = 0.5 * static_cast<double>(std::abs(base_hc) + 2) * ep.chip_ms;
+                        max_extra_shift_ms = std::max(max_extra_shift_ms, shift_span_ms);
+                    }
+                }
+            }
+            if (max_extra_shift_ms > 0.0) {
+                ep.drain_ms = std::max(ep.drain_ms, max_extra_shift_ms + 1.3 * max_srtt);
+            }
+        }
+
+        std::vector<int> rows = W16;
+        graph.rng.Shuffle(rows);
+        for (int idx = 0; idx < k_use; ++idx) {
+            int p = ep.paths[static_cast<size_t>(idx)];
             ep.assigned_row[p] = rows[static_cast<size_t>(idx)];
             ep.assigned_sign[p] = static_cast<double>(graph.rng.CoinSign());
         }
@@ -5382,21 +5976,27 @@ class SapexV4Controller {
                     if (std::find(nuis_ji.begin(), nuis_ji.end(), wr) == nuis_ji.end()) pool_ji.push_back(wr);
                 }
 
-                // Evaluate non-circular half-chip lags {-2,-1,0,1,2} (exact shifted projection of ALL nuisance rows!)
+                // Evaluate non-circular half-chip lags centered on F_{e-1}-predictable pair_base_half_chips
+                int base_hc = 0;
+                auto bhit = ep.pair_base_half_chips.find(pk);
+                if (bhit != ep.pair_base_half_chips.end()) {
+                    base_hc = (pi < pj) ? bhit->second : -bhit->second;
+                }
                 const auto& lags = trk.mp_ij.Lags();
                 std::vector<double> e_ij(lags.size(), 1.0), e_ji(lags.size(), 1.0);
                 for (size_t li = 0; li < lags.size(); ++li) {
-                    double sh_ms = 0.5 * static_cast<double>(lags[li]) * ep.chip_ms;
-                    auto ci = (lags[li] == 0) ? ser0[pi] : ExtractChipsNonCircular(pi, ep.start_ms + sh_ms, ep.L, ep.chip_ms);
-                    auto cj = (lags[li] == 0) ? ser0[pj] : ExtractChipsNonCircular(pj, ep.start_ms - sh_ms, ep.L, ep.chip_ms);
+                    int eff_lag = base_hc + lags[li];
+                    double sh_ms = 0.5 * static_cast<double>(eff_lag) * ep.chip_ms;
+                    auto ci = (eff_lag == 0) ? ser0[pi] : ExtractChipsNonCircular(pi, ep.start_ms + sh_ms, ep.L, ep.chip_ms);
+                    auto cj = (eff_lag == 0) ? ser0[pj] : ExtractChipsNonCircular(pj, ep.start_ms - sh_ms, ep.L, ep.chip_ms);
                     if (ci.valid) {
-                        double el = ComputeV4EValue(ci.lvl, ci.mask, H16, rj, sj, pool_ij, nuis_ij, 0.08, ri, lags[li]);
-                        double es = ComputeV4EValue(ci.slp, ci.mask, H16, rj, sj, pool_ij, nuis_ij, 0.08, ri, lags[li]);
+                        double el = ComputeV4EValue(ci.lvl, ci.mask, H16, rj, sj, pool_ij, nuis_ij, 0.08, ri, eff_lag);
+                        double es = ComputeV4EValue(ci.slp, ci.mask, H16, rj, sj, pool_ij, nuis_ij, 0.08, ri, eff_lag);
                         e_ij[li] = 0.15 * el + 0.85 * es;
                     }
                     if (cj.valid) {
-                        double el = ComputeV4EValue(cj.lvl, cj.mask, H16, ri, si, pool_ji, nuis_ji, 0.08, rj, -lags[li]);
-                        double es = ComputeV4EValue(cj.slp, cj.mask, H16, ri, si, pool_ji, nuis_ji, 0.08, rj, -lags[li]);
+                        double el = ComputeV4EValue(cj.lvl, cj.mask, H16, ri, si, pool_ji, nuis_ji, 0.08, rj, -eff_lag);
+                        double es = ComputeV4EValue(cj.slp, cj.mask, H16, ri, si, pool_ji, nuis_ji, 0.08, rj, -eff_lag);
                         e_ji[li] = 0.15 * el + 0.85 * es;
                     }
                 }
@@ -5405,14 +6005,22 @@ class SapexV4Controller {
                 double x_pair = 0.5 * (w_ij + w_ji);  // Exact Ville supermartingale!
 
                 if (x_pair >= active_thresh) {
-                    if (trk.state != SbdState::Shared) {
+                    bool was_not_shared = (trk.state != SbdState::Shared);
+                    if (was_not_shared) {
                         graph.lockin_confirmed_pairs += 1;
                         if (graph.first_sbd_confirm_ms < 0.0) graph.first_sbd_confirm_ms = now_ms;
                     }
                     trk.state = SbdState::Shared;
                     trk.state_expiry_ms = now_ms + 24000.0;
+                    trk.is_soft_exon = false;
+                    trk.soft_clean_streak = 0;
                     ApplySharedLocalization(pi, pj, now_ms, re_curate);
+                    if (was_not_shared && IsTierADisjoint(pi, pj)) re_curate = true;
                 } else {
+                    if (trk.state == SbdState::ExoneratedDisjoint && trk.is_soft_exon && now_ms >= trk.state_expiry_ms) {
+                        trk.is_soft_exon = false;
+                        trk.soft_clean_streak = 0;
+                    }
                     // Invariant #3 Two-Sided Power-Parity + Boxcar-4 OOG Skew Causal Exoneration (CE-4):
                     const auto& spi = graph.self_power[pi];
                     const auto& spj = graph.self_power[pj];
@@ -5445,35 +6053,79 @@ class SapexV4Controller {
                     bool rms_parity = (rms_j <= 1.7 * std::max(rms_i, 0.25)) &&
                                       (rms_i <= 1.7 * std::max(rms_j, 0.25));
                     double d_rtt = std::abs(PathEstRtt(pi) - PathEstRtt(pj));
-                    bool no_contradict = (w_ij < 4.0 && w_ji < 4.0 &&
-                                          trk.mp_ij.MaxLagWealth() < 40.0 && trk.mp_ji.MaxLagWealth() < 40.0 &&
-                                          d_rtt <= 1.0 * ep.chip_ms);
+                    bool is_tier_a = cfg.rk.enable_iface_aware_sbd && IsTierADisjoint(pi, pj);
+                    double max_covered_skew = is_tier_a
+                                                  ? (0.5 * static_cast<double>(std::abs(base_hc) + 2) * ep.chip_ms)
+                                                  : (1.0 * ep.chip_ms);
+                    bool active_quiet = (w_ij < 4.0 && w_ji < 4.0 &&
+                                         trk.mp_ij.MaxLagWealth() < 40.0 && trk.mp_ji.MaxLagWealth() < 40.0);
+                    bool no_contradict = active_quiet && (d_rtt <= max_covered_skew);
                     bool oog_ok = false;
                     if (sp_i_ok && sp_j_ok && rms_parity && no_contradict && trk.mp_ij.Steps() >= 2) {
                         auto ti_o = ExtractPassiveRing(pi, now_ms, 600);
                         auto tj_o = ExtractPassiveRing(pj, now_ms, 600);
-                        // Fail-closed: require >= 244 ticks (2.44 s) & >= 85% arrival coverage for OOG skew veto!
-                        if (ti_o.owd.size() >= 244 && tj_o.owd.size() >= 244 &&
-                            ti_o.obs_frac >= 0.85 && tj_o.obs_frac >= 0.85 &&
+                        size_t n_o = std::min(ti_o.owd.size(), tj_o.owd.size());
+                        // Fail-closed: require >= 244 ticks (2.44 s) & >= 85% shared-tail arrival coverage for OOG skew veto!
+                        if (n_o >= 244 && TailObsFrac(ti_o, n_o) >= 0.85 && TailObsFrac(tj_o, n_o) >= 0.85 &&
                             !HasOogSkewPeak(ti_o.owd, tj_o.owd, 0.04, 0.02)) {
                             bool ecn_oog = false;
                             if (cfg.allow_ecn) {
                                 double mei = 0.0, mej = 0.0;
-                                for (double x : ti_o.ecn) mei += x;
-                                for (double x : tj_o.ecn) mej += x;
-                                mei /= static_cast<double>(ti_o.ecn.size());
-                                mej /= static_cast<double>(tj_o.ecn.size());
+                                size_t off_i = ti_o.ecn.size() - n_o;
+                                size_t off_j = tj_o.ecn.size() - n_o;
+                                for (size_t k = 0; k < n_o; ++k) {
+                                    mei += ti_o.ecn[off_i + k];
+                                    mej += tj_o.ecn[off_j + k];
+                                }
+                                mei /= static_cast<double>(n_o);
+                                mej /= static_cast<double>(n_o);
                                 if (mei >= 0.01 && mej >= 0.01 && HasOogSkewPeak(ti_o.ecn, tj_o.ecn, 0.005, 0.0025)) {
                                     ecn_oog = true;
                                 }
                             }
-                            oog_ok = !ecn_oog;
+                            if (!ecn_oog) {
+                                // CE-10 asymmetric-RTT dead-zone guard: when base_hc != 0 shifts Active Lock-In off
+                                // lag 0, HasOogSkewPeak (|sh| >= 13) ignores lags in [-12, +12]; require full-grid
+                                // two-sided EvalSlowPassiveVeto clearance before granting 20 s hard exoneration!
+                                if (base_hc != 0) {
+                                    auto ev_h = EvalSlowPassiveVeto(pi, pj, now_ms, d_rtt, cfg.rk.slow_veto_thresh);
+                                    oog_ok = (ev_h.valid && !ev_h.vetoed);
+                                } else {
+                                    oog_ok = true;
+                                }
+                            }
                         }
                     }
-                    if (oog_ok) {
+
+                    // v4.1 (CE-10): Layer 2 Tier-A soft exoneration (veto-only multi-scale 100/200ms OWD/ECN + 2-epoch hysteresis)
+                    bool soft_exon_ok = false;
+                    if (!oog_ok && is_tier_a && trk.mp_ij.Steps() >= 2 && active_quiet) {
+                        auto ev = EvalSlowPassiveVeto(pi, pj, now_ms, d_rtt, cfg.rk.slow_veto_thresh);
+                        if (ev.valid) {
+                            if (!ev.vetoed) {
+                                trk.soft_clean_streak += 1;
+                                if (trk.soft_clean_streak >= 2) {
+                                    soft_exon_ok = true;
+                                }
+                            } else {
+                                trk.soft_clean_streak = 0;
+                                graph.soft_exon_vetoes += 1;
+                            }
+                        } else {
+                            trk.soft_clean_streak = 0;
+                        }
+                    } else if (!oog_ok) {
+                        trk.soft_clean_streak = 0;
+                    }
+
+                    if (oog_ok || soft_exon_ok) {
                         if (trk.state != SbdState::ExoneratedDisjoint) graph.exonerated_disjoint_pairs += 1;
+                        if (soft_exon_ok) graph.soft_exonerated_pairs += 1;
                         trk.state = SbdState::ExoneratedDisjoint;
-                        trk.state_expiry_ms = now_ms + 20000.0;
+                        trk.is_soft_exon = (!oog_ok && soft_exon_ok);
+                        trk.last_soft_revoke_chk_ms = now_ms;
+                        if (oog_ok) trk.soft_clean_streak = 0;
+                        trk.state_expiry_ms = now_ms + (oog_ok ? 20000.0 : 10000.0);
                         ApplyDisjointExoneration(pi, pj, now_ms);
                     } else {
                         any_unk = true;

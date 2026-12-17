@@ -30,6 +30,10 @@ func main() {
 	local := flag.String("local", "127.0.0.1:0", "Local UDP listen address (ip:port)")
 	remote := flag.String("remote", "", "Remote SCION UDP address (ISD-AS,ip:port)")
 	sciond := flag.String("sciond", "127.0.0.1:30255", "SCION daemon gRPC address")
+	local2 := flag.String("local2", "", "Optional secondary physical NIC local UDP address (dual-NIC multi-homing)")
+	sciond2 := flag.String("sciond2", "", "Optional secondary SrcAS SCION daemon gRPC address")
+	noIfaceAware := flag.Bool("no-iface-aware", false, "Single-factor ablation: disable v4.1 Tier-A interface-aware SBD")
+	slowVetoThresh := flag.Float64("slow-veto-thresh", 0.36, "v4.1 multi-scale passive veto correlation threshold")
 	algo := flag.String("algo", "sapex-v4", "Algorithm: sapex-v4 | sapex-ng | sapex-v4-olia | mp-bbrv3-uncoupled | mpquic-olia | mpquic-olia-firstk | mp-balia | mp-wvegas | rfc8382-sbd | dpp-v32 | static-ecmp | single-path")
 	mode := flag.String("mode", "cc", "Transport mode: cc | cbr")
 	class := flag.String("class", "auto", "Traffic class (C1-C5): auto | interactive | media | bulk | scavenger | cbr")
@@ -75,7 +79,7 @@ func main() {
 	}
 
 	if *server {
-		fmt.Fprintf(os.Stderr, "SAPEX-NG v4.0 SCION server listening on %s (sciond=%s)\n", *local, *sciond)
+		fmt.Fprintf(os.Stderr, "SAPEX-NG v4.1 SCION server listening on %s (sciond=%s)\n", *local, *sciond)
 		if err := snetshim.RunServer(ctx, *local, *sciond); err != nil {
 			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 			os.Exit(1)
@@ -93,10 +97,14 @@ func main() {
 		tc = *intent
 	}
 	rep, err := snetshim.RunTransfer(ctx, snetshim.TransferOptions{
-		LocalAddr:    *local,
-		RemoteAddr:   *remote,
-		SciondAddr:   *sciond,
-		Algo:         *algo,
+		LocalAddr:      *local,
+		RemoteAddr:     *remote,
+		SciondAddr:     *sciond,
+		LocalAddr2:     *local2,
+		SciondAddr2:    *sciond2,
+		NoIfaceAware:   *noIfaceAware,
+		SlowVetoThresh: *slowVetoThresh,
+		Algo:           *algo,
 		Mode:         *mode,
 		TrafficClass: tc,
 		CoexProfile:   *coex,
@@ -150,7 +158,7 @@ func runSCIONQUICServer(ctx context.Context, localAddr, sciondAddr string) error
 		return err
 	}
 	defer ln.Close()
-	fmt.Fprintf(os.Stderr, "SAPEX-NG v4.0 SCION quic-go server listening on %s,%s\n", localIA, localAddr)
+	fmt.Fprintf(os.Stderr, "SAPEX-NG v4.1 SCION quic-go server listening on %s,%s\n", localIA, localAddr)
 	for {
 		conn, err := ln.Accept(ctx)
 		if err != nil {

@@ -1986,6 +1986,9 @@ void FillBasicSapexMetrics(std::map<std::string, double>& out,
     out["sbd_passive_confirmed"] = static_cast<double>(h.ctrl->graph.passive_confirmed_pairs);
     out["sbd_confirmed"] = static_cast<double>(h.ctrl->graph.lockin_confirmed_pairs + h.ctrl->graph.passive_confirmed_pairs);
     out["sbd_exonerated"] = static_cast<double>(h.ctrl->graph.exonerated_disjoint_pairs);
+    out["sbd_soft_exonerated"] = static_cast<double>(h.ctrl->graph.soft_exonerated_pairs);
+    out["sbd_soft_vetoes"] = static_cast<double>(h.ctrl->graph.soft_exon_vetoes);
+    out["sbd_soft_revokes"] = static_cast<double>(h.ctrl->graph.soft_exon_revokes);
     out["sbl_edges"] = static_cast<double>(h.ctrl->graph.edge_suspicion.size());
     int p3_ex = 0, p3_rv = 0;
     for (const auto& kv : h.ctrl->cc_state) {
@@ -1994,6 +1997,32 @@ void FillBasicSapexMetrics(std::map<std::string, double>& out,
     }
     out["p3_exons"] = static_cast<double>(p3_ex);
     out["p3_revokes"] = static_cast<double>(p3_rv);
+}
+
+// Helper: realistic 4G/5G RLC-AM / HARQ in-order retransmission burst stalls on a P2P radio link
+// (pauses serialization to 0.45 Mbps for stochastic [min_dur_ms, max_dur_ms] stalls -> 25..55 ms clumped OWD bursts,
+// zero artificial reordering, zero extra ns-3 module dependency).
+void ScheduleRlcAmStalls(Ptr<PointToPointNetDevice> dev,
+                         double normal_mbps,
+                         double sim_s,
+                         double rate_hz,
+                         double min_dur_ms,
+                         double max_dur_ms,
+                         std::mt19937& rng) {
+    if (!dev || rate_hz <= 0.0) return;
+    std::ostringstream ns;
+    ns << std::fixed << std::setprecision(3) << normal_mbps << "Mbps";
+    DataRate normal_dr(ns.str());
+    DataRate stall_dr("0.45Mbps");
+    std::exponential_distribution<double> gap_d(rate_hz);
+    std::uniform_real_distribution<double> dur_d(min_dur_ms * 0.001, max_dur_ms * 0.001);
+    double t = 0.30 + gap_d(rng);
+    while (t < sim_s - 0.15) {
+        double dur = dur_d(rng);
+        Simulator::Schedule(Seconds(t), [dev, stall_dr]() { dev->SetDataRate(stall_dr); });
+        Simulator::Schedule(Seconds(t + dur), [dev, normal_dr]() { dev->SetDataRate(normal_dr); });
+        t += dur + gap_d(rng);
+    }
 }
 
 // --- T2-1: N=1 Path-Count Agnostic Check ---
@@ -2321,6 +2350,116 @@ void RunT2_4(const std::string& subcase, const std::string& algo, uint32_t seed,
         Simulator::Destroy();
         PrintJsonMetrics("T2-4", subcase, algo, seed, out);
         return;
+    }
+
+    // v4.1 CE-10: Dual-NIC Mobile Wi-Fi + 4G/5G RLC-AM Disjoint & Shared Destination-AS Counterexample!
+    if (subcase == "wifi_5g_disjoint" || subcase == "wifi_5g_dst_bn") {
+        sim_s = 30.0;
+        meas_s = 8.0;
+        ccfg.k_max = 2;
+        auto s = net.CreateNode(), d = net.CreateNode();
+        auto c_s0 = net.CreateNode(), c_d0 = net.CreateNode();
+        std::vector<ScionPathInfo> sps;
+        std::unordered_map<int, MultiHopScionNetwork::PathEndpoints> eps;
+        std::vector<std::shared_ptr<MultiHopScionNetwork::TcpFlowHandle>> comps;
+
+        if (subcase == "wifi_5g_disjoint") {
+            // Disjoint Wi-Fi (30M, 16ms RTT, 50p FIFO + CUBIC) + 4G/5G (25M, 80ms RTT, 120p FIFO + RLC-AM stalls + CUBIC)
+            auto w1 = net.CreateNode(), w2 = net.CreateNode();
+            auto g1 = net.CreateNode(), g2 = net.CreateNode();
+            auto c_s1 = net.CreateNode(), c_d1 = net.CreateNode();
+            auto lw0 = net.AddLink(s, w1, 500.0, 2.0);
+            auto lwb = net.AddLink(w1, w2, 30.0, 4.0, "fifo", 50);
+            auto lw2 = net.AddLink(w2, d, 500.0, 2.0);
+            auto lg0 = net.AddLink(s, g1, 500.0, 15.0);
+            auto lgb = net.AddLink(g1, g2, 25.0, 10.0, "fifo", 120);
+            auto lg2 = net.AddLink(g2, d, 500.0, 15.0);
+            ScheduleRlcAmStalls(lgb.dev_u, 25.0, sim_s, 4.0, 18.0, 42.0, rng);
+
+            auto cw0 = net.AddLink(c_s0, w1, 500.0, 2.0);
+            auto cw2 = net.AddLink(w2, c_d0, 500.0, 2.0);
+            auto cg0 = net.AddLink(c_s1, g1, 500.0, 15.0);
+            auto cg2 = net.AddLink(g2, c_d1, 500.0, 15.0);
+
+            eps[0] = net.RegisterScionPath(s, d, 0, {s, w1, w2, d}, {lw0, lwb, lw2});
+            eps[1] = net.RegisterScionPath(s, d, 1, {s, g1, g2, d}, {lg0, lgb, lg2});
+            ScionPathInfo sp0; sp0.path_id = 0; sp0.dst_as = 201; sp0.local_iface_id = 1;
+            sp0.dir_edges = {{101, 1, 110, 1}, {110, 2, 201, 1}};
+            ScionPathInfo sp1; sp1.path_id = 1; sp1.dst_as = 201; sp1.local_iface_id = 2;
+            sp1.dir_edges = {{102, 1, 120, 1}, {120, 2, 201, 2}};
+            sps = {sp0, sp1};
+
+            comps.push_back(net.AddTcpFlow(c_s0, c_d0, {c_s0, w1, w2, c_d0}, {cw0, lwb, cw2}, "TcpCubic", 5001, SeedUniform(rng, 0.05, 0.3), sim_s, meas_s, false));
+            comps.push_back(net.AddTcpFlow(c_s1, c_d1, {c_s1, g1, g2, c_d1}, {cg0, lgb, cg2}, "TcpCubic", 5002, SeedUniform(rng, 0.05, 0.3), sim_s, meas_s, false));
+
+            if (IsNativeTcpAlgo(algo)) {
+                auto tf = net.AddTcpFlow(s, d, {s, w1, w2, d}, {lw0, lwb, lw2}, algo == "sp_bbr" ? "TcpBbr" : "TcpCubic", 5000, t_start, sim_s, meas_s, false);
+                Simulator::Stop(Seconds(sim_s + 0.5));
+                Simulator::Run();
+                out["goodput_mbps"] = tf->GetGoodputMbps();
+                Simulator::Destroy();
+                PrintJsonMetrics("T2-4", subcase, algo, seed, out);
+                return;
+            }
+            auto h = InstallSapexFlow(s, d, ccfg, sps, eps, 1, 9000, 9100, t_start, sim_s, meas_s);
+            Simulator::Stop(Seconds(sim_s + 0.5));
+            Simulator::Run();
+            FillBasicSapexMetrics(out, h, sim_s - meas_s);
+            double cg = comps[0]->GetGoodputMbps() + comps[1]->GetGoodputMbps();
+            out["comp_mbps"] = cg;
+            out["share_pct"] = (out["goodput_mbps"] + cg > 0.01) ? (100.0 * out["goodput_mbps"] / (out["goodput_mbps"] + cg)) : 0.0;
+            out["false_pos"] = (out["sbd_confirmed"] > 0.5) ? 1.0 : 0.0;
+            out["eligible_disjoint_opp"] = 1.0;
+            Simulator::Destroy();
+            PrintJsonMetrics("T2-4", subcase, algo, seed, out);
+            return;
+        } else {
+            // CE-10 Counterexample: Tier-A Dual-NIC Wi-Fi (100M, 6ms) + 4G/5G (80M, 38ms + RLC) colliding
+            // at shared opaque Destination-AS FIFO (40M, 100p) against equal-weight single-path CUBIC!
+            auto w1 = net.CreateNode(), g1 = net.CreateNode(), dc1 = net.CreateNode(), dc2 = net.CreateNode();
+            auto lw0 = net.AddLink(s, w1, 100.0, 3.0);
+            auto lw1 = net.AddLink(w1, dc1, 100.0, 3.0);
+            auto lg0 = net.AddLink(s, g1, 80.0, 19.0, "fifo", 200);
+            auto lg1 = net.AddLink(g1, dc1, 80.0, 19.0);
+            ScheduleRlcAmStalls(lg0.dev_u, 80.0, sim_s, 4.0, 15.0, 38.0, rng);
+            auto lbn = net.AddLink(dc1, dc2, 40.0, 2.0, "fifo", 100);
+            auto ld = net.AddLink(dc2, d, 500.0, 1.0);
+            auto lc0 = net.AddLink(c_s0, dc1, 100.0, 18.0);
+            auto lcd = net.AddLink(dc2, c_d0, 500.0, 1.0);
+
+            eps[0] = net.RegisterScionPath(s, d, 0, {s, w1, dc1, dc2, d}, {lw0, lw1, lbn, ld});
+            eps[1] = net.RegisterScionPath(s, d, 1, {s, g1, dc1, dc2, d}, {lg0, lg1, lbn, ld});
+            ScionPathInfo sp0; sp0.path_id = 0; sp0.dst_as = 201; sp0.local_iface_id = 1;
+            sp0.dir_edges = {{101, 1, 110, 1}, {110, 2, 201, 1}};
+            ScionPathInfo sp1; sp1.path_id = 1; sp1.dst_as = 201; sp1.local_iface_id = 2;
+            sp1.dir_edges = {{102, 1, 120, 1}, {120, 2, 201, 2}};
+            sps = {sp0, sp1};
+
+            comps.push_back(net.AddTcpFlow(c_s0, c_d0, {c_s0, dc1, dc2, c_d0}, {lc0, lbn, lcd}, "TcpCubic", 5001, SeedUniform(rng, 0.05, 0.3), sim_s, meas_s, false));
+            if (IsNativeTcpAlgo(algo)) {
+                auto tf = net.AddTcpFlow(s, d, {s, w1, dc1, dc2, d}, {lw0, lw1, lbn, ld}, algo == "sp_bbr" ? "TcpBbr" : "TcpCubic", 5000, t_start, sim_s, meas_s, false);
+                Simulator::Stop(Seconds(sim_s + 0.5));
+                Simulator::Run();
+                out["goodput_mbps"] = tf->GetGoodputMbps();
+                Simulator::Destroy();
+                PrintJsonMetrics("T2-4", subcase, algo, seed, out);
+                return;
+            }
+            auto h = InstallSapexFlow(s, d, ccfg, sps, eps, 1, 9000, 9100, t_start, sim_s, meas_s);
+            if (ccfg.sbd_algo == SbdAlgo::OracleSbd) {
+                h.ctrl->oracle_shared_pairs.insert(PathPairKey(0, 1));
+            }
+            Simulator::Stop(Seconds(sim_s + 0.5));
+            Simulator::Run();
+            FillBasicSapexMetrics(out, h, sim_s - meas_s);
+            double cg = comps[0]->GetGoodputMbps();
+            out["comp_mbps"] = cg;
+            out["share_pct"] = (out["goodput_mbps"] + cg > 0.01) ? (100.0 * out["goodput_mbps"] / (out["goodput_mbps"] + cg)) : 0.0;
+            out["util_pct"] = 100.0 * (out["goodput_mbps"] + cg) / 40.0;
+            Simulator::Destroy();
+            PrintJsonMetrics("T2-4", subcase, algo, seed, out);
+            return;
+        }
     }
 
     // Disjoint 2x40M multi-hop paths (or 1x100M w/ 25M TBF Policer)
@@ -3547,7 +3686,8 @@ void RunHeldoutSuite(const std::string& subcase, const std::string& algo, uint32
     double base_owd = SeedUniform(rng, 10.0, 65.0);
     double bdp_pkts = (rate * 125.0 * 2.0 * base_owd) / 1400.0;
     uint32_t qp = static_cast<uint32_t>(std::clamp(SeedUniform(rng, 0.4, 2.2) * bdp_pkts, 30.0, 800.0));
-    ccfg.allow_ecn = ccfg.allow_ecn && use_ecn;
+    const bool orig_allow_ecn = ccfg.allow_ecn;
+    ccfg.allow_ecn = orig_allow_ecn && use_ecn;
 
     if (subcase == "unseen_rand_opaque" || subcase == "unseen_rand_hetero_aqm") {
         const char* locs[3] = {"src", "transit", "dst"};
@@ -3612,6 +3752,110 @@ void RunHeldoutSuite(const std::string& subcase, const std::string& algo, uint32
         Simulator::Destroy();
         PrintJsonMetrics("S-HELDOUT", subcase, algo, seed, out);
         return;
+    }
+
+    if (subcase == "unseen_rand_mobile_disjoint" || subcase == "unseen_rand_mobile_dst_bn") {
+        // v4.1 Unseen Randomized Dual-NIC Mobile Wi-Fi + 4G/5G RLC-AM Topologies (frozen post-manifest!)
+        double m_sim_s = 30.0, m_meas_s = 8.0;
+        ccfg.k_max = 2;
+        static const char* kMobAqms[3] = {"fifo", "codel_ecn", "fq_codel"};
+        std::string mqk = kMobAqms[rng() % 3];
+        bool m_ecn = (mqk != "fifo");
+        ccfg.allow_ecn = orig_allow_ecn && m_ecn;
+
+        double w_rate = SeedUniform(rng, 22.0, 50.0);
+        double c_rate = SeedUniform(rng, 18.0, 42.0);
+        double w_owd = SeedUniform(rng, 6.0, 16.0);
+        double c_owd = SeedUniform(rng, 12.0, 58.0);
+        double rlc_hz = SeedUniform(rng, 2.5, 5.5);
+        double rlc_max = SeedUniform(rng, 26.0, 48.0);
+
+        MultiHopScionNetwork net;
+        auto s = net.CreateNode(), d = net.CreateNode();
+        std::vector<ScionPathInfo> sps;
+        std::unordered_map<int, MultiHopScionNetwork::PathEndpoints> eps;
+        ScionPathInfo sp0; sp0.path_id = 0; sp0.dst_as = 201; sp0.local_iface_id = 1;
+        sp0.dir_edges = {{101, 1, 110, 1}, {110, 2, 201, 1}};
+        ScionPathInfo sp1; sp1.path_id = 1; sp1.dst_as = 201; sp1.local_iface_id = 2;
+        sp1.dir_edges = {{102, 1, 120, 1}, {120, 2, 201, 2}};
+        sps = {sp0, sp1};
+
+        if (subcase == "unseen_rand_mobile_disjoint") {
+            auto w1 = net.CreateNode(), w2 = net.CreateNode(), g1 = net.CreateNode(), g2 = net.CreateNode();
+            auto cs0 = net.CreateNode(), cd0 = net.CreateNode(), cs1 = net.CreateNode(), cd1 = net.CreateNode();
+            uint32_t qw = static_cast<uint32_t>(std::clamp(SeedUniform(rng, 0.7, 1.8) * (w_rate * 125.0 * 2.0 * w_owd / 1400.0), 40.0, 240.0));
+            uint32_t qc = static_cast<uint32_t>(std::clamp(SeedUniform(rng, 0.7, 1.8) * (c_rate * 125.0 * 2.0 * c_owd / 1400.0), 60.0, 320.0));
+            auto lw0 = net.AddLink(s, w1, 500.0, 2.0);
+            auto lwb = net.AddLink(w1, w2, w_rate, std::max(2.0, w_owd - 4.0), mqk, qw);
+            auto lw2 = net.AddLink(w2, d, 500.0, 2.0);
+            auto lg0 = net.AddLink(s, g1, 500.0, 2.0);
+            auto lgb = net.AddLink(g1, g2, c_rate, std::max(4.0, c_owd - 4.0), mqk, qc);
+            auto lg2 = net.AddLink(g2, d, 500.0, 2.0);
+            ScheduleRlcAmStalls(lgb.dev_u, c_rate, m_sim_s, rlc_hz, 15.0, rlc_max, rng);
+
+            auto cw0 = net.AddLink(cs0, w1, 500.0, 2.0), cw2 = net.AddLink(w2, cd0, 500.0, 2.0);
+            auto cg0 = net.AddLink(cs1, g1, 500.0, 2.0), cg2 = net.AddLink(g2, cd1, 500.0, 2.0);
+            auto f0 = net.AddTcpFlow(cs0, cd0, {cs0, w1, w2, cd0}, {cw0, lwb, cw2}, "TcpCubic", 5001, SeedUniform(rng, 0.05, 0.4), m_sim_s, m_meas_s, m_ecn);
+            auto f1 = net.AddTcpFlow(cs1, cd1, {cs1, g1, g2, cd1}, {cg0, lgb, cg2}, "TcpCubic", 5002, SeedUniform(rng, 0.05, 0.4), m_sim_s, m_meas_s, m_ecn);
+
+            eps[0] = net.RegisterScionPath(s, d, 0, {s, w1, w2, d}, {lw0, lwb, lw2});
+            eps[1] = net.RegisterScionPath(s, d, 1, {s, g1, g2, d}, {lg0, lgb, lg2});
+            auto h = InstallSapexFlow(s, d, ccfg, sps, eps, 1, 9000, 9100, SeedUniform(rng, 0.05, 0.4), m_sim_s, m_meas_s);
+            Simulator::Stop(Seconds(m_sim_s + 0.5));
+            Simulator::Run();
+            FillBasicSapexMetrics(out, h, m_sim_s - m_meas_s);
+            double cg = f0->GetGoodputMbps() + f1->GetGoodputMbps();
+            out["comp_mbps"] = cg;
+            out["share_pct"] = (out["goodput_mbps"] + cg > 0.01) ? (100.0 * out["goodput_mbps"] / (out["goodput_mbps"] + cg)) : 0.0;
+            out["agg_cap_mbps"] = w_rate + c_rate;
+            out["false_pos"] = (out["sbd_confirmed"] > 0.5) ? 1.0 : 0.0;
+            out["eligible_disjoint_opp"] = 1.0;
+            Simulator::Destroy();
+            PrintJsonMetrics("S-HELDOUT", subcase, algo, seed, out);
+            return;
+        } else {
+            double dst_rate = SeedUniform(rng, 30.0, 70.0);
+            int m_comp = (rng() % 3 == 0) ? 4 : 1;
+            uint32_t qd = static_cast<uint32_t>(std::clamp(SeedUniform(rng, 0.6, 1.8) * (dst_rate * 125.0 * 2.0 * (0.5 * (w_owd + c_owd)) / 1400.0), 50.0, 320.0));
+            auto w1 = net.CreateNode(), g1 = net.CreateNode(), dc1 = net.CreateNode(), dc2 = net.CreateNode();
+            auto lw0 = net.AddLink(s, w1, 200.0, 0.5 * w_owd);
+            auto lw1 = net.AddLink(w1, dc1, 200.0, 0.5 * w_owd);
+            auto lg0 = net.AddLink(s, g1, 120.0, 0.5 * c_owd, "fifo", 240);
+            auto lg1 = net.AddLink(g1, dc1, 120.0, 0.5 * c_owd);
+            ScheduleRlcAmStalls(lg0.dev_u, 120.0, m_sim_s, rlc_hz, 15.0, rlc_max, rng);
+            auto lbn = net.AddLink(dc1, dc2, dst_rate, 2.0, mqk, qd);
+            auto ld = net.AddLink(dc2, d, 500.0, 1.0);
+            eps[0] = net.RegisterScionPath(s, d, 0, {s, w1, dc1, dc2, d}, {lw0, lw1, lbn, ld});
+            eps[1] = net.RegisterScionPath(s, d, 1, {s, g1, dc1, dc2, d}, {lg0, lg1, lbn, ld});
+            std::vector<std::shared_ptr<MultiHopScionNetwork::TcpFlowHandle>> comps;
+            double c_ref_owd = 0.5 * (w_owd + c_owd);
+            for (int m = 0; m < m_comp; ++m) {
+                auto cs = net.CreateNode(), cd = net.CreateNode();
+                auto lc0 = net.AddLink(cs, dc1, 200.0, c_ref_owd);
+                auto lcd = net.AddLink(dc2, cd, 500.0, 1.0);
+                comps.push_back(net.AddTcpFlow(cs, cd, {cs, dc1, dc2, cd}, {lc0, lbn, lcd}, "TcpCubic",
+                                               static_cast<uint16_t>(5100 + m), SeedUniform(rng, 0.05, 0.4), m_sim_s, m_meas_s, m_ecn));
+            }
+            auto h = InstallSapexFlow(s, d, ccfg, sps, eps, 1, 9000, 9100, SeedUniform(rng, 0.05, 0.4), m_sim_s, m_meas_s);
+            if (ccfg.sbd_algo == SbdAlgo::OracleSbd) {
+                h.ctrl->oracle_shared_pairs.insert(PathPairKey(0, 1));
+            }
+            Simulator::Stop(Seconds(m_sim_s + 0.5));
+            Simulator::Run();
+            FillBasicSapexMetrics(out, h, m_sim_s - m_meas_s);
+            double cg = 0.0;
+            for (const auto& cf : comps) cg += cf->GetGoodputMbps();
+            double pg = out["goodput_mbps"];
+            out["comp_mbps"] = cg;
+            out["share_pct"] = (pg + cg > 0.01) ? (100.0 * pg / (pg + cg)) : 0.0;
+            out["fair_share_pct"] = 100.0 / static_cast<double>(m_comp + 1);
+            out["share_ratio"] = (out["fair_share_pct"] > 0.01) ? (out["share_pct"] / out["fair_share_pct"]) : 0.0;
+            out["util_pct"] = 100.0 * (pg + cg) / dst_rate;
+            out["is_fq_codel"] = (mqk == "fq_codel") ? 1.0 : 0.0;
+            Simulator::Destroy();
+            PrintJsonMetrics("S-HELDOUT", subcase, algo, seed, out);
+            return;
+        }
     }
 
     // unseen_rand_n500: Randomized N=500 catalog with randomly placed hidden gems & varying decoy capacities
@@ -3844,6 +4088,7 @@ int main(int argc, char* argv[]) {
     double lockin_eps = 0.16;
     double p4_deep_q = 1.00;
     double wrx_safety = 0.80;
+    double slow_veto_thresh = 0.36;
     double t_curate = 1500.0;
     double b_slew = 0.22;
     double snr_rtt_ratio = 1.0;
@@ -3859,11 +4104,12 @@ int main(int argc, char* argv[]) {
     cmd.AddValue("ecn", "Allow ECN", ecn);
     cmd.AddValue("coop", "Allow peer cooperation", coop);
     cmd.AddValue("l4s", "Enable L4S ECT(1)", l4s);
-    cmd.AddValue("ablate", "Single-factor ablation (none|curation_ablation|peeling|active_sbd|null_power|edge_exon|cluster_cc|p3_wireless|p2_handover|wrx_gate|l4s_fallback)", ablate);
+    cmd.AddValue("ablate", "Single-factor ablation (none|curation_ablation|peeling|active_sbd|null_power|edge_exon|cluster_cc|p3_wireless|p2_handover|wrx_gate|l4s_fallback|iface_aware)", ablate);
     cmd.AddValue("sbd_alpha", "Sensitivity override for SBD lifetime FWER alpha (default 0.01)", sbd_alpha);
     cmd.AddValue("lockin_eps", "Sensitivity override for Lock-In modulation eps (default 0.16)", lockin_eps);
     cmd.AddValue("p4_deep_q", "Sensitivity override for P5->P4 deep queue ratio (default 1.00)", p4_deep_q);
     cmd.AddValue("wrx_safety", "Sensitivity override for W_rx gate safety factor (default 0.80)", wrx_safety);
+    cmd.AddValue("slow_veto_thresh", "Sensitivity override for v4.1 Tier-A slow passive veto threshold (default 0.36)", slow_veto_thresh);
     cmd.AddValue("t_curate", "Sensitivity override for T_curate_ms (default 1500)", t_curate);
     cmd.AddValue("b_slew", "Sensitivity override for slew bound b_slew (default 0.22)", b_slew);
     cmd.AddValue("snr_rtt_ratio", "T2-SNR competing TCP RTT ratio", snr_rtt_ratio);
@@ -3893,6 +4139,7 @@ int main(int argc, char* argv[]) {
     ccfg.rk.lockin_eps = lockin_eps;
     ccfg.rk.p4_deep_q_ratio = p4_deep_q;
     ccfg.rk.wrx_safety = wrx_safety;
+    ccfg.rk.slow_veto_thresh = slow_veto_thresh;
 
     if (ablate == "curation_ablation") ccfg.curation_algo = CurationAlgo::NaiveTopK;
     else if (ablate == "peeling") ccfg.rk.enable_peeling = false;
@@ -3904,6 +4151,7 @@ int main(int argc, char* argv[]) {
     else if (ablate == "p2_handover") ccfg.rk.enable_p2_handover = false;
     else if (ablate == "wrx_gate") ccfg.rk.enable_wrx_gate = false;
     else if (ablate == "l4s_fallback") ccfg.rk.enable_l4s_fallback = false;
+    else if (ablate == "iface_aware") ccfg.rk.enable_iface_aware_sbd = false;
     else if (ablate != "none") {
         std::cerr << "Unknown ablation: " << ablate << "\n";
         return 1;

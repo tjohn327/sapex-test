@@ -64,6 +64,7 @@ type IOKey struct {
 // PathDescriptor holds pre-extracted SCION path topology & metadata for O(1) hot-path lookups.
 type PathDescriptor struct {
 	ID                  string
+	LocalIfaceID        uint32 // v4.1: local OS physical NIC index (0 = unknown/single -> fail-closed v4.0)
 	DirEdges            []DirEdge
 	UndirEdges          []UndirEdge
 	UndirEdgeSet        map[UndirEdge]struct{}

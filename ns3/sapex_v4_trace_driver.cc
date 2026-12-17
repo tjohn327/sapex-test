@@ -88,11 +88,15 @@ int main() {
             last_probes.clear();
             causal_q.clear();
             last_silence = -1;
-        } else if (cmd == "PATH") {
+        } else if (cmd == "PATH" || cmd == "PATH_IF") {
             ScionPathInfo pi;
             std::string exp_s;
             int n_edges = 0;
-            iss >> pi.path_id >> pi.dst_as >> exp_s >> pi.static_latency_ms >> pi.static_bw_mbps >> pi.mtu >> n_edges;
+            if (cmd == "PATH_IF") {
+                iss >> pi.path_id >> pi.dst_as >> pi.local_iface_id >> exp_s >> pi.static_latency_ms >> pi.static_bw_mbps >> pi.mtu >> n_edges;
+            } else {
+                iss >> pi.path_id >> pi.dst_as >> exp_s >> pi.static_latency_ms >> pi.static_bw_mbps >> pi.mtu >> n_edges;
+            }
             double exp_v = ParseDoubleOrNaN(exp_s);
             pi.expiry_ms = (exp_v < 0.0) ? std::numeric_limits<double>::infinity() : exp_v;
             for (int i = 0; i < n_edges; ++i) {
@@ -253,6 +257,9 @@ int main() {
                       << "," << ctrl->graph.exonerated_disjoint_pairs
                       << "," << ctrl->graph.sbd_sbl_avoidances
                       << "," << ctrl->graph.passive_evals
+                      << "],\"soft_sbd\":[" << ctrl->graph.soft_exonerated_pairs
+                      << "," << ctrl->graph.soft_exon_vetoes
+                      << "," << ctrl->graph.soft_exon_revokes
                       << "],\"bw_upper_cnt\":" << bw_upper_cnt
                       << ",\"max_cl_nc\":" << max_cl_nc
                       << ",\"p4_cnt\":" << p4_cnt

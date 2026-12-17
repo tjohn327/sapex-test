@@ -532,3 +532,276 @@ func TestPhaseBRootCauseStructuralFixes(t *testing.T) {
 		t.Fatalf("expected RFC 9331 initial PragueAlpha=1.0, got %.3f", clL4.PragueAlpha)
 	}
 }
+
+func TestV41InterfaceAwareDisjointEvidenceAndExactNullShifts(t *testing.T) {
+	// 1. Exact zero-MC null expectation E_{H0}[E] == 1.000000 across arbitrary half-chip shifts (|lag| <= 8) for K=2,3,4!
+	H := SylvesterHadamard(16)
+	W := TrendOrthogonalIndices(16)
+	rng := NewSplitMix64(4141)
+	y := make([]float64, 16)
+	mask := make([]bool, 16)
+	for i := 0; i < 16; i++ {
+		y[i] = 12.0 + 1.5*float64(i) + 2.5*rng.Uniform(-1, 1)
+		mask[i] = (i != 2 && i != 9 && i != 13) // 3 missing chips + strong linear drift
+	}
+	for lag := -10; lag <= 10; lag++ {
+		for _, kNuis := range []int{1, 2, 3} {
+			nuis := append([]int(nil), W[:kNuis]...)
+			pool := append([]int(nil), W[kNuis:]...)
+			selfRow := nuis[0]
+			sumE := 0.0
+			cnt := 0
+			for _, tr := range pool {
+				for _, sgn := range []float64{-1.0, 1.0} {
+					sumE += ComputeV4EValueShifted(y, mask, H, tr, sgn, pool, nuis, 0.08, selfRow, lag)
+					cnt++
+				}
+			}
+			meanE := sumE / float64(cnt)
+			if math.Abs(meanE-1.0) > 1e-12 {
+				t.Fatalf("E_H0[E] violated at lag=%d kNuis=%d: got %.15f (want 1.0)", lag, kNuis, meanE)
+			}
+		}
+	}
+
+	// 2. IsTierADisjoint truth table (must fail closed on LocalIfaceID==0, same NIC, same SrcAS,
+	//    SrcAS-as-transit bypass 101->102->201 vs 102->120->201, shared edge, shared transit AS)
+	ctrl := NewSapexV4Controller(DefaultControllerConfig())
+	pWifi := ScionPathInfo{PathID: 0, DstAS: 201, LocalIfaceID: 1, DirEdges: []ScionEdge{{101, 1, 110, 1}, {110, 2, 201, 1}}, ExpiryMs: math.Inf(1)}
+	p5G := ScionPathInfo{PathID: 1, DstAS: 201, LocalIfaceID: 2, DirEdges: []ScionEdge{{102, 1, 120, 1}, {120, 2, 201, 2}}, ExpiryMs: math.Inf(1)}
+	pNoIf := ScionPathInfo{PathID: 2, DstAS: 201, LocalIfaceID: 0, DirEdges: []ScionEdge{{103, 1, 130, 1}, {130, 2, 201, 3}}, ExpiryMs: math.Inf(1)}
+	pSameSrc := ScionPathInfo{PathID: 3, DstAS: 201, LocalIfaceID: 3, DirEdges: []ScionEdge{{101, 2, 140, 1}, {140, 2, 201, 4}}, ExpiryMs: math.Inf(1)}
+	pShTr := ScionPathInfo{PathID: 4, DstAS: 201, LocalIfaceID: 4, DirEdges: []ScionEdge{{104, 1, 110, 3}, {110, 4, 201, 5}}, ExpiryMs: math.Inf(1)}
+	pSrcAsTransit := ScionPathInfo{PathID: 5, DstAS: 201, LocalIfaceID: 1, DirEdges: []ScionEdge{{101, 3, 102, 9}, {102, 8, 201, 6}}, ExpiryMs: math.Inf(1)}
+	ctrl.SetPaths([]ScionPathInfo{pWifi, p5G, pNoIf, pSameSrc, pShTr, pSrcAsTransit})
+	if !ctrl.isTierADisjoint(0, 1) {
+		t.Fatalf("expected Tier-A disjoint Wi-Fi(101->110->201) + 5G(102->120->201) to be true")
+	}
+	if ctrl.isTierADisjoint(0, 2) {
+		t.Fatalf("expected LocalIfaceID==0 to fail closed (false)")
+	}
+	if ctrl.isTierADisjoint(0, 3) {
+		t.Fatalf("expected same SrcAS (101) to fail closed (false)")
+	}
+	if ctrl.isTierADisjoint(0, 4) {
+		t.Fatalf("expected shared transit AS (110) to fail closed (false)")
+	}
+	if ctrl.isTierADisjoint(5, 1) {
+		t.Fatalf("expected SrcAS-as-transit overlap (101->102->201 vs 102->120->201) to fail closed (false)")
+	}
+
+	// 3. MaxAllLagSlowCorr separates shared 200 ms sawtooth under 50 ms RLC spikes from independent noise
+	n := 500
+	si := make([]float64, n)
+	sjShared := make([]float64, n)
+	sjDisj := make([]float64, n)
+	for i := 0; i < n; i++ {
+		saw0 := 25.0 * float64(i%100) / 100.0
+		saw1 := 25.0 * float64((i+12)%100) / 100.0
+		rlc := 0.0
+		if i%23 == 0 || i%23 == 1 {
+			rlc = 40.0
+		}
+		si[i] = saw0 + 1.5*rng.Uniform(-1, 1)
+		sjShared[i] = saw1 + rlc + 3.0*rng.Uniform(-1, 1)
+		sjDisj[i] = rlc + 4.0*rng.Uniform(-1, 1)
+	}
+	rShared := MaxAllLagSlowCorr(si, sjShared, 25, 20, 0.02)
+	rDisj := MaxAllLagSlowCorr(si, sjDisj, 25, 20, 0.02)
+	if rShared < 0.45 {
+		t.Fatalf("expected shared slow sawtooth corr >= 0.45 under RLC bursts, got %.3f", rShared)
+	}
+	if rDisj >= 0.36 {
+		t.Fatalf("expected disjoint noise slow corr < 0.36, got %.3f", rDisj)
+	}
+
+	// 4. R1-1/R1-2 regressions: staggered-join tail alignment, boxTicks<1 NaN guard, zero-variance policer fail-closed, d_rtt>350ms fail-closed, ECN OOG veto
+	if !math.IsNaN(MaxAllLagSlowCorr(si, sjShared, 25, 0, 0.02)) {
+		t.Fatalf("expected boxTicks=0 to return NaN")
+	}
+	flat := make([]float64, n)
+	if !math.IsNaN(MaxAllLagSlowCorr(flat, flat, 25, 10, 0.02)) {
+		t.Fatalf("expected zero-variance policer series to return NaN (fail-closed)")
+	}
+	// Staggered join: si spans 600 ticks [0..599], sj spans last 450 ticks [150..599] with identical shared sawtooth at the overlapping tail!
+	siLong := make([]float64, 600)
+	sjLate := make([]float64, 450)
+	for i := 0; i < 600; i++ {
+		if i < 150 {
+			siLong[i] = 5.0 * rng.Uniform(-1, 1)
+		} else {
+			siLong[i] = 24.0 * float64((i-150)%100) / 100.0
+		}
+	}
+	for i := 0; i < 450; i++ {
+		sjLate[i] = 24.0 * float64(i%100) / 100.0
+	}
+	if rStag := MaxAllLagSlowCorr(siLong, sjLate, 25, 10, 0.02); math.IsNaN(rStag) || rStag < 0.90 {
+		t.Fatalf("staggered-join tail alignment failed: got r=%.4f want >= 0.90", rStag)
+	}
+	// EvalSlowPassiveVeto fail-closed on flat policer & dRTT > 350 ms; veto on ECN OOG peak!
+	vCtrl := NewSapexV4Controller(DefaultControllerConfig())
+	vCtrl.SetPaths([]ScionPathInfo{pWifi, p5G})
+	for k := 0; k < 550; k++ {
+		tMs := float64(k+1) * 10.0
+		vCtrl.Graph.Observe(&pWifi, tMs, false, 20.0, 10.0, false, 1400, -1, tMs-20.0, false, 10.0, 1)
+		vCtrl.Graph.Observe(&p5G, tMs, false, 60.0, 30.0, false, 1400, -1, tMs-60.0, false, 30.0, 1)
+	}
+	if evFlat := vCtrl.evalSlowPassiveVeto(0, 1, 5510.0, 40.0, 0.36); evFlat.valid {
+		t.Fatalf("zero-variance flat policer failed open: %+v", evFlat)
+	}
+	if evHuge := vCtrl.evalSlowPassiveVeto(0, 1, 5510.0, 400.0, 0.36); evHuge.valid {
+		t.Fatalf("dRTT=400ms > 350ms lag-grid horizon failed open: %+v", evHuge)
+	}
+	// Shared flat-OWD ECN sawtooth on a shared ECN bottleneck MUST be powered and vetoed!
+	eCtrl := NewSapexV4Controller(DefaultControllerConfig())
+	eCtrl.SetPaths([]ScionPathInfo{pWifi, p5G})
+	for k := 0; k < 550; k++ {
+		tMs := float64(k+1) * 10.0
+		ecn0 := (k % 60) >= 40
+		ecn1 := ((k + 4) % 60) >= 40
+		eCtrl.Graph.Observe(&pWifi, tMs, false, 20.0, 10.0, ecn0, 1400, -1, tMs-20.0, false, 10.0, 1)
+		eCtrl.Graph.Observe(&p5G, tMs, false, 60.0, 30.0, ecn1, 1400, -1, tMs-60.0, false, 30.0, 1)
+	}
+	if evEcn := eCtrl.evalSlowPassiveVeto(0, 1, 5510.0, 40.0, 0.36); !evEcn.valid || !evEcn.vetoed {
+		t.Fatalf("shared flat-OWD ECN sawtooth failed to veto: %+v", evEcn)
+	}
+}
+
+func TestV41RootCauseMultiNicCurationStructuralFixes(t *testing.T) {
+	// 1. Attack 6 (Downstream gem & regime-shift lockout): 15M incumbent p0 on 100M fe1 MUST promote 100M (and 30M) shadow gem p1!
+	cfg := DefaultControllerConfig()
+	cfg.KMax = 2
+	ctrl := NewSapexV4Controller(cfg)
+	p0 := ScionPathInfo{PathID: 0, DstAS: 201, LocalIfaceID: 1, DirEdges: []ScionEdge{{101, 1, 110, 1}, {110, 2, 111, 1}, {111, 2, 201, 1}}, ExpiryMs: math.Inf(1)}
+	p1 := ScionPathInfo{PathID: 1, DstAS: 201, LocalIfaceID: 1, DirEdges: []ScionEdge{{101, 1, 110, 1}, {110, 3, 112, 1}, {112, 2, 201, 2}}, ExpiryMs: math.Inf(1)}
+	p2 := ScionPathInfo{PathID: 2, DstAS: 201, LocalIfaceID: 2, DirEdges: []ScionEdge{{102, 1, 120, 1}, {120, 2, 201, 3}}, ExpiryMs: math.Inf(1)}
+	p3 := ScionPathInfo{PathID: 3, DstAS: 201, LocalIfaceID: 2, DirEdges: []ScionEdge{{102, 1, 121, 1}, {121, 2, 201, 4}}, ExpiryMs: math.Inf(1)}
+	ctrl.SetPaths([]ScionPathInfo{p0, p1, p2, p3})
+	ctrl.WorkingSet = []int{0, 2}
+	// Cold-start MaybeProbe emits active self-capacity calibration probes for active incumbents first!
+	probes0 := ctrl.SelectPathWeights(0.0, false, false, 0, 0, 1400, 0, 10000, 0, nil)
+	gotCal0, gotCal2 := false, false
+	for _, pr := range probes0 {
+		if pr.PacketPair && pr.PathID == 0 {
+			gotCal0 = true
+		}
+		if pr.PacketPair && pr.PathID == 2 {
+			gotCal2 = true
+		}
+	}
+	if !gotCal0 || !gotCal2 {
+		t.Fatalf("expected cold-start multi-NIC self-calibration probes on active [0,2], got %+v", probes0)
+	}
+	// p0 has own capacity 15M & data 15M; p1 has shadow capacity 100M; p2/p3 have 20M
+	ctrl.Graph.Observe(&p0, 100.0, false, 20.0, 10.0, false, 1400, 15.0, 80.0, true, 10.0, 1)
+	ps0 := ctrl.Graph.GetPath(0, 10.0)
+	ps0.BWFromData, ps0.BWMbps, ps0.BWMeasured, ps0.Verified = true, 15.0, true, true
+	ctrl.Graph.Observe(&p1, 110.0, false, 20.0, 10.0, false, 1400, 100.0, 90.0, true, 10.0, 1)
+	ctrl.Graph.Observe(&p1, 250.0, false, 20.0, 10.0, false, 1400, 100.0, 230.0, true, 10.0, 1)
+	ctrl.Graph.Observe(&p2, 120.0, false, 40.0, 20.0, false, 1400, 20.0, 80.0, true, 20.0, 1)
+	ctrl.Graph.Observe(&p3, 130.0, false, 45.0, 22.5, false, 1400, 20.0, 85.0, true, 22.5, 1)
+	ctrl.SelectPathWeights(2000.0, false, false, 0, 1024, 1400, 200, 10000, 0, nil)
+	if !containsInt(ctrl.WorkingSet, 1) || !containsInt(ctrl.WorkingSet, 2) {
+		t.Fatalf("Attack 6 FAILED: 100M downstream gem p1 locked out by 15M incumbent p0: ws=%v", ctrl.WorkingSet)
+	}
+
+	// 2. L13/L14 self-capacity stability: congested incumbent (data=12M, fresh pair=30M) stays rock-solid vs 20 shadow paths at 30M!
+	stCtrl := NewSapexV4Controller(cfg)
+	var stPaths []ScionPathInfo
+	for i := 0; i < 20; i++ {
+		stPaths = append(stPaths, ScionPathInfo{
+			PathID: i, DstAS: 201, LocalIfaceID: 1,
+			DirEdges: []ScionEdge{{101, 1, 110, 1}, {110, uint16(2 + i), uint32(130 + i), 1}, {uint32(130 + i), 2, 201, uint16(1 + i)}},
+			ExpiryMs: math.Inf(1),
+		})
+	}
+	stPaths = append(stPaths, ScionPathInfo{
+		PathID: 20, DstAS: 201, LocalIfaceID: 2,
+		DirEdges: []ScionEdge{{102, 1, 120, 1}, {120, 2, 201, 30}},
+		ExpiryMs: math.Inf(1),
+	})
+	stCtrl.SetPaths(stPaths)
+	stCtrl.WorkingSet = []int{0, 20}
+	for i := range stPaths {
+		rtt := 32.0
+		bw := 30.0
+		if stPaths[i].PathID == 20 {
+			rtt, bw = 70.0, 25.0
+		}
+		stCtrl.Graph.Observe(&stPaths[i], 200.0, false, rtt, rtt*0.5, false, 1400, bw, 200.0-rtt, true, rtt*0.5, 1)
+	}
+	psSt0 := stCtrl.Graph.GetPath(0, 16.0)
+	psSt0.BWFromData, psSt0.BWMbps = true, 12.0 // congested fair-share vs CUBIC, fresh PairBWMbps == 30.0!
+	stCtrl.SelectPathWeights(2500.0, false, false, 0, 1024, 1400, 500, 10000, 0, nil)
+	if !containsInt(stCtrl.WorkingSet, 0) || !containsInt(stCtrl.WorkingSet, 20) {
+		t.Fatalf("L13 self-capacity stability FAILED: incumbent 0 evicted by identical-capacity shadow path: ws=%v", stCtrl.WorkingSet)
+	}
+
+	// 3. Attack 7 (Avoidable L2 / dual-homed DstAS escape + clones + lower-tier clean alt) AND L14 2-witness lock!
+	a7Ctrl := NewSapexV4Controller(cfg)
+	var a7Paths []ScionPathInfo
+	a7Paths = append(a7Paths, ScionPathInfo{PathID: 0, DstAS: 201, LocalIfaceID: 1, DirEdges: []ScionEdge{{101, 1, 110, 1}, {110, 2, 201, 1}}, ExpiryMs: math.Inf(1)})
+	// 15 bad clones on NIC 2 all entering bad DstAS border router 201#2 (40M, 30..31.4ms)
+	for i := 0; i < 15; i++ {
+		a7Paths = append(a7Paths, ScionPathInfo{
+			PathID: 1 + i, DstAS: 201, LocalIfaceID: 2,
+			DirEdges: []ScionEdge{{102, 1, uint32(120 + i), 1}, {uint32(120 + i), 2, 201, 2}},
+			ExpiryMs: math.Inf(1),
+		})
+	}
+	// Clean path 20 on NIC 2 entering uncongested border router 201#3 (lower tier 25M, 32ms)
+	a7Paths = append(a7Paths, ScionPathInfo{
+		PathID: 20, DstAS: 201, LocalIfaceID: 2,
+		DirEdges: []ScionEdge{{102, 2, 160, 1}, {160, 2, 201, 3}},
+		ExpiryMs: math.Inf(1),
+	})
+	a7Ctrl.SetPaths(a7Paths)
+	for i := range a7Paths {
+		pid := a7Paths[i].PathID
+		bw, rtt := 40.0, 30.0+0.1*float64(pid)
+		if pid == 0 {
+			bw, rtt = 40.0, 20.0
+		} else if pid == 20 {
+			bw, rtt = 25.0, 32.0
+		}
+		a7Ctrl.Graph.Observe(&a7Paths[i], 200.0, false, rtt, rtt*0.5, false, 1400, bw, 200.0-rtt, true, rtt*0.5, 1)
+	}
+	a7Ctrl.WorkingSet = []int{0, 1}
+	trk01 := a7Ctrl.Graph.getPairSBD(MakePathPairKey(0, 1))
+	trk01.State = SbdShared
+	trk01.StateExpiryMs = 30000.0
+	a7Ctrl.LastCurateMs = -1e9
+	a7Ctrl.SelectPathWeights(3000.0, false, false, 0, 1024, 1400, 500, 10000, 0, nil)
+	if !containsInt(a7Ctrl.WorkingSet, 0) || !containsInt(a7Ctrl.WorkingSet, 20) {
+		t.Fatalf("Attack 7 FAILED: expected escape to clean egress path 20 despite 15 clones & lower tier, got ws=%v", a7Ctrl.WorkingSet)
+	}
+	// Now confirm 2nd Tier-A witness (0, 20) Shared too -> unavoidable L14 lock (MUST stay on [0, 20], zero 3rd rotation!)
+	trk020 := a7Ctrl.Graph.getPairSBD(MakePathPairKey(0, 20))
+	trk020.State = SbdShared
+	trk020.StateExpiryMs = 30000.0
+	a7Ctrl.LastCurateMs = -1e9
+	a7Ctrl.SelectPathWeights(5000.0, false, false, 0, 1024, 1400, 800, 10000, 0, nil)
+	if !containsInt(a7Ctrl.WorkingSet, 0) || !containsInt(a7Ctrl.WorkingSet, 20) {
+		t.Fatalf("L14 2-witness unavoidable lock FAILED: expected [0, 20] retained, got ws=%v", a7Ctrl.WorkingSet)
+	}
+
+	// 4. Attack 7 Mirrored Anchor-Side Escape: p1 (20ms) + p2 (22ms, clean) on NIC 2, sole p0 (35ms) on NIC 1!
+	mCtrl := NewSapexV4Controller(cfg)
+	mp0 := ScionPathInfo{PathID: 0, DstAS: 201, LocalIfaceID: 1, DirEdges: []ScionEdge{{101, 1, 110, 1}, {110, 2, 201, 1}}, ExpiryMs: math.Inf(1)}
+	mp1 := ScionPathInfo{PathID: 1, DstAS: 201, LocalIfaceID: 2, DirEdges: []ScionEdge{{102, 1, 120, 1}, {120, 2, 201, 2}}, ExpiryMs: math.Inf(1)}
+	mp2 := ScionPathInfo{PathID: 2, DstAS: 201, LocalIfaceID: 2, DirEdges: []ScionEdge{{102, 2, 125, 1}, {125, 2, 201, 3}}, ExpiryMs: math.Inf(1)}
+	mCtrl.SetPaths([]ScionPathInfo{mp0, mp1, mp2})
+	mCtrl.Graph.Observe(&mp0, 200.0, false, 35.0, 17.5, false, 1400, 40.0, 165.0, true, 17.5, 1)
+	mCtrl.Graph.Observe(&mp1, 200.0, false, 20.0, 10.0, false, 1400, 40.0, 180.0, true, 10.0, 1)
+	mCtrl.Graph.Observe(&mp2, 200.0, false, 22.0, 11.0, false, 1400, 40.0, 178.0, true, 11.0, 1)
+	mCtrl.WorkingSet = []int{1, 0}
+	mtrk := mCtrl.Graph.getPairSBD(MakePathPairKey(0, 1))
+	mtrk.State = SbdShared
+	mtrk.StateExpiryMs = 30000.0
+	mCtrl.LastCurateMs = -1e9
+	mCtrl.SelectPathWeights(3000.0, false, false, 0, 1024, 1400, 500, 10000, 0, nil)
+	if !containsInt(mCtrl.WorkingSet, 0) || !containsInt(mCtrl.WorkingSet, 2) {
+		t.Fatalf("Attack 7 mirrored anchor-side escape FAILED: expected [2, 0], got ws=%v", mCtrl.WorkingSet)
+	}
+}

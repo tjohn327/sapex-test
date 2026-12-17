@@ -55,6 +55,7 @@ func DescriptorToScionPathInfoV4(pid int, d *graph.PathDescriptor, tOrigin time.
 	info := v4core.ScionPathInfo{
 		PathID:          pid,
 		DstAS:           dstAS,
+		LocalIfaceID:    d.LocalIfaceID,
 		DirEdges:        edges,
 		ExpiryMs:        expMs,
 		StaticLatencyMs: lat,
@@ -353,6 +354,13 @@ func (v *V4Controller) SbdBreakdown() (int, int, int) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.core.Graph.LockInConfirmedPairs, v.core.Graph.PassiveConfirmedPairs, v.core.Graph.ExoneratedDisjointPairs
+}
+
+// SoftSbdBreakdown returns v4.1 Tier-A soft exoneration (exonerations, vetoes, revocations).
+func (v *V4Controller) SoftSbdBreakdown() (int, int, int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.core.Graph.SoftExoneratedPairs, v.core.Graph.SoftExonVetoes, v.core.Graph.SoftExonRevokes
 }
 
 // P3Stats returns cumulative Plane B P3 wireless guard (exonerations, revocations) across subflows.

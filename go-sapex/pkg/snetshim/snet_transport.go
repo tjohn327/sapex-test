@@ -342,6 +342,7 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 	type revPathCache struct {
 		rpath snet.DataplanePath
 		ov    net.UDPAddr
+		srcIA addr.IA
 	}
 	type pairTiming struct {
 		t1   int64
@@ -402,7 +403,10 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 				}
 			}
 		}
-		fk := fmt.Sprintf("%s:%d:%d", pkt.Source.IA, udpPay.SrcPort, h.FlowTag)
+		fk := fmt.Sprintf("flow:%d", h.FlowTag)
+		if h.FlowTag == 0 {
+			fk = fmt.Sprintf("%s:%d:0", pkt.Source.IA, udpPay.SrcPort)
+		}
 		fr, exists := flows[fk]
 		if !exists {
 			if len(flows) >= maxServerFlows {
@@ -449,7 +453,7 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 				break
 			}
 		}
-		fr.revPaths[h.PathIdx] = revPathCache{rpath: rpath, ov: ovCopy}
+		fr.revPaths[h.PathIdx] = revPathCache{rpath: rpath, ov: ovCopy, srcIA: pkt.Source.IA}
 
 		var ackFlags byte
 		if ceMarked {
@@ -541,7 +545,7 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 		outPath := rpath
 		outOv := ovCopy
 		if h.ReplyHint != ReplyHintSymmetric {
-			if alt, ok := fr.revPaths[h.ReplyHint]; ok {
+			if alt, ok := fr.revPaths[h.ReplyHint]; ok && alt.srcIA == pkt.Source.IA {
 				outPath = alt.rpath
 				outOv = alt.ov
 			}
@@ -591,12 +595,16 @@ func RunServer(ctx context.Context, localAddrStr, sciondAddr string) error {
 	}
 }
 
-// TransferOptions configures a real SCION multipath client transfer driven by SAPEX-NG v3.2.
+// TransferOptions configures a real SCION multipath client transfer driven by SAPEX-NG v4.1.
 type TransferOptions struct {
-	LocalAddr     string
-	RemoteAddr    string
-	SciondAddr    string
-	Algo          string // "sapex-ng" (P1+ MP-BBRv3-Q+), "sapex-ng-olia" (V3_ExtOliaAdapter), "mpquic-olia", "olia-mp", "single-path", "static-ecmp"
+	LocalAddr      string
+	RemoteAddr     string
+	SciondAddr     string
+	LocalAddr2     string  // Optional secondary physical NIC UDP address (dual-NIC multi-homing)
+	SciondAddr2    string  // Optional secondary SrcAS SCION daemon gRPC address
+	NoIfaceAware   bool    // Single-factor ablation: disable v4.1 Tier-A interface-aware SBD
+	SlowVetoThresh float64 // Optional override for v4.1 multi-scale passive veto threshold (<=0 -> default 0.36)
+	Algo           string  // "sapex-v4", "sapex-ng", "sapex-v4-olia", "mp-bbrv3-uncoupled", "mpquic-olia", "single-path", "static-ecmp"
 	Mode          string // "cc" or "cbr"
 	Intent        string // Legacy alias for TrafficClass ("auto", "interactive", "bulk", "datagram")
 	TrafficClass  string // "auto", "interactive", "media", "bulk", "scavenger", "cbr"
@@ -652,6 +660,9 @@ type TransferReport struct {
 	SbdActiveConfirm       int                `json:"sbd_active_confirmations"`
 	SbdPassiveConfirm      int                `json:"sbd_passive_confirmations"`
 	SbdExonerated          int                `json:"sbd_exonerated"`
+	SbdSoftExon            int                `json:"sbd_soft_exonerated"`
+	SbdSoftVetoes          int                `json:"sbd_soft_vetoes"`
+	SbdSoftRevokes         int                `json:"sbd_soft_revokes"`
 	LockInSBL              int                `json:"lockin_sbl_detections"`
 	P3Exons                int                `json:"p3_exons"`
 	P3Revokes              int                `json:"p3_revokes"`
@@ -683,7 +694,35 @@ func ScalePairBandwidthMbps(pairSizeBytes int, dispNs uint32) float64 {
 	return est
 }
 
-// RunTransfer executes a real SCION UDP/snet multipath transfer driven by SAPEX-NG v3.2.
+// resolveLocalIfaceIndex maps a local IP address to its Linux/OS non-loopback net.Interface.Index (>=1), or 0 if unmatched/unspecified/loopback.
+func resolveLocalIfaceIndex(ip net.IP) uint32 {
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() {
+		return 0
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return 0
+	}
+	for _, ifc := range ifaces {
+		if (ifc.Flags & net.FlagLoopback) != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.Equal(ip) {
+				if ifc.Index > 0 {
+					return uint32(ifc.Index)
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// RunTransfer executes a real SCION UDP/snet multipath transfer driven by SAPEX-NG v4.1.
 func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, error) {
 	if opts.PacketSize <= HeaderLen {
 		opts.PacketSize = 1200
@@ -701,53 +740,138 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		opts.Algo = "sapex-ng"
 	}
 
-	sd, err := daemon.NewService(opts.SciondAddr).Connect(ctx)
-	if err != nil {
-		return TransferReport{}, fmt.Errorf("sciond connect: %w", err)
+	type scionEndpoint struct {
+		sd            daemon.Connector
+		pconn         snet.PacketConn
+		underlayUDP   *net.UDPConn
+		localIA       addr.IA
+		localAddrPort *net.UDPAddr
+		srcHost       addr.Host
+		ifaceID       uint32
 	}
-	defer sd.Close()
 	scmpCh := make(chan SCMPAlert, 64)
-	pconn, localIA, err := OpenSCIONPacketConn(ctx, opts.LocalAddr, sd, &scmpHandler{ch: scmpCh})
+	openEndpoint := func(localAddr, sciondAddr string) (*scionEndpoint, error) {
+		sdConn, err := daemon.NewService(sciondAddr).Connect(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("sciond connect (%s): %w", sciondAddr, err)
+		}
+		pc, lia, err := OpenSCIONPacketConn(ctx, localAddr, sdConn, &scmpHandler{ch: scmpCh})
+		if err != nil {
+			sdConn.Close()
+			return nil, err
+		}
+		var uUDP *net.UDPConn
+		if spc, ok := pc.(*snet.SCIONPacketConn); ok && spc.Conn != nil {
+			uUDP = spc.Conn
+			if opts.AllowECN != nil && !*opts.AllowECN {
+				_ = SetSocketECN(uUDP, ECNNotECT)
+			} else if opts.L4SCapable {
+				_ = SetSocketECN(uUDP, ECNECT1)
+			}
+		}
+		lap := pc.LocalAddr().(*net.UDPAddr)
+		lip, _ := netip.ParseAddr(lap.IP.String())
+		if !lip.IsValid() {
+			lip = netip.MustParseAddr("127.0.0.1")
+		}
+		// Never fabricate distinct interface IDs: verbatim OS ifindex (0 if unspecified/loopback/unresolved).
+		// Two IPs sharing one NIC yield equal ifindex -> Layer-0 IsTierADisjoint fails closed!
+		ifID := resolveLocalIfaceIndex(lap.IP)
+		return &scionEndpoint{
+			sd:            sdConn,
+			pconn:         pc,
+			underlayUDP:   uUDP,
+			localIA:       lia,
+			localAddrPort: lap,
+			srcHost:       addr.HostIP(lip),
+			ifaceID:       ifID,
+		}, nil
+	}
+
+	if (opts.LocalAddr2 != "") != (opts.SciondAddr2 != "") {
+		return TransferReport{}, fmt.Errorf("dual-NIC mode requires both -local2 and -sciond2 (got local2=%q sciond2=%q)", opts.LocalAddr2, opts.SciondAddr2)
+	}
+	dualNic := (opts.LocalAddr2 != "" && opts.SciondAddr2 != "")
+	ep0, err := openEndpoint(opts.LocalAddr, opts.SciondAddr)
 	if err != nil {
 		return TransferReport{}, err
 	}
-	defer pconn.Close()
-	var underlayUDP *net.UDPConn
-	if spc, ok := pconn.(*snet.SCIONPacketConn); ok && spc.Conn != nil {
-		underlayUDP = spc.Conn
-		if opts.AllowECN != nil && !*opts.AllowECN {
-			_ = SetSocketECN(underlayUDP, ECNNotECT)
-		} else if opts.L4SCapable {
-			_ = SetSocketECN(underlayUDP, ECNECT1)
+	defer ep0.sd.Close()
+	defer ep0.pconn.Close()
+
+	endpoints := []*scionEndpoint{ep0}
+	var ep1 *scionEndpoint
+	if dualNic {
+		ep1, err = openEndpoint(opts.LocalAddr2, opts.SciondAddr2)
+		if err != nil {
+			return TransferReport{}, err
 		}
+		defer ep1.sd.Close()
+		defer ep1.pconn.Close()
+		endpoints = append(endpoints, ep1)
 	}
 	l4sSocketDropped := false
 	remote, err := snet.ParseUDPAddr(opts.RemoteAddr)
 	if err != nil {
 		return TransferReport{}, err
 	}
-	var spaths []snet.Path
-	if remote.IA == localIA {
-		spaths = []snet.Path{snetpath.Path{
-			Src:           localIA,
-			Dst:           remote.IA,
-			DataplanePath: snetpath.Empty{},
-			NextHop:       remote.Host,
-			Meta: snet.PathMetadata{
-				MTU:    1472,
-				Expiry: time.Now().Add(time.Hour),
-			},
-		}}
-	} else {
-		spaths, err = sd.Paths(ctx, remote.IA, localIA, daemon.PathReqFlags{Refresh: true})
-		if err != nil || len(spaths) == 0 {
-			return TransferReport{}, fmt.Errorf("no SCION paths to %s: %v", remote.IA, err)
+	fetchAllDescs := func(qCtx context.Context) ([]*graph.PathDescriptor, map[string]*scionEndpoint, error) {
+		var combined []*graph.PathDescriptor
+		epMap := make(map[string]*scionEndpoint)
+		seenID := make(map[string]bool)
+		for _, ep := range endpoints {
+			var spaths []snet.Path
+			if remote.IA == ep.localIA {
+				spaths = []snet.Path{snetpath.Path{
+					Src:           ep.localIA,
+					Dst:           remote.IA,
+					DataplanePath: snetpath.Empty{},
+					NextHop:       remote.Host,
+					Meta: snet.PathMetadata{
+						MTU:    1472,
+						Expiry: time.Now().Add(time.Hour),
+					},
+				}}
+			} else {
+				var perr error
+				spaths, perr = ep.sd.Paths(qCtx, remote.IA, ep.localIA, daemon.PathReqFlags{Refresh: true})
+				if perr != nil || len(spaths) == 0 {
+					continue
+				}
+			}
+			ds := ExtractDescriptors(spaths)
+			for _, d := range ds {
+				if dualNic {
+					d.LocalIfaceID = ep.ifaceID
+				}
+				if !seenID[d.ID] {
+					seenID[d.ID] = true
+					epMap[d.ID] = ep
+					combined = append(combined, d)
+				}
+			}
 		}
+		if len(combined) == 0 {
+			return nil, nil, fmt.Errorf("no SCION paths to %s", remote.IA)
+		}
+		sort.Slice(combined, func(i, j int) bool {
+			if len(combined[i].DirEdges) != len(combined[j].DirEdges) {
+				return len(combined[i].DirEdges) < len(combined[j].DirEdges)
+			}
+			return combined[i].ID < combined[j].ID
+		})
+		return combined, epMap, nil
 	}
-
-	allDescs := ExtractDescriptors(spaths)
-	if len(allDescs) == 0 {
-		return TransferReport{}, fmt.Errorf("no usable SCION path descriptors")
+	allDescs, epByPathID, err := fetchAllDescs(ctx)
+	if err != nil {
+		return TransferReport{}, err
+	}
+	// Socket TX dispatch is strictly decoupled from LocalIfaceID: always route via the owning scionEndpoint.
+	epForPathLocked := func(pathID string) *scionEndpoint {
+		if ep, ok := epByPathID[pathID]; ok && ep != nil {
+			return ep
+		}
+		return ep0
 	}
 	filterBaselineDescs := func(in []*graph.PathDescriptor) []*graph.PathDescriptor {
 		switch opts.Algo {
@@ -766,16 +890,10 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 	}
 	descs := filterBaselineDescs(allDescs)
 	totalDiscoveredPaths := len(allDescs)
-	localAddrPort := pconn.LocalAddr().(*net.UDPAddr)
-	localIP, _ := netip.ParseAddr(localAddrPort.IP.String())
-	if !localIP.IsValid() {
-		localIP = netip.MustParseAddr("127.0.0.1")
-	}
-	srcHost := addr.HostIP(localIP)
 	dstIP, _ := netip.ParseAddr(remote.Host.IP.String())
 	dstHost := addr.HostIP(dstIP)
 
-	// Build SAPEX-NG v4.0 controller config
+	// Build SAPEX-NG v4.1 controller config
 	v4cfg := controller.DefaultV4Config()
 	v4cfg.Core.KMax = opts.KMax
 	tcStr := opts.TrafficClass
@@ -793,6 +911,12 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 	}
 	if opts.AllowPeerCoop != nil {
 		v4cfg.Core.AllowPeerCoop = *opts.AllowPeerCoop
+	}
+	if opts.NoIfaceAware {
+		v4cfg.Core.RK.EnableIfaceAwareSbd = false
+	}
+	if opts.SlowVetoThresh > 0.0 {
+		v4cfg.Core.RK.SlowVetoThresh = opts.SlowVetoThresh
 	}
 	if opts.Seed != 0 {
 		v4cfg.Core.Seed = uint32(opts.Seed)
@@ -927,9 +1051,9 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		return sf
 	}
 
-	sendRaw := func(sp snet.Path, payload []byte) error {
+	sendRawOn := func(ep *scionEndpoint, sp snet.Path, payload []byte) error {
 		nh := sp.UnderlayNextHop()
-		if nh == nil && remote.IA == localIA {
+		if nh == nil && remote.IA == ep.localIA {
 			nh = remote.Host
 		}
 		if nh == nil {
@@ -938,16 +1062,16 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		pkt := snet.Packet{
 			PacketInfo: snet.PacketInfo{
 				Destination: snet.SCIONAddress{IA: remote.IA, Host: dstHost},
-				Source:      snet.SCIONAddress{IA: localIA, Host: srcHost},
+				Source:      snet.SCIONAddress{IA: ep.localIA, Host: ep.srcHost},
 				Path:        sp.Dataplane(),
 				Payload: snet.UDPPayload{
-					SrcPort: uint16(localAddrPort.Port),
+					SrcPort: uint16(ep.localAddrPort.Port),
 					DstPort: uint16(remote.Host.Port),
 					Payload: payload,
 				},
 			},
 		}
-		return pconn.WriteTo(&pkt, nh)
+		return ep.pconn.WriteTo(&pkt, nh)
 	}
 
 	nowMs := func() float64 { return float64(time.Since(tStart).Nanoseconds()) / 1e6 }
@@ -1007,6 +1131,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 	)
 
 	type queuedProbe struct {
+		ep  *scionEndpoint
 		sp  snet.Path
 		pkt [][]byte
 	}
@@ -1026,7 +1151,11 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			case qp := <-probeTxCh:
 				tx := time.Now().UnixNano()
 				nh := qp.sp.UnderlayNextHop()
-				if underlayUDP != nil && nh != nil && len(qp.pkt) > 1 {
+				ep := qp.ep
+				if ep == nil {
+					ep = ep0
+				}
+				if ep.underlayUDP != nil && nh != nil && len(qp.pkt) > 1 {
 					// Pre-serialize all packet-pair frames before the tight WriteToUDP burst
 					// to eliminate gopacket serialization jitter between pair frames.
 					rawFrames := make([][]byte, 0, len(qp.pkt))
@@ -1035,10 +1164,10 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 						pkt := snet.Packet{
 							PacketInfo: snet.PacketInfo{
 								Destination: snet.SCIONAddress{IA: remote.IA, Host: dstHost},
-								Source:      snet.SCIONAddress{IA: localIA, Host: srcHost},
+								Source:      snet.SCIONAddress{IA: ep.localIA, Host: ep.srcHost},
 								Path:        qp.sp.Dataplane(),
 								Payload: snet.UDPPayload{
-									SrcPort: uint16(localAddrPort.Port),
+									SrcPort: uint16(ep.localAddrPort.Port),
 									DstPort: uint16(remote.Host.Port),
 									Payload: b,
 								},
@@ -1049,12 +1178,12 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 						}
 					}
 					for _, raw := range rawFrames {
-						_, _ = underlayUDP.WriteToUDP(raw, nh)
+						_, _ = ep.underlayUDP.WriteToUDP(raw, nh)
 					}
 				} else {
 					for _, b := range qp.pkt {
 						StampTxTimeNs(b, tx)
-						_ = sendRaw(qp.sp, b)
+						_ = sendRawOn(ep, qp.sp, b)
 					}
 				}
 				select {
@@ -1101,7 +1230,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				WireHeader{Version: WireVersion, Type: PktProbePad, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: tx, Nonce: nonce, PayloadBytes: uint32(pairSz), PairID: pid}.Encode(bPad2)
 				WireHeader{Version: WireVersion, Type: PktProbePair2, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: tx, Nonce: nonce, PayloadBytes: uint32(pairSz), PairID: pid}.Encode(b2)
 				select {
-				case probeTxCh <- queuedProbe{sp: sp, pkt: [][]byte{b1, bPad1, bPad2, b2}}:
+				case probeTxCh <- queuedProbe{ep: epForPathLocked(pr.Desc.ID), sp: sp, pkt: [][]byte{b1, bPad1, bPad2, b2}}:
 					pendingProbes[nonce] = struct {
 						desc     *graph.PathDescriptor
 						sentMs   float64
@@ -1114,7 +1243,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				b := make([]byte, HeaderLen)
 				WireHeader{Version: WireVersion, Type: PktShadowProbe, TrafficClass: tcByte, PathIdx: pidx, ReplyHint: ReplyHintSymmetric, FlowTag: flowTag, TxTimeNs: time.Now().UnixNano(), Nonce: nonce, PayloadBytes: HeaderLen}.Encode(b)
 				select {
-				case probeTxCh <- queuedProbe{sp: sp, pkt: [][]byte{b}}:
+				case probeTxCh <- queuedProbe{ep: epForPathLocked(pr.Desc.ID), sp: sp, pkt: [][]byte{b}}:
 					pendingProbes[nonce] = struct {
 						desc     *graph.PathDescriptor
 						sentMs   float64
@@ -1221,7 +1350,13 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				sf.pacingRateBms = rate
 			}
 			if l4sFb && opts.L4SCapable && !l4sSocketDropped {
-				if underlayUDP == nil || SetSocketECN(underlayUDP, ECNECT0) == nil {
+				allOK := true
+				for _, ep := range endpoints {
+					if ep.underlayUDP != nil && SetSocketECN(ep.underlayUDP, ECNECT0) != nil {
+						allOK = false
+					}
+				}
+				if allOK {
 					l4sSocketDropped = true
 				}
 			}
@@ -1236,17 +1371,19 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 	// Initial control tick
 	runTickUnlocked(0.0)
 
-	// Background ACK receiver goroutine
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for !done.Load() && runCtx.Err() == nil {
-			var pkt snet.Packet
-			var ov net.UDPAddr
-			_ = pconn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-			if err := pconn.ReadFrom(&pkt, &ov); err != nil {
-				continue
-			}
+	// Background ACK receiver goroutine(s) — one per bound physical NIC endpoint
+	for _, ep := range endpoints {
+		epCur := ep
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !done.Load() && runCtx.Err() == nil {
+				var pkt snet.Packet
+				var ov net.UDPAddr
+				_ = epCur.pconn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+				if err := epCur.pconn.ReadFrom(&pkt, &ov); err != nil {
+					continue
+				}
 			udpPay, ok := pkt.Payload.(snet.UDPPayload)
 			if !ok {
 				continue
@@ -1446,7 +1583,13 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				syncClusterCCLocked(tNow)
 				if opts.L4SCapable && !l4sSocketDropped {
 					if _, _, l4sFb, _ := ctrl.CCStateSnapshot(desc.ID, tNow); l4sFb {
-						if underlayUDP == nil || SetSocketECN(underlayUDP, ECNECT0) == nil {
+						allOK := true
+						for _, ep := range endpoints {
+							if ep.underlayUDP != nil && SetSocketECN(ep.underlayUDP, ECNECT0) != nil {
+								allOK = false
+							}
+						}
+						if allOK {
 							l4sSocketDropped = true
 						}
 					}
@@ -1458,7 +1601,8 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			default:
 			}
 		}
-	}()
+		}()
+	}
 
 	// Background control loop: 200ms SAPEX-NG ticks, 25ms PTO sweep, sciond refresh, spoof guard
 	wg.Add(1)
@@ -1483,7 +1627,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 
 			if opts.SpoofAtSec > 0 && !spoofInjected && tNow >= opts.SpoofAtSec*1000.0 {
 				spoofInjected = true
-				targetIA := localIA.String()
+				targetIA := ep0.localIA.String()
 				targetIF := uint64(1)
 				mu.Lock()
 				var bestSF *subflowRT
@@ -1525,11 +1669,15 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			}
 		doneSCMP:
 
-			if remote.IA != localIA && time.Since(lastSciondRefresh) >= 6*time.Second {
+			needSciondRefresh := (remote.IA != ep0.localIA) || (ep1 != nil && remote.IA != ep1.localIA)
+			if needSciondRefresh && time.Since(lastSciondRefresh) >= 6*time.Second {
 				lastSciondRefresh = time.Now()
-				if fresh, err := sd.Paths(runCtx, remote.IA, localIA, daemon.PathReqFlags{Refresh: true}); err == nil && len(fresh) > 0 && !done.Load() {
-					freshDescs := filterBaselineDescs(ExtractDescriptors(fresh))
+				if freshAll, freshEpMap, err := fetchAllDescs(runCtx); err == nil && len(freshAll) > 0 && !done.Load() {
+					freshDescs := filterBaselineDescs(freshAll)
 					mu.Lock()
+					for pid, ep := range freshEpMap {
+						epByPathID[pid] = ep
+					}
 					for _, fd := range freshDescs {
 						if idx, ok := idxByID[fd.ID]; ok {
 							descByIdx[idx] = fd
@@ -1662,6 +1810,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		cbrLastTxNs := make(map[string]int64, 8)
 		type delayedCbrPkt struct {
 			targetNs int64
+			ep       *scionEndpoint
 			sp       snet.Path
 			descID   string
 			pn       uint64
@@ -1707,7 +1856,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 							}
 						}
 						mu.Unlock()
-						_ = sendRaw(dp.sp, dp.buf)
+						_ = sendRawOn(dp.ep, dp.sp, dp.buf)
 					}
 				}
 			}()
@@ -1763,9 +1912,10 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			sf.inflight[pn] = inflightRec{txMs: tNow, streamSeq: seq, createTimeNs: nowNs, size: opts.PacketSize}
 			sf.sentPkts++
 			sentDataPkts++
+			epChosen := epForPathLocked(chosen.ID)
 			retPath := ctrl.ChooseCleanReturnPath(chosen.ID, tNow)
 			hint := ReplyHintSymmetric
-			if retPath != nil && retPath.ID != chosen.ID {
+			if retPath != nil && retPath.ID != chosen.ID && epForPathLocked(retPath.ID) == epChosen {
 				if rIdx, ok := idxByID[retPath.ID]; ok {
 					hint = rIdx
 				}
@@ -1785,14 +1935,14 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 				ch := getCbrHoldCh(chosen.ID)
 				mu.Unlock()
 				select {
-				case ch <- delayedCbrPkt{targetNs: targetTxNs, sp: sp, descID: chosen.ID, pn: pn, seq: seq, createNs: nowNs, buf: bufCopy}:
+				case ch <- delayedCbrPkt{targetNs: targetTxNs, ep: epChosen, sp: sp, descID: chosen.ID, pn: pn, seq: seq, createNs: nowNs, buf: bufCopy}:
 				default:
-					_ = sendRaw(sp, bufCopy)
+					_ = sendRawOn(epChosen, sp, bufCopy)
 				}
 			} else {
 				hdr.Encode(payloadBuf)
 				mu.Unlock()
-				_ = sendRaw(sp, payloadBuf)
+				_ = sendRawOn(epChosen, sp, payloadBuf)
 			}
 			seq++
 			nextTx = nextTx.Add(time.Duration(interNs))
@@ -2019,9 +2169,10 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			sf.sentPkts++
 			sentDataPkts++
 
+			epSF := epForPathLocked(sf.desc.ID)
 			retPath := ctrl.ChooseCleanReturnPath(sf.desc.ID, tNow)
 			hint := ReplyHintSymmetric
-			if retPath != nil && retPath.ID != sf.desc.ID {
+			if retPath != nil && retPath.ID != sf.desc.ID && epForPathLocked(retPath.ID) == epSF {
 				if rIdx, ok := idxByID[retPath.ID]; ok {
 					hint = rIdx
 				}
@@ -2036,13 +2187,15 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 			}.Encode(payloadBuf)
 			mu.Unlock()
 
-			_ = sendRaw(sp, payloadBuf)
+			_ = sendRawOn(epSF, sp, payloadBuf)
 		}
 	}
 
 	done.Store(true)
 	runCancel()
-	_ = pconn.Close()
+	for _, ep := range endpoints {
+		_ = ep.pconn.Close()
+	}
 	wg.Wait()
 	fctMs := nowMs()
 
@@ -2130,6 +2283,7 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 	completed := numPktsU64 > 0 && txWin.SndUna >= numPktsU64
 	epRun, confirmed, sblDet, memBytes := ctrl.LockInStats()
 	actConf, pasConf, exonPairs := ctrl.SbdBreakdown()
+	softExon, softVetoes, softRevokes := ctrl.SoftSbdBreakdown()
 	p3Exons, p3Revokes := ctrl.P3Stats()
 
 	return TransferReport{
@@ -2165,6 +2319,9 @@ func RunTransfer(ctx context.Context, opts TransferOptions) (TransferReport, err
 		SbdActiveConfirm:   actConf,
 		SbdPassiveConfirm:  pasConf,
 		SbdExonerated:      exonPairs,
+		SbdSoftExon:        softExon,
+		SbdSoftVetoes:      softVetoes,
+		SbdSoftRevokes:     softRevokes,
 		LockInSBL:          sblDet,
 		P3Exons:            p3Exons,
 		P3Revokes:          p3Revokes,

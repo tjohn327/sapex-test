@@ -65,6 +65,7 @@ type PathStats struct {
 	BWMbps            float64
 	BWCurMbps         float64
 	PairBWMbps        float64
+	PairBWTs          float64
 	PairBWObs         int
 	PairConfirmNeeded bool
 	BWMeasured        bool
@@ -112,6 +113,7 @@ func newPathStats(priorD0 float64) *PathStats {
 	d0 := math.Max(0.5, priorD0)
 	return &PathStats{
 		D0Ms:                d0,
+		PairBWTs:            -1e9,
 		SRTTMs:              2.0 * d0,
 		RTTVarMs:            0.2 * d0,
 		LatestRTTMs:         2.0 * d0,
@@ -142,33 +144,40 @@ func newPathStats(priorD0 float64) *PathStats {
 
 // LockInEpoch stores an active W_16 Walsh-Hadamard modulation epoch.
 type LockInEpoch struct {
-	L            int
-	Eps          float64
-	ChipMs       float64
-	StartMs      float64
-	EndMs        float64
-	DrainMs      float64
-	Paths        []int
-	AssignedRow  map[int]int
-	AssignedSign map[int]float64
+	L                 int
+	Eps               float64
+	ChipMs            float64
+	StartMs           float64
+	EndMs             float64
+	DrainMs           float64
+	Paths             []int
+	AssignedRow       map[int]int
+	AssignedSign      map[int]float64
+	PairBaseHalfChips map[PathPairKey]int // v4.1 F_{e-1}-predictable dest-aligned center
 }
 
 // PairSbdTracker maintains active directional W_16 e-processes for a path pair (plus baseline cadence timestamp).
 type PairSbdTracker struct {
-	MpIJ          LagMixtureEProcess
-	MpJI          LagMixtureEProcess
-	State         SbdState
-	StateExpiryMs float64
-	LastPasEvalMs float64 // Used strictly by matched RFC 8382 / UMCC SBD baselines
+	MpIJ                LagMixtureEProcess
+	MpJI                LagMixtureEProcess
+	State               SbdState
+	StateExpiryMs       float64
+	LastPasEvalMs       float64 // Used strictly by matched RFC 8382 / UMCC SBD baselines
+	SoftCleanStreak     int     // v4.1 Tier-A soft exoneration 2-epoch entry hysteresis
+	IsSoftExon          bool
+	LastSoftRevokeChkMs float64
 }
 
 func newPairSbdTracker() *PairSbdTracker {
 	return &PairSbdTracker{
-		MpIJ:          NewLagMixtureEProcess([]int{-2, -1, 0, 1, 2}),
-		MpJI:          NewLagMixtureEProcess([]int{-2, -1, 0, 1, 2}),
-		State:         SbdUnderpoweredUnknown,
-		StateExpiryMs: -1e9,
-		LastPasEvalMs: -1e9,
+		MpIJ:                NewLagMixtureEProcess([]int{-2, -1, 0, 1, 2}),
+		MpJI:                NewLagMixtureEProcess([]int{-2, -1, 0, 1, 2}),
+		State:               SbdUnderpoweredUnknown,
+		StateExpiryMs:       -1e9,
+		LastPasEvalMs:       -1e9,
+		SoftCleanStreak:     0,
+		IsSoftExon:          false,
+		LastSoftRevokeChkMs: -1e9,
 	}
 }
 
@@ -221,6 +230,9 @@ type ScaleFreeInterfaceGraph struct {
 	LockInConfirmedPairs    int
 	PassiveConfirmedPairs   int
 	ExoneratedDisjointPairs int
+	SoftExoneratedPairs     int
+	SoftExonVetoes          int
+	SoftExonRevokes         int
 	SBDSBLAvoidances        int
 	FirstSBDConfirmMs       float64
 
@@ -835,6 +847,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 		bwRefNow := g.ReferenceBwMbps(nowMs, nil)
 		if ent.PairBWObs == 0 {
 			ent.PairBWMbps = effPair
+			ent.PairBWTs = nowMs
 			ent.PairBWObs = 1
 			if !ent.BWFromData && bwMedNow > 0.01 && effPair > 1.50*bwMedNow {
 				// Anti-compression 2-probe min-filter (M3): confirm any dispersion spike
@@ -857,6 +870,7 @@ func (g *ScaleFreeInterfaceGraph) Observe(
 			} else {
 				ent.PairBWMbps = 0.65*ent.PairBWMbps + 0.35*effPair
 			}
+			ent.PairBWTs = nowMs
 			ent.PairBWObs++
 			if !ent.BWFromData {
 				ent.BWMbps = ent.PairBWMbps
