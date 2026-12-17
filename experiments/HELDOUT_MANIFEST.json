@@ -1,35 +1,39 @@
 {
-  "version": "SAPEX-NG v4.0",
+  "version": "SAPEX-NG v4.1",
   "status": "CLEAN",
-  "frozen_at_utc": "2026-12-15T21:33:14Z",
-  "git_branch": "sapex-ng-v4",
-  "git_commit": "3fcb76e6235a2c03b5dba027dd0e01a70a49d9fc",
-  "heldout_seed": 20261216,
+  "frozen_at_utc": "2026-12-17T10:06:47Z",
+  "git_branch": "sapex-ng-v4.1",
+  "git_commit": "b6ccdf98d3df18ebe0c1e6c4701ebc097493d436",
+  "heldout_seed": 20261217,
   "code_files_sha256": {
-    "ns3/sapex_v4_core.h": "efdf070c00250c3525c6af417b4ade40cbe4d916b422a15f99ac72c586095ccb",
-    "ns3/sapex_v4_shootout.cc": "974e94aae89135d0b397f80402ba9ffa31ccd68059bc4215f7cae166220454b7",
+    "ns3/sapex_v4_core.h": "20ce58bd0cef0aed5f22bd69239fe63bb87862a52558721ff2b003f39c29c5bf",
+    "ns3/sapex_v4_shootout.cc": "6ea528a05608cca4072b418c7b985a38b748ade8937ecb70c305c2f208d5a030",
     "go-sapex/pkg/v4core/cc.go": "82e05b633250dc1d05bad373edfce82a0b43ce6988a41007e3a8adb8cbf888d8",
-    "go-sapex/pkg/v4core/controller.go": "4ff290d3bf0af0e9bafb2a5cce1210e5d17c1ade67a7bb4850dc631d3fe2a43c",
+    "go-sapex/pkg/v4core/controller.go": "6f9deedb29d6ee30d0da902eb70918335644ea33a263d80712f0af2c3cfe3335",
     "go-sapex/pkg/v4core/filters.go": "a18ff46a7b30d4955ba9cebb11397afe4e6e98f36e1a140ae63fd37f1dbc9da9",
-    "go-sapex/pkg/v4core/graph.go": "98d8fb87a65686a443fa1ed98c82511feee4f7a6a8d6f97dd4102a778dbacabd",
-    "go-sapex/pkg/v4core/sbd.go": "e44bebfe8afe5a9149c7205c6ed3bcdc955e32b056fccbffccfc4132dae3d357",
-    "go-sapex/pkg/v4core/types.go": "0124d4cd8e0da3202943176243be0b0883199a8018e5487774c946dcd2973eb1",
-    "go-sapex/pkg/controller/v4bridge.go": "1176ba55da1ab4db912442268e9491c12fe724545bfea937e970dc5d0345fcfb",
-    "go-sapex/pkg/snetshim/snet_transport.go": "d4b94a694a53060f705893a868ec649b4ba1c866af3ac42b95383f295f1be37e",
+    "go-sapex/pkg/v4core/graph.go": "bb18c3e22e4f07fafd8288e432624a89bbb9ce688c9ac9eb8948a4f986571722",
+    "go-sapex/pkg/v4core/sbd.go": "83704f8fb0a64e84c21e196807f5375647571dd806444f5f8ff794be9916e44f",
+    "go-sapex/pkg/v4core/types.go": "6ab70ee48e1dd071d8fb85944716a5cc304c8189236fca99540e92fddfc0bc8a",
+    "go-sapex/pkg/controller/v4bridge.go": "a3a5374f91bd0f4cec59af6a92da77a9d381c4c70b697631ca1500b6d286bf5d",
+    "go-sapex/pkg/graph/graph.go": "58e847561d4185287522a6c78b22e0172c6971442c68f41f6f618ce186019d51",
+    "go-sapex/pkg/snetshim/snet_transport.go": "5fa6d66dc3c8bf83af1584867268e80a5d873a83ae67b81fa911d5d244e3d1e6",
     "go-sapex/pkg/snetshim/window.go": "cd1aa613683c8df1ac9bffbe21eb0ff4cd3b1f86e3729d6362466a2bd1abd048",
     "go-sapex/pkg/snetshim/wire.go": "f49887d5126d1c3a45dc1b7939e1b51b99ff8370381e3faf6db8532af3906340",
     "go-sapex/pkg/snetshim/ecn_linux.go": "6b4afc5ed08428a758fb6b96879d8d126fa441fb8bc8a14e4c296bd8a8d06ff9",
     "go-sapex/pkg/mpquic/mpquic.go": "e42c590f4e39f8d1de91291e8996fb48ced175a52ec31316d73c17c203e2d045",
-    "go-sapex/cmd/sapex-ng/main.go": "332a15c31a8f8d443d3b930cbed262bf79b0c6ec1c64b0980a82db55d9ef1057",
-    "experiments/v4_eval/run_heldout_suite.py": "97ce6792863952d58988c7f8f5e25667151069ae4e86c9833e14d36337808bd5",
-    "testbed/run_v4_testbed_eval.py": "3a6e231507f784535dc659d3330bcc6af00d837c5bbcabdd62fc43ab8a98dd84"
+    "go-sapex/cmd/sapex-ng/main.go": "e6417803be3d0eeebaf0fb722f389f39e292ea50bdccc6d54908e90e01d9ed66",
+    "experiments/v4_eval/run_heldout_suite.py": "12afec7d0f2d0a5ede1eb6a9e5f6c9d8a563f38c31de862ffdb47369d92295bf",
+    "testbed/setup_scion_100paths.py": "ca215eda84cba23d8c47b5a464d72ab6ec47a3b202a743485135014671700b11",
+    "testbed/run_v4_testbed_eval.py": "5bf56834782b340e5fcb9ec76225f6640097994a1496e9135736c986ec7984d3"
   },
   "reconciliation_manifest": "experiments/SIM_LIVE_RECONCILIATION.json",
   "unseen_topologies": [
     "unseen_rand_opaque",
     "unseen_rand_hetero_aqm",
     "unseen_rand_disjoint",
-    "unseen_rand_n500"
+    "unseen_rand_n500",
+    "unseen_rand_mobile_disjoint",
+    "unseen_rand_mobile_dst_bn"
   ],
   "scale_flows": [
     1,
@@ -76,9 +80,10 @@
     "p3_wireless",
     "p2_handover",
     "wrx_gate",
-    "l4s_fallback"
+    "l4s_fallback",
+    "iface_aware"
   ],
-  "notes": "Strict pre-heldout cryptographic freeze (Hard Invariant #4). All 17 active C++20/Go core, ns-3 shootout harness, Go bridge, transport shim, MPQUIC, CLI, and evaluation runner files are SHA-256 bound. Zero edits permitted to frozen files after git_commit 3fcb76e6235a2c03b5dba027dd0e01a70a49d9fc; held-out suite generated exclusively from fresh unseen heldout_seed=20261216 after this manifest is committed.",
+  "notes": "Strict pre-heldout cryptographic freeze (Hard Invariant #4). All 19 active C++20/Go core, ns-3 shootout harness, Go bridge, graph, transport shim, MPQUIC, CLI, testbed provisioner, and evaluation runner files are SHA-256 bound. Zero edits permitted to frozen files after git_commit b6ccdf98d3df18ebe0c1e6c4701ebc097493d436; held-out suite generated exclusively from fresh unseen heldout_seed=20261217 after this manifest is committed.",
   "prior_burned_manifests": [
     {
       "git_commit": "7734c898be560364917da07ed736f92b712e46f9",
@@ -89,6 +94,11 @@
       "git_commit": "174e3856093c92f3d032846ec3b3ab4a2f5f1fab",
       "heldout_seed": 20261215,
       "reason": "Burned on Phase B Round 2 hostile review & Root-Cause remediation (deleted Passive Z17 after DEV kill-switch falsification, added K>=3 shifted nuisance projection, two-tier UnderpoweredUnknown RFC 6356/9438 coupling, cooperative Rx-timestamp forward bottleneck delivery rate, exact IETF BBRv3 2-cycle max_bw, 7/7 <=9.01% live reconcile, and 17-file freeze expansion); replaced with fresh unseen heldout_seed=20261216."
+    },
+    {
+      "git_commit": "3fcb76e6235a2c03b5dba027dd0e01a70a49d9fc",
+      "heldout_seed": 20261216,
+      "reason": "Superseded frozen SAPEX-NG v4.0 release on branch sapex-ng-v4; SAPEX-NG v4.1 on branch sapex-ng-v4.1 adds V5 Interface-Aware Disjoint Evidence, generalized shifted nuisance projection, multi-NIC active-incumbent self-capacity calibration, bounded 2-witness Tier-A rotation, 19-file cryptographic freeze, and unseen mobile held-out topologies under fresh unseen heldout_seed=20261217."
     }
   ]
 }

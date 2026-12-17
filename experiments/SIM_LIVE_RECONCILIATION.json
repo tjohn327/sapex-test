@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "core_version": "sapex-ng-v4.1",
-  "git_commit": "23ed9aea3ed65a69828526b7097eafa79371d3e4",
+  "git_commit": "b6ccdf98d3df18ebe0c1e6c4701ebc097493d436",
   "matched_pairs": [
     {
       "scenario": "n1_clean_45m",
